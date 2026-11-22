@@ -155,7 +155,7 @@ class LinkedList
     size_t size()
     {
         size_t n = 0;
-        foreach([&n](auto) {
+        foreach([&n](auto) [[msvc::forceinline]] {
             n++;
         });
 

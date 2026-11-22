@@ -16,6 +16,24 @@ case ${1:-debug} in
   *) echo "Expected debug or release" >&2; exit 2 ;;
 esac
 python3 -I "$R/build/casefix_overlay.py" "$O/incfix" "$S" "$R/src/include" "$sdk" "$wdk"
+# clang-cl rejects MSVC's forceinline attribute after a lambda parameter list.
+python3 - "$V" "$O" <<'PYTHON'
+import json
+import sys
+from pathlib import Path
+
+source, output = map(Path, sys.argv[1:])
+overlay = []
+for name in ("common/linked_list.h", "viogpu3d/viogpu_allocation.cpp"):
+    original = (source / name).resolve()
+    translated = output / original.name
+    translated.write_bytes(original.read_bytes().replace(
+        b"[[msvc::forceinline]]", b"__attribute__((always_inline))"))
+    overlay.append({"type": "file", "name": str(original), "external-contents": str(translated)})
+(output / "clang-overlay.json").write_text(json.dumps({
+    "version": 0, "use-external-names": False, "roots": overlay}))
+PYTHON
+flags+=(/clang:-ivfsoverlay "/clang:$O/clang-overlay.json")
 for dir in "$O/incfix" "$wdk/km" "$wdk/shared" "$sdk/um" "$sdk/shared" "$wdk/km/crt" \
            "$R/build/stubs" "$V/common" "$V/shared" "$V/viogpu3d" "$S/VirtIO" "$S/VirtIO/windows" \
            "$S/VirtIO/linux" "$S"; do
