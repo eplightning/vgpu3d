@@ -228,12 +228,13 @@ NTSTATUS VioGpuDevice::GenerateBltPresent(DXGKARG_PRESENT *pPresent, VioGpuDevic
         cmdBody->offset = transferOffset;
     }
 
-    if (!srcDev->m_AttachedToVirgl)
-    {
-        GetCtrlQueue()->CtxResource(true, m_Virgl.GetId(), src->GetId());
-        srcDev->m_AttachedToVirgl = true;
+    auto attach = [&](VioGpuDeviceAllocation *dev, VioGpuAllocation *allocation, const char *side, VioGpuAllocation *peer) {
+        if (dev->m_AttachedToVirgl)
+            return;
+        GetCtrlQueue()->CtxResource(true, m_Virgl.GetId(), allocation->GetId());
+        dev->m_AttachedToVirgl = true;
 
-        if (src->IsBlob())
+        if (allocation->IsBlob())
         {
             UINT sizeOfSetType = 4 * (VIRGL_PIPE_RES_SET_TYPE_SIZE(1) + 1);
 
@@ -253,55 +254,29 @@ NTSTATUS VioGpuDevice::GenerateBltPresent(DXGKARG_PRESENT *pPresent, VioGpuDevic
             dmaBuf += sizeOfSetType;
 
             cmdBody[0] = VIRGL_CMD0(VIRGL_CCMD_PIPE_RESOURCE_SET_TYPE, 0, VIRGL_PIPE_RES_SET_TYPE_SIZE(1));
-            cmdBody[1] = src->GetId(),
-            cmdBody[2] = src->m_Blob.Info.format;
+            cmdBody[1] = allocation->GetId();
+            cmdBody[2] = allocation->m_Blob.Info.format;
             cmdBody[3] = VIRGL_BIND_RENDER_TARGET | /*VIRGL_BIND_LINEAR |*/ VIRGL_BIND_SHARED;
-            cmdBody[4] = src->m_Blob.Info.width;
-            cmdBody[5] = src->m_Blob.Info.height;
+            cmdBody[4] = allocation->m_Blob.Info.width;
+            cmdBody[5] = allocation->m_Blob.Info.height;
             cmdBody[6] = 0; // usage seems to be ignored
-            cmdBody[7] = (UINT)(src->m_BlobModifier & 0xFFFFFFFFull);
-            cmdBody[8] = (UINT)(src->m_BlobModifier >> 32);
-            cmdBody[9] = src->m_Blob.Info.strides[0];
-            cmdBody[10] = src->m_Blob.Info.offsets[0];
+            cmdBody[7] = (UINT)(allocation->m_BlobModifier & 0xFFFFFFFFull);
+            cmdBody[8] = (UINT)(allocation->m_BlobModifier >> 32);
+            cmdBody[9] = allocation->m_Blob.Info.strides[0];
+            cmdBody[10] = allocation->m_Blob.Info.offsets[0];
+#ifndef NDEBUG
+            DbgPrintEx(DPFLTR_IHVVIDEO_ID, DPFLTR_ERROR_LEVEL,
+                       "vgpu: blt-set-type side=%s ctx=%u res=%u import=%u shared=%u fmt=%u size=%ux%u "
+                       "modifier=0x%016llx pitch=%u offset=%u peer=%u peerBlob=%u peerCoherent=%u peerPrimary=%u\n",
+                       side, m_Context.IsVirgl() ? m_Context.GetId() : m_Virgl.GetId(), allocation->GetId(),
+                       allocation->m_IsImport, allocation->m_IsShared, cmdBody[2], cmdBody[4], cmdBody[5],
+                       allocation->m_BlobModifier, cmdBody[9], cmdBody[10], peer->GetId(),
+                       peer->IsBlob(), peer->IsCoherent(), peer->IsPrimary());
+#endif
         }
-    }
-
-    if (!dstDev->m_AttachedToVirgl)
-    {
-        GetCtrlQueue()->CtxResource(true, m_Virgl.GetId(), dst->GetId());
-        dstDev->m_AttachedToVirgl = true;
-        if (dst->IsBlob())
-        {
-            UINT sizeOfSetType = 4 * (VIRGL_PIPE_RES_SET_TYPE_SIZE(1) + 1);
-
-            VIOGPU_COMMAND_HDR *cmd_hdr = (VIOGPU_COMMAND_HDR *)dmaBuf;
-            cmd_hdr->type = VIOGPU_CMD_SUBMIT;
-            cmd_hdr->size = sizeOfSetType;
-            cmd_hdr->flags = 0;
-            cmd_hdr->ring_idx = 0;
-            dmaBuf += sizeof(VIOGPU_COMMAND_HDR);
-
-            if (!m_Context.IsVirgl())
-            {
-                cmd_hdr->flags |= VIOGPU_EXECBUF_VIRGL;
-            }
-
-            UINT *cmdBody = (UINT *)dmaBuf;
-            dmaBuf += sizeOfSetType;
-
-            cmdBody[0] = VIRGL_CMD0(VIRGL_CCMD_PIPE_RESOURCE_SET_TYPE, 0, VIRGL_PIPE_RES_SET_TYPE_SIZE(1));
-            cmdBody[1] = dst->GetId(),
-            cmdBody[2] = dst->m_Blob.Info.format;
-            cmdBody[3] = VIRGL_BIND_RENDER_TARGET | /*VIRGL_BIND_LINEAR |*/ VIRGL_BIND_SHARED;
-            cmdBody[4] = dst->m_Blob.Info.width;
-            cmdBody[5] = dst->m_Blob.Info.height;
-            cmdBody[6] = 0; // usage seems to be ignored
-            cmdBody[7] = (UINT)(dst->m_BlobModifier & 0xFFFFFFFFull);
-            cmdBody[8] = (UINT)(dst->m_BlobModifier >> 32);
-            cmdBody[9] = dst->m_Blob.Info.strides[0];
-            cmdBody[10] = dst->m_Blob.Info.offsets[0];
-        }
-    }
+    };
+    attach(srcDev, src, "src", dst);
+    attach(dstDev, dst, "dst", src);
 
     {
         UINT sizeOfOneRect = 4 * (VIRGL_CMD_RESOURCE_COPY_REGION_SIZE + 1);

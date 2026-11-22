@@ -330,6 +330,24 @@ blt-model apps. Details: [docs/STATUS.md](docs/STATUS.md).
 
 ## 🔨 Building from source
 
+For guest-driver development on Arch Linux, install the build tools and run the local build from this checkout.
+
+```sh
+sudo pacman -S --needed clang lld mingw-w64-gcc python curl tar gzip patch meson ninja python-mako python-yaml python-packaging bison flex glslang
+python3 build/build_local.py
+```
+
+This builds the x64 kernel miniport, its PDB, and the x64 and WOW64 Triton D3D drivers, and the WOW64 Venus Vulkan ICD.
+The output is `out/vgpu3d-local-debug.zip`. The debug kernel enables diagnostic logging.
+Pass `release` to build `out/vgpu3d-local-release.zip` with the release kernel settings.
+
+The first run downloads the Microsoft SDK and WDK NuGet packages, the Triton Mesa source,
+and the matching vgpu3d release package (`v1.0.26313.18562`). It verifies their SHA-256
+digests and applies the vgpu3d Triton patch. Subsequent builds preserve edits in
+`upstream/triton/mesa` and reuse the downloads in `toolchain/cache`. The package uses the
+release's DXVK, vkd3d-proton, x64 Venus, OpenGL, OpenCL, and helper binaries. Its bundled
+`install.ps1` handles signing and installation inside Windows.
+
 Everything cross-compiles on Linux: MinGW-w64 (posix), clang/lld (clang-cl for the kernel driver),
 meson and ninja, plus the WDK/SDK headers in `toolchain/`. NSIS (`makensis`) is needed for the installer.
 

@@ -1859,7 +1859,7 @@ LinkedList<VioGpuDeviceAllocation>::Entry *VioGpuAllocation::Find(VioGpuDevice *
     PAGED_CODE();
     DbgPrint(TRACE_LEVEL_VERBOSE, ("---> %s\n", __FUNCTION__));
 
-    return m_DeviceAllocations.find([pDevice](VioGpuDeviceAllocation *pDeviceAllocation) [[msvc::forceinline]]
+    return m_DeviceAllocations.find([pDevice](VioGpuDeviceAllocation *pDeviceAllocation)
     {
         return pDeviceAllocation->GetDevice() == pDevice;
     });
