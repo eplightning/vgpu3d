@@ -10,12 +10,9 @@ static const LONGLONG kVsyncPeriodFallback100ns = 166666LL; // 60 Hz
 // Convert a D3DDDI_RATIONAL refresh rate into a 100ns timer period.
 // Falls back to 60 Hz for missing or out-of-range inputs so callers
 // always receive a usable value.
-static LONGLONG VsyncPeriodFromRefresh(D3DDDI_RATIONAL refresh)
+LONGLONG VioGpuVidPN::GetVsyncPeriod100ns() const
 {
-    if (refresh.Denominator == 0 || refresh.Numerator == 0)
-    {
-        return kVsyncPeriodFallback100ns;
-    }
+    const D3DDDI_RATIONAL refresh = GetActiveRefreshRate();
     // 10,000,000 100ns ticks per second; period = denom / numer.
     LONGLONG num = 10000000LL * (LONGLONG)refresh.Denominator;
     LONGLONG den = (LONGLONG)refresh.Numerator;
@@ -2844,7 +2841,6 @@ BOOLEAN VioGpuVidPN::TryPromoteFlip()
 void VioGpuVidPN::Flip()
 {
     TryPromoteFlip();
-    m_pAdapter->NoteVsync();
 
     DXGKARGCB_NOTIFY_INTERRUPT_DATA interrupt = {};
     interrupt.InterruptType = DXGK_INTERRUPT_CRTC_VSYNC;
@@ -2876,10 +2872,51 @@ void VioGpuVidPN::Flip()
                 : ((m_sourceRes && m_sourceRes->m_SegmentAddress.QuadPart != 0)
                        ? m_sourceRes->m_SegmentAddress
                        : m_displayedAddress);
+        ULONGLONG qpc;
+        m_scanLineVsync100ns = KeQueryInterruptTimePrecise(&qpc);
+        m_scanLinePeriod100ns = m_vsyncTimerPeriod100ns;
         ReleaseSourceLock(vsyncIrql);
     }
 
     m_pAdapter->NotifyInterrupt(&interrupt, true);
+}
+
+NTSTATUS VioGpuVidPN::GetScanLine(DXGKARG_GETSCANLINE *query)
+{
+    PAGED_CODE();
+    if (query->VidPnTargetId != 0)
+    {
+        return STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_TARGET;
+    }
+
+    const KIRQL irql = AcquireSourceLock();
+    const ULONGLONG vsync = m_scanLineVsync100ns;
+    const ULONGLONG period = m_scanLinePeriod100ns;
+    const UINT height = m_CurrentModes[0].DispInfo.Height;
+    ULONGLONG qpc;
+    const ULONGLONG now = KeQueryInterruptTimePrecise(&qpc);
+    ReleaseSourceLock(irql);
+
+    query->InVerticalBlank = FALSE;
+    query->ScanLine = 0;
+    if (!period || !height)
+    {
+        return STATUS_SUCCESS;
+    }
+
+    // The virtual display has no physical blanking interval. Model a short
+    // blank at the reported interrupt and hold the last line if a tick is late.
+    const ULONGLONG elapsed = min(now - vsync, period - 1);
+    const ULONGLONG blank = period / 20;
+    if (elapsed < blank)
+    {
+        query->InVerticalBlank = TRUE;
+    }
+    else
+    {
+        query->ScanLine = (UINT)((elapsed - blank) * height / (period - blank));
+    }
+    return STATUS_SUCCESS;
 }
 
 D3DDDI_RATIONAL VioGpuVidPN::GetActiveRefreshRate() const
@@ -2935,7 +2972,7 @@ void VioGpuVidPN::FlipThread(void *ctx)
         // rate the mode advertises, and a cadence off by a few percent
         // (120 Hz programmed as 8 ms is 125 Hz) drifts against it.  A
         // high-resolution timer's due time must be relative.
-        LONGLONG period100ns = VsyncPeriodFromRefresh(vidpn->GetActiveRefreshRate());
+        LONGLONG period100ns = vidpn->GetVsyncPeriod100ns();
         if (period100ns != vidpn->m_vsyncTimerPeriod100ns)
         {
             vidpn->m_vsyncTimerPeriod100ns = period100ns;
@@ -2971,6 +3008,9 @@ void VioGpuVidPN::FlipThread(void *ctx)
     }
 
     ExCancelTimer(vidpn->m_vsyncTimer, NULL);
+    const KIRQL irql = vidpn->AcquireSourceLock();
+    vidpn->m_scanLinePeriod100ns = 0;
+    vidpn->ReleaseSourceLock(irql);
 }
 
 // Runs at DISPATCH_LEVEL on every expiry of the periodic vsync timer.  It

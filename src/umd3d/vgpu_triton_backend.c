@@ -741,6 +741,148 @@ static struct {
    volatile LONG worker_need_full;
 } vgpu_fb;
 
+struct vgpu_dwm_frame {
+   TRITON_KM km;
+   ID3D11Fence *fence;
+   HANDLE wake, thread;
+   CRITICAL_SECTION lock;
+   bool stop;
+   ULONG recording;
+   ULONG submitted;
+   UINT64 fence_value;
+};
+
+static DWORD WINAPI
+vgpu_dwm_frame_worker(void *arg)
+{
+   struct vgpu_dwm_frame *frame = arg;
+   HANDLE timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+   ULONG retired = 0;
+
+   for (;;) {
+      EnterCriticalSection(&frame->lock);
+      const bool stop = frame->stop;
+      const ULONG id = frame->submitted;
+      const UINT64 value = frame->fence_value;
+      LeaveCriticalSection(&frame->lock);
+      if (stop)
+         break;
+      if (id == retired) {
+         WaitForSingleObject(frame->wake, INFINITE);
+         continue;
+      }
+
+      const UINT64 done = ID3D11Fence_GetCompletedValue(frame->fence);
+      if (done >= value && done != UINT64_MAX) {
+         VIOGPU_ESCAPE esc = { .Type = VIOGPU_DWM_FRAME, .DataLength = sizeof(esc.Id), .Id = id };
+         tritonKmEscape(&frame->km, &esc);
+         retired = id;
+         continue;
+      }
+      if (done == UINT64_MAX) {
+         retired = id;
+         continue;
+      }
+
+      // DXVK queues event signals by raw HANDLE, which can outlive device teardown.
+      LARGE_INTEGER delay = { .QuadPart = -2500 };
+      if (timer && SetWaitableTimer(timer, &delay, 0, NULL, NULL, FALSE)) {
+         HANDLE waits[] = { frame->wake, timer };
+         WaitForMultipleObjects(ARRAYSIZE(waits), waits, FALSE, INFINITE);
+      } else {
+         WaitForSingleObject(frame->wake, 1);
+      }
+   }
+   if (timer)
+      CloseHandle(timer);
+   return 0;
+}
+
+// The first primary present identifies the DWM device in either scanout mode.
+static struct vgpu_dwm_frame *
+vgpu_dwm_frame_create(PTRITON_DEVICE pD, ID3D11Fence *fence)
+{
+   WCHAR path[MAX_PATH];
+   const DWORD size = GetModuleFileNameW(NULL, path, ARRAYSIZE(path));
+   if (!size || size >= ARRAYSIZE(path))
+      return NULL;
+   const WCHAR *base = wcsrchr(path, L'\\');
+   if (_wcsicmp(base ? base + 1 : path, L"dwm.exe"))
+      return NULL;
+
+   struct vgpu_dwm_frame *frame = calloc(1, sizeof(*frame));
+   if (!frame)
+      return NULL;
+   frame->wake = CreateEventW(NULL, FALSE, FALSE, NULL);
+   if (frame->wake) {
+      InitializeCriticalSection(&frame->lock);
+      frame->fence = fence;
+      frame->km = pD->Km;
+      ID3D11Fence_AddRef(fence);
+      frame->thread = CreateThread(NULL, 0, vgpu_dwm_frame_worker, frame, 0, NULL);
+      if (frame->thread) {
+         TR_LOG("vgpu: tracking DWM blt timing on its primary device");
+         return frame;
+      }
+      ID3D11Fence_Release(fence);
+      DeleteCriticalSection(&frame->lock);
+      CloseHandle(frame->wake);
+   }
+   free(frame);
+   return NULL;
+}
+
+void
+vgpuDwmFrameBeginLocked(PTRITON_DEVICE pD)
+{
+   struct vgpu_dwm_frame *frame = __atomic_load_n(&pD->dwmFrame, __ATOMIC_ACQUIRE);
+   if (frame && !frame->recording) {
+      VIOGPU_ESCAPE esc = { .Type = VIOGPU_DWM_FRAME, .DataLength = sizeof(esc.Id) };
+      if (SUCCEEDED(tritonKmEscape(&pD->Km, &esc)))
+         frame->recording = esc.Id;
+   }
+}
+
+// presentLock orders the first draw and the fence signal for each frame.
+void
+vgpuDwmFrameSubmitted(PTRITON_DEVICE pD, ID3D11Fence *fence, UINT64 value)
+{
+   if (!pD->dwmFrameInitTried && value) {
+      pD->dwmFrameInitTried = TRUE;
+      __atomic_store_n(&pD->dwmFrame, vgpu_dwm_frame_create(pD, fence), __ATOMIC_RELEASE);
+   }
+   struct vgpu_dwm_frame *frame = __atomic_load_n(&pD->dwmFrame, __ATOMIC_ACQUIRE);
+   if (!frame || !frame->recording)
+      return;
+   if (value) {
+      EnterCriticalSection(&frame->lock);
+      // This fence is monotonic. Retiring a newer value also covers earlier frames.
+      frame->submitted = frame->recording;
+      frame->fence_value = value;
+      LeaveCriticalSection(&frame->lock);
+      SetEvent(frame->wake);
+   }
+   frame->recording = 0;
+}
+
+void
+vgpuDwmFrameDestroy(PTRITON_DEVICE pD)
+{
+   struct vgpu_dwm_frame *frame = __atomic_exchange_n(&pD->dwmFrame, NULL, __ATOMIC_ACQ_REL);
+   if (!frame)
+      return;
+   EnterCriticalSection(&frame->lock);
+   frame->stop = true;
+   LeaveCriticalSection(&frame->lock);
+   SetEvent(frame->wake);
+   WaitForSingleObject(frame->thread, INFINITE);
+   CloseHandle(frame->thread);
+   CloseHandle(frame->wake);
+   ID3D11Fence_Release(frame->fence);
+   DeleteCriticalSection(&frame->lock);
+   free(frame);
+}
+
 enum vgpu_scanout_mode {
    VGPU_SCANOUT_UNSET = -1,
    VGPU_SCANOUT_FRAMEBUFFER,
@@ -1032,7 +1174,6 @@ vgpu_fb_worker(void *arg)
       esc.FbPresent.Format = vgpu_fb.format;
       esc.FbPresent.DstX = (ULONG)job.x0;
       esc.FbPresent.DstY = (ULONG)job.y0;
-      esc.FbPresent.FrameId = (ULONG)job.value; /* frame END: its GPU work (and the readback) finished */
       HRESULT hr = tritonKmEscape(&vgpu_fb.km, &esc);
       if (FAILED(hr) || esc.FbPresent.NeedFull)
          InterlockedExchange(&vgpu_fb.worker_need_full, 1);
@@ -1194,23 +1335,6 @@ vgpu_fb_async_present(PTRITON_DEVICE pD, PTRITON_RESOURCE src, LONG x0, LONG y0,
    LeaveCriticalSection(&vgpu_fb.lock);
    vgpu_fb.need_full = false;
    return true;
-}
-
-/* Called by the present path before it submits the frame's GPU work (the compositor's frame on
- * the asynchronous framebuffer path): tells the KMD that this frame's GPU work, which reads window
- * redirection surfaces, starts now.  Its END is the worker's FB_PRESENT with the same FrameId; in
- * between the KMD holds blt-present copies into redirection surfaces (they would tear). */
-void
-vgpuFbFrameBegin(PTRITON_DEVICE pD)
-{
-   if (!vgpu_fb.async || vgpu_fb.dev != pD || vgpu_blob_scanout())
-      return;
-   VIOGPU_ESCAPE esc;
-   memset(&esc, 0, sizeof(esc));
-   esc.Type = VIOGPU_FB_PRESENT;
-   esc.DataLength = sizeof(esc.FbPresent);
-   esc.FbPresent.FrameId = (ULONG)(vgpu_fb.fence_value + 1); /* the id vgpu_fb_async_present will use */
-   tritonKmEscape(&pD->Km, &esc);
 }
 
 /* Copies the changed part of the frame (the bounding box of the DXGI dirty rects, or the whole

@@ -154,6 +154,8 @@ class VioGpuVidPN
     // Refresh rate every mode runs at: the host EDID's preferred timing,
     // or 60/1 when the host gave none. Never {0,0}.
     D3DDDI_RATIONAL GetActiveRefreshRate() const;
+    LONGLONG GetVsyncPeriod100ns() const;
+    NTSTATUS GetScanLine(DXGKARG_GETSCANLINE *query);
 
   private:
     NTSTATUS SetSourceModeAndPath(CONST D3DKMDT_VIDPN_SOURCE_MODE *pSourceMode,
@@ -315,6 +317,9 @@ class VioGpuVidPN
     // flip thread re-arms it only when a mode change alters the refresh
     // rate.
     LONGLONG m_vsyncTimerPeriod100ns = 0;
+    // Both values are updated together under m_sourceLock when Flip reports vsync.
+    ULONGLONG m_scanLineVsync100ns = 0;
+    ULONGLONG m_scanLinePeriod100ns = 0;
 
     // Diagnostics for the bounded fallback: a flip promoted without its token
     // means a completion was lost.  Must stay zero in healthy operation.

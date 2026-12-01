@@ -142,7 +142,7 @@ NTSTATUS VioGpuDevice::GenerateBltPresent(DXGKARG_PRESENT *pPresent, VioGpuDevic
     // the adapter can hold it until DWM's next frame boundary: DWM reads the
     // redirection surface on the host GPU while composing, outside the GPU
     // scheduler, and copying into it at any other time tore windows that
-    // presented faster than DWM composed (VioGpuAdapter::BltDefer).  Without
+    // presented faster than DWM composed. Without
     // room in the DMA buffer it copies now, as before.
     if (src->IsCoherent() && dst->IsCoherent() && !src->IsBlob() && !dst->IsBlob() && !dst->IsPrimary() &&
         src->CanCpuBltTo(dst))

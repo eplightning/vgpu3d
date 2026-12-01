@@ -1,0 +1,45 @@
+--- a/libs/vkd3d/vkd3d_private.h
++++ b/libs/vkd3d/vkd3d_private.h
+@@ -2747,6 +2747,7 @@
+     VKD3D_SCRATCH_POOL_KIND_DEVICE_STORAGE = 0,
+     VKD3D_SCRATCH_POOL_KIND_INDIRECT_PREPROCESS,
+     VKD3D_SCRATCH_POOL_KIND_UNIFORM_UPLOAD,
++    VKD3D_SCRATCH_POOL_KIND_VIDEO_PROCESS,
+     VKD3D_SCRATCH_POOL_KIND_COUNT
+ };
+ 
+--- a/libs/vkd3d/device.c
++++ b/libs/vkd3d/device.c
+@@ -3370,7 +3370,7 @@
+ 
+     TRACE("device %p, size %llu, scratch %p.\n", device, (unsigned long long)size, scratch);
+ 
+-    if (kind == VKD3D_SCRATCH_POOL_KIND_DEVICE_STORAGE)
++    if (kind == VKD3D_SCRATCH_POOL_KIND_DEVICE_STORAGE || kind == VKD3D_SCRATCH_POOL_KIND_VIDEO_PROCESS)
+     {
+         struct vkd3d_allocate_heap_memory_info alloc_info;
+ 
+@@ -10569,6 +10569,10 @@
+         }
+     }
+ 
++    /* Cache conversion buffers through 1080p, with at most two idle blocks. */
++    device->scratch_pools[VKD3D_SCRATCH_POOL_KIND_VIDEO_PROCESS].block_size = 8ull << 20;
++    device->scratch_pools[VKD3D_SCRATCH_POOL_KIND_VIDEO_PROCESS].scratch_buffer_size = 2;
++
+     /* DGC tends to be pretty spammy with indirect buffers.
+      * Tuned for Starfield which is the "worst case scenario" so far. */
+     device->scratch_pools[VKD3D_SCRATCH_POOL_KIND_INDIRECT_PREPROCESS].scratch_buffer_size =
+--- a/libs/vkd3d/command.c
++++ b/libs/vkd3d/command.c
+@@ -23425,7 +23425,9 @@
+ 
+     if (size > limits->maxStorageBufferRange
+             || !d3d12_command_allocator_allocate_scratch_memory(list->allocator,
+-                VKD3D_SCRATCH_POOL_KIND_DEVICE_STORAGE, size, max(4, limits->minStorageBufferOffsetAlignment),
++                size > VKD3D_SCRATCH_BUFFER_SIZE_DEFAULT ? VKD3D_SCRATCH_POOL_KIND_VIDEO_PROCESS
++                : VKD3D_SCRATCH_POOL_KIND_DEVICE_STORAGE,
++                size, max(4, limits->minStorageBufferOffsetAlignment),
+                 ~0u, &scratch)
+             || !d3d12_video_create_view(list, src, input->Subresource,
+                 args.conversion ? DXGI_FORMAT_R8_UNORM : src->desc.Format,

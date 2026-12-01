@@ -170,6 +170,8 @@ typedef struct _VIOGPU_ADAPTERINFO
 // vgpu: the GPU finished the readback of the VIOGPU_BLT_ASYNC job that
 // returned this token (the UMD saw its fence complete); retire it.
 #define VIOGPU_BLT_READY             0x502
+// Id == 0 begins a compositor frame and returns its ID; a nonzero ID retires it.
+#define VIOGPU_DWM_FRAME             0x503
 
 #pragma pack(1)
 typedef struct _VIOGPU_DISP_MODE
@@ -339,9 +341,7 @@ typedef struct _VIOGPU_FB_PRESENT_REQ
     ULONG DstX;           // top-left of the updated box in the framebuffer
     ULONG DstY;
     ULONG NeedFull;       // out: the KMD framebuffer was (re)created; send the whole frame next time
-    ULONG FrameId;        // the compositor's frame number (0: untracked).  Width = Height = 0 marks the
-                          // frame's BEGIN (its GPU work is about to be submitted; no pixels); a copy
-                          // marks its END (that work finished).  Orders blt-present copies (KMD).
+    ULONG Reserved;       // formerly the framebuffer-only composition marker
 } VIOGPU_FB_PRESENT_REQ;
 #pragma pack()
 

@@ -652,19 +652,13 @@ void VioGpuCommand::Run()
                     {
                         break;
                     }
-                    // Park the packet until the adapter has made the copy at DWM's next
-                    // frame boundary (or dropped it for a newer one); its completion is
-                    // what tells DWM the window changed.
+                    // Completion tells DWM the window changed, so it must follow the copy.
                     AddPending();
-                    if (m_pAdapter->BltDefer(src, dst, &body, VioGpuCommand::QueueRunningCb, this))
+                    if (m_pAdapter->BltCopyOrDefer(src, dst, &body, VioGpuCommand::QueueRunningCb, this))
                     {
                         return;
                     }
                     DropPending();
-                    if (!src->CpuBltTo(dst, body.rects, body.count, body.dx, body.dy))
-                    {
-                        DbgPrint(TRACE_LEVEL_ERROR, ("%s fence_id=%d BLT_CPU_COPY failed\n", __FUNCTION__, m_FenceId));
-                    }
                     break;
                 }
 

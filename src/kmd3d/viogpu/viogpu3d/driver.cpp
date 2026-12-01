@@ -1647,14 +1647,8 @@ APIENTRY
 VioGpu3DDdiGetScanLine(_In_ CONST HANDLE hAdapter, _Inout_ DXGKARG_GETSCANLINE *pGetScanLine)
 {
     PAGED_CODE();
-    UNREFERENCED_PARAMETER(hAdapter);
-
-    // virtio-gpu has no per-line scanout model. Report always-in-vblank
-    // with ScanLine 0; DWM and present-statistics callers treat that as
-    // "vblank just occurred, proceed."
-    pGetScanLine->InVerticalBlank = TRUE;
-    pGetScanLine->ScanLine = 0;
-    return STATUS_SUCCESS;
+    auto *adapter = VioGpuAdapter::FromHandle(hAdapter);
+    return adapter->vidpn.GetScanLine(pGetScanLine);
 }
 
 // END: Paged Code

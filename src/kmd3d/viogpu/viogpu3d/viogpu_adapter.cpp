@@ -433,16 +433,14 @@ VioGpuAdapter::VioGpuAdapter(_In_ DEVICE_OBJECT *pPhysicalDeviceObject)
     RtlZeroMemory(&m_PointerShape, sizeof(m_PointerShape));
     m_pCursorBuf = NULL;
     ExInitializeFastMutex(&m_CursorLock);
-    KeInitializeSpinLock(&m_BltLock);
+    KeInitializeMutex(&m_BltLock, 0);
     InitializeListHead(&m_BltPending);
     KeInitializeEvent(&m_BltEvent, SynchronizationEvent, FALSE);
     m_pBltThread = NULL;
     m_bStopBltThread = FALSE;
     m_DwmFrameBegun = 0;
     m_DwmFrameDone = 0;
-    m_DwmEndSeq = 0;
-    m_DwmEndTime = 0;
-    m_VsyncTime = 0;
+    m_DwmFrameStart = 0;
     m_CursorShown = FALSE;
     m_CursorHotX = m_CursorHotY = m_CursorX = m_CursorY = 0;
     DbgPrint(TRACE_LEVEL_VERBOSE, ("<--- %s\n", __FUNCTION__));
@@ -1561,15 +1559,20 @@ NTSTATUS VioGpuAdapter::Escape(_In_ CONST DXGKARG_ESCAPE *pEscape)
                 }
                 if (pVioGpuEscape->FbPresent.Width == 0 && pVioGpuEscape->FbPresent.Height == 0)
                 {
-                    FbFrameBegin(pVioGpuEscape->FbPresent.FrameId);
-                    status = STATUS_SUCCESS;
                     break;
                 }
                 status = vidpn.PresentToFrameBuffer(&pVioGpuEscape->FbPresent);
-                if (NT_SUCCESS(status))
+                break;
+            }
+        case VIOGPU_DWM_FRAME:
+            {
+                if (pVioGpuEscape->DataLength < sizeof(pVioGpuEscape->Id))
                 {
-                    FbFrameEnd(pVioGpuEscape->FbPresent.FrameId);
+                    return STATUS_INVALID_BUFFER_SIZE;
                 }
+                ULONG frameId = pVioGpuEscape->Id;
+                DwmFrame(&frameId);
+                pVioGpuEscape->Id = frameId;
                 break;
             }
         case VIOGPU_RES_INFO:
@@ -3874,80 +3877,71 @@ NTSTATUS VioGpuAdapter::SetPointerPosition(_In_ CONST DXGKARG_SETPOINTERPOSITION
 // Deferred blt-present copies (see m_BltPending)
 // ---------------------------------------------------------------------------
 
-BOOLEAN VioGpuAdapter::BltDefer(VioGpuAllocation *src, VioGpuAllocation *dst, const VIOGPU_BLT_CPU_COPY_CMD *body,
-                                void (*cb)(void *, void *, void *), void *ctx)
+BOOLEAN VioGpuAdapter::BltCopyOrDefer(VioGpuAllocation *src, VioGpuAllocation *dst, const VIOGPU_BLT_CPU_COPY_CMD *body,
+                                     void (*cb)(void *, void *, void *), void *ctx)
 {
     PAGED_CODE();
-    // Not composing: copy now.  Waiting longer than the composition would cap the
-    // app at DWM's frame rate -- dxgkrnl lets a window's next blt present through
-    // only once the previous one completed.
-    if (m_pBltThread == NULL || m_bStopBltThread || !DwmComposing(KeQueryInterruptTime()))
+
+    KeWaitForSingleObject(&m_BltLock, Executive, KernelMode, FALSE, NULL);
+    const ULONGLONG now = KeQueryInterruptTime();
+    BLT_DEFER *d = NULL;
+    if (m_pBltThread != NULL && !m_bStopBltThread && DwmComposing(now, vidpn.GetVsyncPeriod100ns()))
     {
-        return FALSE;
+        d = new (NonPagedPoolNx) BLT_DEFER;
     }
-    BLT_DEFER *d = new (NonPagedPoolNx) BLT_DEFER;
-    if (d == NULL)
+    const BOOLEAN deferred = d != NULL;
+    if (deferred)
     {
-        return FALSE;
+        d->Src = src;
+        d->Dst = dst;
+        d->Body = *body;
+        d->Cb = cb;
+        d->Ctx = ctx;
+        d->Queued = now;
+        InsertTailList(&m_BltPending, &d->Entry);
     }
-    d->Src = src;
-    d->Dst = dst;
-    d->Body = *body;
-    d->Cb = cb;
-    d->Ctx = ctx;
-    d->Seq = InterlockedCompareExchange(&m_DwmEndSeq, 0, 0);
-    d->Queued = KeQueryInterruptTime();
-    KIRQL irql;
-    KeAcquireSpinLock(&m_BltLock, &irql);
-    InsertTailList(&m_BltPending, &d->Entry);
-    KeReleaseSpinLock(&m_BltLock, irql);
-    KeSetEvent(&m_BltEvent, IO_NO_INCREMENT, FALSE);
-    return TRUE;
+    else if (!src->CpuBltTo(dst, body->rects, body->count, body->dx, body->dy))
+    {
+        DbgPrint(TRACE_LEVEL_ERROR, ("%s inline blt copy failed\n", __FUNCTION__));
+    }
+    KeReleaseMutex(&m_BltLock, FALSE);
+    if (deferred)
+    {
+        KeSetEvent(&m_BltEvent, IO_NO_INCREMENT, FALSE);
+    }
+    return deferred;
 }
 
-// DWM's composition may be reading redirection surfaces: a frame BEGUN and not yet ENDed, or a
-// vsync (DWM composes on it; its BEGIN mark only arrives at its present, after much of the
-// frame's GPU work was submitted) since the last END, for at most the compose window.
-BOOLEAN VioGpuAdapter::DwmComposing(ULONGLONG now)
+BOOLEAN VioGpuAdapter::DwmComposing(ULONGLONG now, ULONGLONG maxHold) const
 {
-    const LONG begun = InterlockedCompareExchange(&m_DwmFrameBegun, 0, 0);
-    if ((LONG)(begun - InterlockedCompareExchange(&m_DwmFrameDone, 0, 0)) > 0)
-    {
-        return TRUE;
-    }
-    const ULONGLONG vsync = (ULONGLONG)InterlockedCompareExchange64(&m_VsyncTime, 0, 0);
-    const ULONGLONG end = (ULONGLONG)InterlockedCompareExchange64(&m_DwmEndTime, 0, 0);
-    return vsync > end && now - vsync < VIOGPU_DWM_COMPOSE_WINDOW_100NS;
+    return m_DwmFrameBegun != m_DwmFrameDone && now - m_DwmFrameStart < maxHold;
 }
 
-void VioGpuAdapter::FbFrameBegin(ULONG frameId)
+void VioGpuAdapter::DwmFrame(ULONG *frameId)
 {
-    if (frameId != 0)
-    {
-        InterlockedExchange(&m_DwmFrameBegun, (LONG)frameId);
-    }
-}
+    PAGED_CODE();
 
-void VioGpuAdapter::FbFrameEnd(ULONG frameId)
-{
-    if (frameId == 0)
+    KeWaitForSingleObject(&m_BltLock, Executive, KernelMode, FALSE, NULL);
+    BOOLEAN retired = FALSE;
+    if (*frameId == 0)
     {
-        return;
-    }
-    // Monotonic: a dropped frame's END never comes, a later END covers it.
-    LONG cur = InterlockedCompareExchange(&m_DwmFrameDone, 0, 0);
-    while ((LONG)(frameId - (ULONG)cur) > 0)
-    {
-        const LONG seen = InterlockedCompareExchange(&m_DwmFrameDone, (LONG)frameId, cur);
-        if (seen == cur)
+        if (++m_DwmFrameBegun == 0)
         {
-            break;
+            ++m_DwmFrameBegun;
         }
-        cur = seen;
+        m_DwmFrameStart = KeQueryInterruptTime();
+        *frameId = m_DwmFrameBegun;
     }
-    InterlockedExchange64(&m_DwmEndTime, (LONG64)KeQueryInterruptTime());
-    InterlockedIncrement(&m_DwmEndSeq);
-    KeSetEvent(&m_BltEvent, IO_NO_INCREMENT, FALSE);
+    else if ((LONG)(*frameId - m_DwmFrameDone) > 0 && (LONG)(m_DwmFrameBegun - *frameId) >= 0)
+    {
+        m_DwmFrameDone = *frameId;
+        retired = TRUE;
+    }
+    KeReleaseMutex(&m_BltLock, FALSE);
+    if (retired)
+    {
+        KeSetEvent(&m_BltEvent, IO_NO_INCREMENT, FALSE);
+    }
 }
 
 void VioGpuAdapter::BltFlush(BOOLEAN copy, BOOLEAN all)
@@ -3955,30 +3949,30 @@ void VioGpuAdapter::BltFlush(BOOLEAN copy, BOOLEAN all)
     PAGED_CODE();
     LIST_ENTRY due;
     InitializeListHead(&due);
-    const LONG endSeq = InterlockedCompareExchange(&m_DwmEndSeq, 0, 0);
-    const ULONGLONG now = KeQueryInterruptTime();
-    const BOOLEAN composing = DwmComposing(now);
-    KIRQL irql;
-    KeAcquireSpinLock(&m_BltLock, &irql);
-    for (LIST_ENTRY *e = m_BltPending.Flink; e != &m_BltPending;)
-    {
-        BLT_DEFER *p = CONTAINING_RECORD(e, BLT_DEFER, Entry);
-        e = e->Flink;
-        if (all || endSeq != p->Seq || !composing || now - p->Queued > VIOGPU_BLT_MAX_HOLD_100NS)
-        {
-            RemoveEntryList(&p->Entry);
-            InsertTailList(&due, &p->Entry);
-        }
-    }
-    KeReleaseSpinLock(&m_BltLock, irql);
 
-    while (!IsListEmpty(&due))
+    KeWaitForSingleObject(&m_BltLock, Executive, KernelMode, FALSE, NULL);
+    const ULONGLONG now = KeQueryInterruptTime();
+    const ULONGLONG maxHold = vidpn.GetVsyncPeriod100ns();
+    const BOOLEAN composing = DwmComposing(now, maxHold);
+    while (!IsListEmpty(&m_BltPending))
     {
-        BLT_DEFER *p = CONTAINING_RECORD(RemoveHeadList(&due), BLT_DEFER, Entry);
+        BLT_DEFER *p = CONTAINING_RECORD(m_BltPending.Flink, BLT_DEFER, Entry);
+        if (!all && composing && now - p->Queued < maxHold)
+        {
+            break;
+        }
+        RemoveEntryList(&p->Entry);
+        InsertTailList(&due, &p->Entry);
         if (copy && !p->Src->CpuBltTo(p->Dst, p->Body.rects, p->Body.count, p->Body.dx, p->Body.dy))
         {
             DbgPrint(TRACE_LEVEL_ERROR, ("%s deferred blt copy failed\n", __FUNCTION__));
         }
+    }
+    KeReleaseMutex(&m_BltLock, FALSE);
+
+    while (!IsListEmpty(&due))
+    {
+        BLT_DEFER *p = CONTAINING_RECORD(RemoveHeadList(&due), BLT_DEFER, Entry);
         p->Cb(p->Ctx, NULL, NULL);
         delete p;
     }
@@ -3994,17 +3988,22 @@ void VioGpuAdapter::BltThreadRoutine(void)
     KeSetPriorityThread(KeGetCurrentThread(), LOW_REALTIME_PRIORITY);
     while (!m_bStopBltThread)
     {
-        KIRQL irql;
-        KeAcquireSpinLock(&m_BltLock, &irql);
-        const BOOLEAN pending = !IsListEmpty(&m_BltPending);
-        KeReleaseSpinLock(&m_BltLock, irql);
-        LARGE_INTEGER tick;
-        tick.QuadPart = -20000; // 2 ms while copies wait (the max-hold check)
-        KeWaitForSingleObject(&m_BltEvent, Executive, KernelMode, FALSE, pending ? &tick : NULL);
-        if (!m_bStopBltThread)
+        BltFlush(TRUE, FALSE);
+
+        LARGE_INTEGER delay;
+        LARGE_INTEGER *timeout = NULL;
+        KeWaitForSingleObject(&m_BltLock, Executive, KernelMode, FALSE, NULL);
+        if (!IsListEmpty(&m_BltPending))
         {
-            BltFlush(TRUE, FALSE);
+            const BLT_DEFER *first = CONTAINING_RECORD(m_BltPending.Flink, BLT_DEFER, Entry);
+            const ULONGLONG now = KeQueryInterruptTime();
+            const ULONGLONG maxHold = vidpn.GetVsyncPeriod100ns();
+            const ULONGLONG elapsed = max(now - first->Queued, now - m_DwmFrameStart);
+            delay.QuadPart = elapsed < maxHold ? -(LONGLONG)(maxHold - elapsed) : 0;
+            timeout = &delay;
         }
+        KeReleaseMutex(&m_BltLock, FALSE);
+        KeWaitForSingleObject(&m_BltEvent, Executive, KernelMode, FALSE, timeout);
     }
     PsTerminateSystemThread(STATUS_SUCCESS);
 }

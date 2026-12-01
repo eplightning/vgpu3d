@@ -1,8 +1,47 @@
 diff --git a/src/virtio/neptune/triton/triton.h b/src/virtio/neptune/triton/triton.h
-index 94a72f4..b718166 100644
 --- a/src/virtio/neptune/triton/triton.h
 +++ b/src/virtio/neptune/triton/triton.h
-@@ -247,7 +247,13 @@ typedef struct TRITON_DEVICE {
+@@ -204,7 +204,39 @@
+     ID3D11SamplerState             *pBlitSampler;
+     ID3D11Buffer                   *pBlitCB;
+     BOOL                            blitInitFailed;
++#ifdef VGPU_DXVK_INPROC
++    struct vgpu_dwm_frame          *dwmFrame;
++    BOOL                            dwmFrameInitTried;
++#endif
+ } TRITON_DEVICE, *PTRITON_DEVICE;
++
++#ifdef VGPU_DXVK_INPROC
++void vgpuDwmFrameBeginLocked(PTRITON_DEVICE pD);
++void vgpuDwmFrameSubmitted(PTRITON_DEVICE pD, ID3D11Fence *fence, UINT64 value);
++void vgpuDwmFrameDestroy(PTRITON_DEVICE pD);
++#endif
++
++static inline BOOL
++tritonDwmWorkBegin(PTRITON_DEVICE pD)
++{
++#ifdef VGPU_DXVK_INPROC
++    if (__atomic_load_n(&pD->dwmFrame, __ATOMIC_ACQUIRE)) {
++        EnterCriticalSection(&pD->presentLock);
++        vgpuDwmFrameBeginLocked(pD);
++        return TRUE;
++    }
++#else
++    (void)pD;
++#endif
++    return FALSE;
++}
++
++static inline void
++tritonDwmWorkEnd(PTRITON_DEVICE pD, BOOL locked)
++{
++    if (locked)
++        LeaveCriticalSection(&pD->presentLock);
++}
+ 
+ /* Present GPU-done gate timing.  DestroyDevice's drain must outlast the gate's
+  * own worst case, so both are derived from these.
+@@ -247,7 +279,13 @@
   * in dxvk_shared_resource.h): with MISC_SHARED, forces the dmabuf export to
   * DRM_FORMAT_MOD_LINEAR so scanout consumers without modifier plumbing can
   * import it.  Value is ABI with the host dxvk build. */
@@ -16,7 +55,7 @@ index 94a72f4..b718166 100644
  
  /* Defines a CalcPrivate*Size DDI whose private object has a fixed size. */
  #define TR_CALC_PRIVATE_SIZE(name, type, ...)                          \
-@@ -338,6 +344,26 @@ typedef struct TRITON_RESOURCE {
+@@ -338,6 +376,26 @@
  
      /* Head of the intrusive list of live views wrapping this resource. */
      TRITON_VIEWLINK       *pViewList;
@@ -169,10 +208,9 @@ diff --git a/src/virtio/neptune/triton/triton12.h b/src/virtio/neptune/triton/tr
  /* Each object family installs its own slots into the tables the runtime
   * hands to pfnFillDDITable. */
 diff --git a/src/virtio/neptune/triton/tritonDDI.c b/src/virtio/neptune/triton/tritonDDI.c
-index f012201..582dd86 100644
 --- a/src/virtio/neptune/triton/tritonDDI.c
 +++ b/src/virtio/neptune/triton/tritonDDI.c
-@@ -638,6 +638,9 @@ static void tritonFillWDDM2_2DeviceFuncs(D3DWDDM2_2DDI_DEVICEFUNCS *p)
+@@ -638,6 +638,9 @@
  
  /* ---------- DestroyDevice ---------- */
  
@@ -182,13 +220,14 @@ index f012201..582dd86 100644
  static void APIENTRY tritonDestroyDevice(D3D10DDI_HDEVICE hDevice)
  {
      PTRITON_DEVICE p = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
-@@ -682,6 +685,10 @@ static void APIENTRY tritonDestroyDevice(D3D10DDI_HDEVICE hDevice)
+@@ -682,6 +685,11 @@
          }
      }
  
 +#ifdef VGPU_DXVK_INPROC
 +    /* stop the framebuffer present worker before its device goes away */
 +    vgpuFbDeviceDestroy(p);
++    vgpuDwmFrameDestroy(p);
 +#endif
      if (p->pCtx1)
          ID3D11DeviceContext1_Flush(p->pCtx1);
@@ -795,16 +834,14 @@ index 537df8d..480106a 100644
          vd.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
          vd.Buffer.FirstElement = pArgs->Buffer.FirstElement;
 diff --git a/src/virtio/neptune/triton/tritonDxgi.c b/src/virtio/neptune/triton/tritonDxgi.c
-index bc4e182..6be5d28 100644
 --- a/src/virtio/neptune/triton/tritonDxgi.c
 +++ b/src/virtio/neptune/triton/tritonDxgi.c
-@@ -22,6 +22,15 @@
+@@ -22,6 +22,14 @@
  
  #include "tritonBlitShaders.h"
  
 +#ifdef VGPU_DXVK_INPROC
 +void vgpuFbPresent(PTRITON_DEVICE pD, PTRITON_RESOURCE src, const RECT *rects, UINT nrects); /* vgpu_triton_backend.c */
-+void vgpuFbFrameBegin(PTRITON_DEVICE pD); /* vgpu_triton_backend.c */
 +D3DKMT_HANDLE vgpuBltSource(PTRITON_DEVICE pD, PTRITON_RESOURCE src, BOOL *pAsync);
 +BOOL vgpuBlobScanout(void);
 +void vgpuPresentStats(UINT flags, BOOL windowed, const LARGE_INTEGER *t0, const LARGE_INTEGER *t1);
@@ -814,10 +851,11 @@ index bc4e182..6be5d28 100644
  /* Lazily create the GPU-done fence (rationale: the present-fence block in
   * triton.h).  Caller holds presentLock.  Returns TRUE if fencing is
   * available; FALSE => unfenced (bare-Flush) present. */
-@@ -65,6 +74,15 @@ tritonPresentEnsureFenceLocked(PTRITON_DEVICE pD)
+@@ -64,6 +72,15 @@
+    TR_LOG("present-fence: armed (async GPU-gated flips)");
     return TRUE;
  }
- 
++
 +#ifdef VGPU_DXVK_INPROC
 +/* vgpu_triton_backend.c (asynchronous blt presents); caller holds presentLock */
 +BOOL
@@ -826,11 +864,40 @@ index bc4e182..6be5d28 100644
 +   return tritonPresentEnsureFenceLocked(pD);
 +}
 +#endif
-+
+ 
  /* Pop a reusable auto-reset event for one GPU-done wait (caller holds
   * presentLock).  Every concurrent waiter takes its own event, for the reason
-  * given with the pool in triton.h.  The KMD signals it (via npt_event's
-@@ -616,12 +634,71 @@ tritonDxgiPresent(DXGI_DDI_ARG_PRESENT *pArgs)
+@@ -233,8 +250,11 @@
+ }
+ 
+ static void
+-tritonPresentFlushAndGate(PTRITON_DEVICE pD, BOOL arm, BOOL wait)
+-{
++tritonPresentFlushAndGate(PTRITON_DEVICE pD, BOOL arm, BOOL wait, BOOL primary)
++{
++#ifndef VGPU_DXVK_INPROC
++   (void)primary;
++#endif
+    if (!pD->pCtx1)
+       return;
+    if (!pD->presentLockInit) {
+@@ -274,8 +294,14 @@
+        * completion, and the KMD signals the event from its completion DPC
+        * -- so the present thread SLEEPS (no spin). */
+       v = ++pD->presentFenceValue;
+-      ID3D11DeviceContext4_Signal(pD->pCtx4, pD->pPresentFence, v);
++      const HRESULT signal = ID3D11DeviceContext4_Signal(pD->pCtx4, pD->pPresentFence, v);
+       ID3D11DeviceContext1_Flush(pD->pCtx1);
++#ifdef VGPU_DXVK_INPROC
++      if (primary)
++         vgpuDwmFrameSubmitted(pD, pD->pPresentFence, SUCCEEDED(signal) ? v : 0);
++#else
++      (void)signal;
++#endif
+       pt_sig = TRITON_PT_NOW();
+       done = ID3D11Fence_GetCompletedValue(pD->pPresentFence);
+       if (done < v) {
+@@ -616,12 +642,67 @@
      * submits), composited surfaces block until the GPU finishes (DWM's
      * sampling cannot be ordered any other way).  See
      * tritonPresentFlushAndGate. */
@@ -862,15 +929,11 @@ index bc4e182..6be5d28 100644
 +      vgpuSrc = vgpuBltSource(pD, src, &vgpuAsync);
 +      tritonPresentUnlock(pD);
 +      vgpuBltDone = TRUE;
-+      tritonPresentFlushAndGate(pD, vgpuAsync /* arm */, FALSE /* wait */);
++      tritonPresentFlushAndGate(pD, vgpuAsync /* arm */, FALSE /* wait */, FALSE /* primary */);
 +   } else
 +#endif
 +   {
-+#ifdef VGPU_DXVK_INPROC
-+      if (src->IsPresentable)
-+         vgpuFbFrameBegin(pD); /* compositor frame: its GPU work is submitted by the flush below */
-+#endif
-+      tritonPresentFlushAndGate(pD, TRUE /* arm */, !src->IsPresentable /* wait */);
++      tritonPresentFlushAndGate(pD, TRUE /* arm */, !src->IsPresentable /* wait */, src->IsPresentable);
 +   }
 +#ifdef VGPU_DXVK_INPROC
 +   QueryPerformanceCounter(&vgpuT1);
@@ -904,7 +967,7 @@ index bc4e182..6be5d28 100644
  
     /* DXGIDDICB_PRESENT (MSDN):
      *   hSrcAllocation  the rendered back buffer to present (a flip-primary
-@@ -631,11 +708,24 @@ tritonDxgiPresent(DXGI_DDI_ARG_PRESENT *pArgs)
+@@ -631,11 +712,24 @@
      *   pDXGIContext    runtime cookie threaded through unchanged. */
     DXGIDDICB_PRESENT cb;
     memset(&cb, 0, sizeof(cb));
@@ -930,7 +993,63 @@ index bc4e182..6be5d28 100644
     InterlockedDecrement(&pD->presentInFlight);
     return hr;
  }
-@@ -1330,20 +1420,92 @@ tritonDxgiPresent1(DXGI_DDI_ARG_PRESENT1 *pArgs)
+@@ -1026,6 +1120,9 @@
+       ID3D11RenderTargetView_Release(rtv);
+       return E_FAIL;
+    }
++#ifdef VGPU_DXVK_INPROC
++   vgpuDwmFrameBeginLocked(pD);
++#endif
+    ID3D11DeviceContext1 *c = pD->pCtx1;
+    ID3D11DeviceContext1_UpdateSubresource(c, (ID3D11Resource *)pD->pBlitCB,
+                                           0, NULL, consts, 0, 0);
+@@ -1131,13 +1228,16 @@
+    /* MSAA resolve blt. */
+    if (Flags.Resolve) {
+       tritonPresentLock(pD);
++#ifdef VGPU_DXVK_INPROC
++      vgpuDwmFrameBeginLocked(pD);
++#endif
+       ID3D11DeviceContext1_ResolveSubresource(pD->pCtx1,
+                                               dst->pResource, DstSubresource,
+                                               src->pResource, SrcSubresource,
+                                               (DXGI_FORMAT)dst->Format);
+       tritonPresentUnlock(pD);
+       if (Flags.Present)
+-         tritonPresentFlushAndGate(pD, FALSE /* arm */, FALSE /* wait */);
++         tritonPresentFlushAndGate(pD, FALSE /* arm */, FALSE /* wait */, FALSE /* primary */);
+       InterlockedDecrement(&pD->presentInFlight);
+       return S_OK;
+    }
+@@ -1174,7 +1274,7 @@
+                                             src, SrcSubresource, &box);
+          if (SUCCEEDED(shr)) {
+             if (Flags.Present)
+-               tritonPresentFlushAndGate(pD, FALSE /* arm */, FALSE /* wait */);
++               tritonPresentFlushAndGate(pD, FALSE /* arm */, FALSE /* wait */, FALSE /* primary */);
+             InterlockedDecrement(&pD->presentInFlight);
+             return S_OK;
+          }
+@@ -1196,6 +1296,9 @@
+    }
+ 
+    tritonPresentLock(pD);
++#ifdef VGPU_DXVK_INPROC
++   vgpuDwmFrameBeginLocked(pD);
++#endif
+    ID3D11DeviceContext1_CopySubresourceRegion(pD->pCtx1,
+                                               dst->pResource, DstSubresource,
+                                               DstLeft, DstTop, 0,
+@@ -1204,7 +1307,7 @@
+    tritonPresentUnlock(pD);
+    /* A presentation blt is the present: nothing later submits it. */
+    if (Flags.Present)
+-      tritonPresentFlushAndGate(pD, FALSE /* arm */, FALSE /* wait */);
++      tritonPresentFlushAndGate(pD, FALSE /* arm */, FALSE /* wait */, FALSE /* primary */);
+    InterlockedDecrement(&pD->presentInFlight);
+    return S_OK;
+ }
+@@ -1330,20 +1433,88 @@
      * the shared dmabuf.  Arm always -- the KMD's flip gate is keyed on the
      * token the arm submits; wait only for composited (non-primary)
      * surfaces. */
@@ -962,15 +1081,11 @@ index bc4e182..6be5d28 100644
 +      vgpuSrc = vgpuBltSource(pD, src, &vgpuAsync);
 +      tritonPresentUnlock(pD);
 +      vgpuBltDone = TRUE;
-+      tritonPresentFlushAndGate(pD, vgpuAsync /* arm */, FALSE /* wait */);
++      tritonPresentFlushAndGate(pD, vgpuAsync /* arm */, FALSE /* wait */, FALSE /* primary */);
 +   } else
 +#endif
 +   {
-+#ifdef VGPU_DXVK_INPROC
-+      if (src->IsPresentable)
-+         vgpuFbFrameBegin(pD); /* compositor frame: its GPU work is submitted by the flush below */
-+#endif
-+      tritonPresentFlushAndGate(pD, TRUE /* arm */, !src->IsPresentable /* wait */);
++      tritonPresentFlushAndGate(pD, TRUE /* arm */, !src->IsPresentable /* wait */, src->IsPresentable);
 +   }
 +#ifdef VGPU_DXVK_INPROC
 +   QueryPerformanceCounter(&vgpuT1);
@@ -2456,19 +2571,19 @@ diff --git a/src/virtio/neptune/triton/tritonQueue12.c b/src/virtio/neptune/trit
 diff --git a/src/virtio/neptune/triton/tritonResource.c b/src/virtio/neptune/triton/tritonResource.c
 --- a/src/virtio/neptune/triton/tritonResource.c
 +++ b/src/virtio/neptune/triton/tritonResource.c
-@@ -15,6 +15,12 @@
+@@ -14,6 +14,12 @@
+ #include "npt_shared_texture.h"          /* shared format + export helpers */
  
  #include "virtio/virtio-gpu/wddm_hw.h"   /* VIOGPU resource / shared-allocation ABI */
- 
++
 +#ifdef VGPU_DXVK_INPROC
 +void vgpuBltSourceRelease(PTRITON_DEVICE pD, PTRITON_RESOURCE r); /* vgpu_triton_backend.c */
 +BOOL vgpuDirectBlobScanout(void);
 +BOOL vgpuBlobScanout(void);                                          /* vgpu_triton_backend.c */
 +#endif
-+
+ 
  /* tritonQuery.c; the DDI table in tritonDDI.c carries the same prototype. */
  void APIENTRY tritonCheckFormatSupport(D3D10DDI_HDEVICE, DXGI_FORMAT, UINT *);
- 
 @@ -147,14 +153,14 @@
      d.CpuAccessFlags = d3d11Cpu;
      d.MiscFlags      = d3d11Misc;
@@ -2610,6 +2725,51 @@ diff --git a/src/virtio/neptune/triton/tritonResource.c b/src/virtio/neptune/tri
      for (UINT i = 0; i < so->plane_count && i < TRITON_SHARED_MAX_PLANES; i++) {
          desc.planes[i].offset = so->planes[i].offset;
          desc.planes[i].pitch  = so->planes[i].pitch;
+@@ -805,7 +872,9 @@
+     PTRITON_RESOURCE d  = (PTRITON_RESOURCE)(hDst.pDrvPrivate);
+     PTRITON_RESOURCE s  = (PTRITON_RESOURCE)(hSrc.pDrvPrivate);
+     if (!pD || !d || !s || !d->pResource || !s->pResource) return;
++    const BOOL locked = tritonDwmWorkBegin(pD);
+     ID3D11DeviceContext1_CopyResource(pD->pCtx1, d->pResource, s->pResource);
++    tritonDwmWorkEnd(pD, locked);
+ }
+ 
+ void APIENTRY
+@@ -819,9 +888,11 @@
+     PTRITON_RESOURCE d  = (PTRITON_RESOURCE)(hDst.pDrvPrivate);
+     PTRITON_RESOURCE s  = (PTRITON_RESOURCE)(hSrc.pDrvPrivate);
+     if (!pD || !d || !s || !d->pResource || !s->pResource) return;
++    const BOOL locked = tritonDwmWorkBegin(pD);
+     ID3D11DeviceContext1_CopySubresourceRegion(
+         pD->pCtx1, d->pResource, DstSubresource, DstX, DstY, DstZ,
+         s->pResource, SrcSubresource, (const D3D11_BOX *)(pSrcBox));
++    tritonDwmWorkEnd(pD, locked);
+ }
+ 
+ void APIENTRY
+@@ -835,9 +906,11 @@
+     PTRITON_RESOURCE d  = (PTRITON_RESOURCE)(hDst.pDrvPrivate);
+     PTRITON_RESOURCE s  = (PTRITON_RESOURCE)(hSrc.pDrvPrivate);
+     if (!pD || !d || !s || !d->pResource || !s->pResource) return;
++    const BOOL locked = tritonDwmWorkBegin(pD);
+     ID3D11DeviceContext1_CopySubresourceRegion1(
+         pD->pCtx1, d->pResource, DstSubresource, DstX, DstY, DstZ,
+         s->pResource, SrcSubresource, (const D3D11_BOX *)(pSrcBox), CopyFlags);
++    tritonDwmWorkEnd(pD, locked);
+ }
+ 
+ void APIENTRY
+@@ -850,8 +923,10 @@
+     PTRITON_RESOURCE d  = (PTRITON_RESOURCE)(hDst.pDrvPrivate);
+     PTRITON_RESOURCE s  = (PTRITON_RESOURCE)(hSrc.pDrvPrivate);
+     if (!pD || !d || !s || !d->pResource || !s->pResource) return;
++    const BOOL locked = tritonDwmWorkBegin(pD);
+     ID3D11DeviceContext1_ResolveSubresource(
+         pD->pCtx1, d->pResource, DstSubresource, s->pResource, SrcSubresource, Format);
++    tritonDwmWorkEnd(pD, locked);
+ }
+ 
+ /* D3D11 tracks hazards on the immediate context; nothing to do here. */
 diff --git a/src/virtio/neptune/triton/tritonResource12.c b/src/virtio/neptune/triton/tritonResource12.c
 index 2a23e5b..157be98 100644
 --- a/src/virtio/neptune/triton/tritonResource12.c
@@ -2662,7 +2822,7 @@ diff --git a/src/virtio/virtio-gpu/wddm_hw.h b/src/virtio/virtio-gpu/wddm_hw.h
  {
      return (HANDLE)(ULONG_PTR)v;
  }
-@@ -154,6 +154,23 @@
+@@ -154,6 +154,25 @@
  // wait for that frame.  No payload.
  #define VIOGPU_PRESENT_GATE_HINT     0x402
  
@@ -2682,11 +2842,13 @@ diff --git a/src/virtio/virtio-gpu/wddm_hw.h b/src/virtio/virtio-gpu/wddm_hw.h
 +// vgpu: the GPU finished the readback of the VIOGPU_BLT_ASYNC job that
 +// returned this token (the UMD saw its fence complete); retire it.
 +#define VIOGPU_BLT_READY             0x502
++// Id == 0 begins a compositor frame and returns its ID; a nonzero ID retires it.
++#define VIOGPU_DWM_FRAME             0x503
 +
  #pragma pack(1)
  typedef struct _VIOGPU_DISP_MODE
  {
-@@ -311,6 +328,35 @@
+@@ -311,6 +330,33 @@
  #pragma pack()
  
  #pragma pack(1)
@@ -2701,9 +2863,7 @@ diff --git a/src/virtio/virtio-gpu/wddm_hw.h b/src/virtio/virtio-gpu/wddm_hw.h
 +    ULONG DstX;           // top-left of the updated box in the framebuffer
 +    ULONG DstY;
 +    ULONG NeedFull;       // out: the KMD framebuffer was (re)created; send the whole frame next time
-+    ULONG FrameId;        // the compositor's frame number (0: untracked).  Width = Height = 0 marks the
-+                          // frame's BEGIN (its GPU work is about to be submitted; no pixels); a copy
-+                          // marks its END (that work finished).  Orders blt-present copies (KMD).
++    ULONG Reserved;       // formerly the framebuffer-only composition marker
 +} VIOGPU_FB_PRESENT_REQ;
 +#pragma pack()
 +
@@ -5133,3 +5293,159 @@ diff --git a/src/virtio/neptune/triton/tritonSharedBridge.h b/src/virtio/neptune
     uint32_t create_ctx_id;
     uint32_t plane_count;
     uint32_t texture_layout;
+diff --git a/src/virtio/neptune/triton/tritonQuery.c b/src/virtio/neptune/triton/tritonQuery.c
+--- a/src/virtio/neptune/triton/tritonQuery.c
++++ b/src/virtio/neptune/triton/tritonQuery.c
+@@ -702,8 +702,10 @@
+     default: break;
+     }
+     if (pView) {
++        const BOOL locked = tritonDwmWorkBegin(pD);
+         ID3D11DeviceContext1_ClearView(pD->pCtx1, pView, Color,
+                                        (const D3D11_RECT *)(pRect), NumRects);
++        tritonDwmWorkEnd(pD, locked);
+     }
+ }
+ 
+diff --git a/src/virtio/neptune/triton/tritonState.c b/src/virtio/neptune/triton/tritonState.c
+--- a/src/virtio/neptune/triton/tritonState.c
++++ b/src/virtio/neptune/triton/tritonState.c
+@@ -571,7 +571,9 @@
+ {
+     PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
+     if (!pD) return;
++    const BOOL locked = tritonDwmWorkBegin(pD);
+     ID3D11DeviceContext1_Draw(pD->pCtx1, VertexCount, StartVertexLocation);
++    tritonDwmWorkEnd(pD, locked);
+ }
+ 
+ void APIENTRY
+@@ -580,7 +582,9 @@
+ {
+     PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
+     if (!pD) return;
++    const BOOL locked = tritonDwmWorkBegin(pD);
+     ID3D11DeviceContext1_DrawIndexed(pD->pCtx1, IndexCount, StartIndexLocation, BaseVertexLocation);
++    tritonDwmWorkEnd(pD, locked);
+ }
+ 
+ void APIENTRY
+@@ -590,8 +594,10 @@
+ {
+     PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
+     if (!pD) return;
++    const BOOL locked = tritonDwmWorkBegin(pD);
+     ID3D11DeviceContext1_DrawInstanced(pD->pCtx1, VertexCountPerInstance, InstanceCount,
+                                        StartVertexLocation, StartInstanceLocation);
++    tritonDwmWorkEnd(pD, locked);
+ }
+ 
+ void APIENTRY
+@@ -601,9 +607,11 @@
+ {
+     PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
+     if (!pD) return;
++    const BOOL locked = tritonDwmWorkBegin(pD);
+     ID3D11DeviceContext1_DrawIndexedInstanced(pD->pCtx1, IndexCountPerInstance, InstanceCount,
+                                               StartIndexLocation, BaseVertexLocation,
+                                               StartInstanceLocation);
++    tritonDwmWorkEnd(pD, locked);
+ }
+ 
+ void APIENTRY
+@@ -611,7 +619,9 @@
+ {
+     PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
+     if (!pD) return;
++    const BOOL locked = tritonDwmWorkBegin(pD);
+     ID3D11DeviceContext1_DrawAuto(pD->pCtx1);
++    tritonDwmWorkEnd(pD, locked);
+ }
+ 
+ void APIENTRY
+@@ -621,8 +631,10 @@
+     PTRITON_DEVICE   pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
+     PTRITON_RESOURCE r  = (PTRITON_RESOURCE)(hBuf.pDrvPrivate);
+     if (!pD || !r || !r->pResource) return;
++    const BOOL locked = tritonDwmWorkBegin(pD);
+     ID3D11DeviceContext1_DrawInstancedIndirect(
+         pD->pCtx1, (ID3D11Buffer *)r->pResource, Offset);
++    tritonDwmWorkEnd(pD, locked);
+ }
+ 
+ void APIENTRY
+@@ -632,8 +644,10 @@
+     PTRITON_DEVICE   pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
+     PTRITON_RESOURCE r  = (PTRITON_RESOURCE)(hBuf.pDrvPrivate);
+     if (!pD || !r || !r->pResource) return;
++    const BOOL locked = tritonDwmWorkBegin(pD);
+     ID3D11DeviceContext1_DrawIndexedInstancedIndirect(
+         pD->pCtx1, (ID3D11Buffer *)r->pResource, Offset);
++    tritonDwmWorkEnd(pD, locked);
+ }
+ 
+ void APIENTRY
+@@ -641,7 +655,9 @@
+ {
+     PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
+     if (!pD) return;
++    const BOOL locked = tritonDwmWorkBegin(pD);
+     ID3D11DeviceContext1_Dispatch(pD->pCtx1, X, Y, Z);
++    tritonDwmWorkEnd(pD, locked);
+ }
+ 
+ void APIENTRY
+@@ -651,8 +667,10 @@
+     PTRITON_DEVICE   pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
+     PTRITON_RESOURCE r  = (PTRITON_RESOURCE)(hBuf.pDrvPrivate);
+     if (!pD || !r || !r->pResource) return;
++    const BOOL locked = tritonDwmWorkBegin(pD);
+     ID3D11DeviceContext1_DispatchIndirect(
+         pD->pCtx1, (ID3D11Buffer *)r->pResource, Offset);
++    tritonDwmWorkEnd(pD, locked);
+ }
+ 
+ /* ---------- Stream output ---------- */
+diff --git a/src/virtio/neptune/triton/tritonView.c b/src/virtio/neptune/triton/tritonView.c
+--- a/src/virtio/neptune/triton/tritonView.c
++++ b/src/virtio/neptune/triton/tritonView.c
+@@ -285,7 +285,9 @@
+     PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
+     PTRITON_RTVIEW v  = (PTRITON_RTVIEW)(hRTV.pDrvPrivate);
+     if (!pD || !v || !v->pRTV) return;
++    const BOOL locked = tritonDwmWorkBegin(pD);
+     ID3D11DeviceContext1_ClearRenderTargetView(pD->pCtx1, v->pRTV, color);
++    tritonDwmWorkEnd(pD, locked);
+ }
+ 
+ void APIENTRY
+@@ -297,7 +299,9 @@
+     PTRITON_DSVIEW v  = (PTRITON_DSVIEW)(hDSV.pDrvPrivate);
+     if (!pD || !v || !v->pDSV) return;
+     /* DDI uses identical bit layout to D3D11_CLEAR_DEPTH/_STENCIL. */
++    const BOOL locked = tritonDwmWorkBegin(pD);
+     ID3D11DeviceContext1_ClearDepthStencilView(pD->pCtx1, v->pDSV, Flags, Depth, Stencil);
++    tritonDwmWorkEnd(pD, locked);
+ }
+ 
+ void APIENTRY
+@@ -794,7 +798,9 @@
+     PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
+     PTRITON_UAVIEW v  = (PTRITON_UAVIEW)(hUAV.pDrvPrivate);
+     if (!pD || !v || !v->pUAV) return;
++    const BOOL locked = tritonDwmWorkBegin(pD);
+     ID3D11DeviceContext1_ClearUnorderedAccessViewUint(pD->pCtx1, v->pUAV, Values);
++    tritonDwmWorkEnd(pD, locked);
+ }
+ 
+ void APIENTRY
+@@ -804,7 +810,9 @@
+     PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
+     PTRITON_UAVIEW v  = (PTRITON_UAVIEW)(hUAV.pDrvPrivate);
+     if (!pD || !v || !v->pUAV) return;
++    const BOOL locked = tritonDwmWorkBegin(pD);
+     ID3D11DeviceContext1_ClearUnorderedAccessViewFloat(pD->pCtx1, v->pUAV, Values);
++    tritonDwmWorkEnd(pD, locked);
+ }
+ 
+ void APIENTRY
