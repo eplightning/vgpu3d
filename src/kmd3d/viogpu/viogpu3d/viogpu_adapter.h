@@ -147,6 +147,7 @@ class VioGpuAdapter final : public HandleBase<"VIOGADAP"_M, VioGpuAdapter>, IVio
         LIST_ENTRY Entry;
         VioGpuAllocation *Src;
         VioGpuAllocation *Dst;
+        const VioGpuBltShadow *Shadow;
         VIOGPU_BLT_CPU_COPY_CMD Body;
         void (*Cb)(void *, void *, void *); // VioGpuCommand::QueueRunningCb
         void *Ctx;
@@ -266,7 +267,8 @@ class VioGpuAdapter final : public HandleBase<"VIOGADAP"_M, VioGpuAdapter>, IVio
     NTSTATUS StopDeviceAndReleasePostDisplayOwnership(_In_ D3DDDI_VIDEO_PRESENT_TARGET_ID TargetId,
                                                       _Out_ DXGK_DISPLAY_INFORMATION *pDisplayInfo);
     // TRUE transfers packet completion to the blt worker.
-    BOOLEAN BltCopyOrDefer(VioGpuAllocation *src, VioGpuAllocation *dst, const VIOGPU_BLT_CPU_COPY_CMD *body,
+    BOOLEAN BltCopyOrDefer(VioGpuAllocation *src, VioGpuAllocation *dst, const VioGpuBltShadow *shadow,
+                           const VIOGPU_BLT_CPU_COPY_CMD *body,
                            void (*cb)(void *, void *, void *), void *ctx);
     NTSTATUS SetPointerShape(_In_ CONST DXGKARG_SETPOINTERSHAPE *pSetPointerShape);
     NTSTATUS SetPointerPosition(_In_ CONST DXGKARG_SETPOINTERPOSITION *pSetPointerPosition);

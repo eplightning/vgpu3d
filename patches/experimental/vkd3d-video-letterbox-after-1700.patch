@@ -1,0 +1,135 @@
+--- a/libs/vkd3d/command.c
++++ b/libs/vkd3d/command.c
+@@ -23380,6 +23380,7 @@
+     struct vkd3d_video_process_args args = {0};
+     struct vkd3d_scratch_allocation scratch;
+     struct d3d12_resource *src, *dst;
++    const D3D12_RECT *target_rect;
+     VkImageLayout dst_layout;
+     VkCommandBuffer cmd;
+     VkDeviceSize size;
+@@ -23407,21 +23408,23 @@
+                 src->desc.Format, dst->desc.Format, filter_levels, &args))
+         goto unsupported;
+ 
+-    if (output->TargetRectangle.right > output->TargetRectangle.left
+-            && output->TargetRectangle.bottom > output->TargetRectangle.top
+-            && (output->TargetRectangle.left != transform->DestinationRectangle.left
+-                || output->TargetRectangle.top != transform->DestinationRectangle.top
+-                || output->TargetRectangle.right != transform->DestinationRectangle.right
+-                || output->TargetRectangle.bottom != transform->DestinationRectangle.bottom))
++    target_rect = &output->TargetRectangle;
++    if (target_rect->right <= target_rect->left || target_rect->bottom <= target_rect->top)
++        target_rect = &transform->DestinationRectangle;
++    if (!d3d12_video_rectangle_valid(target_rect, dst))
+         goto unsupported;
+ 
+     args.source_offset[0] = transform->SourceRectangle.left;
+     args.source_offset[1] = transform->SourceRectangle.top;
+     args.source_size[0] = transform->SourceRectangle.right - transform->SourceRectangle.left;
+     args.source_size[1] = transform->SourceRectangle.bottom - transform->SourceRectangle.top;
++    args.destination_offset[0] = transform->DestinationRectangle.left - target_rect->left;
++    args.destination_offset[1] = transform->DestinationRectangle.top - target_rect->top;
+     args.destination_size[0] = transform->DestinationRectangle.right - transform->DestinationRectangle.left;
+     args.destination_size[1] = transform->DestinationRectangle.bottom - transform->DestinationRectangle.top;
+-    size = (VkDeviceSize)args.destination_size[0] * args.destination_size[1] * sizeof(uint32_t);
++    args.target_size[0] = target_rect->right - target_rect->left;
++    args.target_size[1] = target_rect->bottom - target_rect->top;
++    size = (VkDeviceSize)args.target_size[0] * args.target_size[1] * sizeof(uint32_t);
+ 
+     if (size > limits->maxStorageBufferRange
+             || !d3d12_command_allocator_allocate_scratch_memory(list->allocator,
+@@ -23474,7 +23477,7 @@
+     VK_CALL(vkCmdPushDescriptorSetKHR(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+             ops->pipeline_layout, 0, ARRAY_SIZE(writes), writes));
+     VK_CALL(vkCmdPushConstants(cmd, ops->pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(args), &args));
+-    VK_CALL(vkCmdDispatch(cmd, (args.destination_size[0] + 7) / 8, (args.destination_size[1] + 7) / 8, 1));
++    VK_CALL(vkCmdDispatch(cmd, (args.target_size[0] + 7) / 8, (args.target_size[1] + 7) / 8, 1));
+ 
+     dst_layout = d3d12_resource_pick_layout(dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+     buffer_barrier.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+@@ -23491,9 +23494,9 @@
+     region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+     region.imageSubresource.baseArrayLayer = output->OutputStream[0].Subresource;
+     region.imageSubresource.layerCount = 1;
+-    region.imageOffset.x = transform->DestinationRectangle.left;
+-    region.imageOffset.y = transform->DestinationRectangle.top;
+-    region.imageExtent = (VkExtent3D){args.destination_size[0], args.destination_size[1], 1};
++    region.imageOffset.x = target_rect->left;
++    region.imageOffset.y = target_rect->top;
++    region.imageExtent = (VkExtent3D){args.target_size[0], args.target_size[1], 1};
+ 
+     image_barrier.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+     image_barrier.srcAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+--- a/libs/vkd3d/video.c
++++ b/libs/vkd3d/video.c
+@@ -187,6 +187,7 @@
+ 
+     args->conversion = video_conversion(src, processor->input.ColorSpace);
+     args->bgra = dst != DXGI_FORMAT_R8G8B8A8_UNORM;
++    memcpy(args->background, processor->output.BackgroundColor, sizeof(args->background));
+     return true;
+ }
+ 
+--- a/libs/vkd3d/vkd3d_private.h
++++ b/libs/vkd3d/vkd3d_private.h
+@@ -5202,9 +5202,12 @@
+ 
+ struct vkd3d_video_process_args
+ {
++    float background[4];
+     int32_t source_offset[2];
+     uint32_t source_size[2];
++    int32_t destination_offset[2];
+     uint32_t destination_size[2];
++    uint32_t target_size[2];
+     uint32_t conversion;
+     uint32_t bgra;
+ };
+--- a/libs/vkd3d/shaders/cs_video_process.comp
++++ b/libs/vkd3d/shaders/cs_video_process.comp
+@@ -10,9 +10,12 @@
+ };
+ layout(push_constant) uniform Parameters
+ {
++    vec4 background;
+     ivec2 source_offset;
+     uvec2 source_size;
++    ivec2 destination_offset;
+     uvec2 destination_size;
++    uvec2 target_size;
+     uint conversion;
+     uint bgra;
+ } args;
+@@ -20,11 +23,22 @@
+ void main()
+ {
+     uvec2 p = gl_GlobalInvocationID.xy;
+-    if (any(greaterThanEqual(p, args.destination_size)))
++    if (any(greaterThanEqual(p, args.target_size)))
+         return;
+ 
++    uint index = p.y * args.target_size.x + p.x;
++    ivec2 video_p = ivec2(p) - args.destination_offset;
++    if (any(lessThan(video_p, ivec2(0))) || any(greaterThanEqual(uvec2(video_p), args.destination_size)))
++    {
++        vec3 rgb = args.background.rgb;
++        if (args.bgra != 0u)
++            rgb = rgb.bgr;
++        pixels[index] = packUnorm4x8(vec4(rgb, 1.0));
++        return;
++    }
++
+     ivec2 s = args.source_offset + ivec2(min(args.source_size - 1u,
+-        ((2u * p + 1u) * args.source_size) / (2u * args.destination_size)));
++        ((2u * uvec2(video_p) + 1u) * args.source_size) / (2u * args.destination_size)));
+     vec3 rgb = texelFetch(luma_or_rgb, s, 0).rgb;
+     if (args.conversion != 0u)
+     {
+@@ -42,5 +56,5 @@
+     }
+     if (args.bgra != 0u)
+         rgb = rgb.bgr;
+-    pixels[p.y * args.destination_size.x + p.x] = packUnorm4x8(vec4(rgb, 1.0));
++    pixels[index] = packUnorm4x8(vec4(rgb, 1.0));
+ }

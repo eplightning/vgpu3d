@@ -1640,6 +1640,33 @@ NTSTATUS VioGpuAdapter::Escape(_In_ CONST DXGKARG_ESCAPE *pEscape)
                 KeReleaseSpinLock(&m_PendingCreateLock, irql);
                 break;
             }
+        case VIOGPU_BLT_SHADOW:
+            {
+                VIOGPU_BLT_SHADOW_REQ &request = pVioGpuEscape->BltShadow;
+                if (pVioGpuEscape->DataLength < sizeof(request) || !pEscape->hDevice)
+                {
+                    return STATUS_INVALID_PARAMETER;
+                }
+                VioGpuAllocation *allocation = EscapeAllocationRef(0, request.Allocation);
+                if (!allocation)
+                {
+                    return STATUS_INVALID_PARAMETER;
+                }
+                if (!allocation->IsOpenOn(VioGpuDevice::FromHandle(pEscape->hDevice)))
+                {
+                    status = STATUS_ACCESS_DENIED;
+                }
+                else if (request.Pixels)
+                {
+                    status = allocation->PublishBltShadow(request);
+                }
+                else
+                {
+                    request.Needed = allocation->BeginBltShadow();
+                }
+                allocation->Release();
+                break;
+            }
         case VIOGPU_RES_RELEASE_WINDOW:
             {
                 size = sizeof(VIOGPU_RES_RELEASE_REQ);
@@ -3877,7 +3904,8 @@ NTSTATUS VioGpuAdapter::SetPointerPosition(_In_ CONST DXGKARG_SETPOINTERPOSITION
 // Deferred blt-present copies (see m_BltPending)
 // ---------------------------------------------------------------------------
 
-BOOLEAN VioGpuAdapter::BltCopyOrDefer(VioGpuAllocation *src, VioGpuAllocation *dst, const VIOGPU_BLT_CPU_COPY_CMD *body,
+BOOLEAN VioGpuAdapter::BltCopyOrDefer(VioGpuAllocation *src, VioGpuAllocation *dst,
+                                     const VioGpuBltShadow *shadow, const VIOGPU_BLT_CPU_COPY_CMD *body,
                                      void (*cb)(void *, void *, void *), void *ctx)
 {
     PAGED_CODE();
@@ -3894,13 +3922,15 @@ BOOLEAN VioGpuAdapter::BltCopyOrDefer(VioGpuAllocation *src, VioGpuAllocation *d
     {
         d->Src = src;
         d->Dst = dst;
+        d->Shadow = shadow;
         d->Body = *body;
         d->Cb = cb;
         d->Ctx = ctx;
         d->Queued = now;
         InsertTailList(&m_BltPending, &d->Entry);
     }
-    else if (!src->CpuBltTo(dst, body->rects, body->count, body->dx, body->dy))
+    else if (!(shadow ? dst->CpuBltFrom(shadow, body->rects, body->count, body->dx, body->dy)
+                      : src->CpuBltTo(dst, body->rects, body->count, body->dx, body->dy)))
     {
         DbgPrint(TRACE_LEVEL_ERROR, ("%s inline blt copy failed\n", __FUNCTION__));
     }
@@ -3963,7 +3993,8 @@ void VioGpuAdapter::BltFlush(BOOLEAN copy, BOOLEAN all)
         }
         RemoveEntryList(&p->Entry);
         InsertTailList(&due, &p->Entry);
-        if (copy && !p->Src->CpuBltTo(p->Dst, p->Body.rects, p->Body.count, p->Body.dx, p->Body.dy))
+        if (copy && !(p->Shadow ? p->Dst->CpuBltFrom(p->Shadow, p->Body.rects, p->Body.count, p->Body.dx, p->Body.dy)
+                                : p->Src->CpuBltTo(p->Dst, p->Body.rects, p->Body.count, p->Body.dx, p->Body.dy)))
         {
             DbgPrint(TRACE_LEVEL_ERROR, ("%s deferred blt copy failed\n", __FUNCTION__));
         }

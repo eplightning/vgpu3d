@@ -19,6 +19,17 @@ class VioGpuResource final : public HandleBase<"VIOGRESO"_M, VioGpuResource>
 
 class VioGpuAllocation;
 
+struct VioGpuBltShadow
+{
+    static void Free(VioGpuBltShadow *shadow);
+
+    HANDLE Thread;
+    SIZE_T Bytes;
+    LONG Width;
+    LONG Height;
+    UCHAR Pixels[1];
+};
+
 class VioGpuAllocationLockGuard
 {
   friend class VioGpuAllocation;
@@ -179,6 +190,11 @@ class VioGpuAllocation final : public HandleBase<"VIOGALLO"_M, VioGpuAllocation>
     // TRANSFER_TO_HOST / host copy / TRANSFER_FROM_HOST round trip.  FALSE
     // (nothing copied) when either side is a blob, not 32 bpp linear or not
     // fully resident; the caller then takes the virgl path.
+    BOOLEAN BeginBltShadow();
+    NTSTATUS PublishBltShadow(const VIOGPU_BLT_SHADOW_REQ &request);
+    VioGpuBltShadow *TakeBltShadow();
+    BOOLEAN AcceptsCpuBlt() const;
+    BOOLEAN CpuBltFrom(const VioGpuBltShadow *shadow, const RECT *rects, UINT count, INT dx, INT dy);
     BOOLEAN CpuBltTo(VioGpuAllocation *dst, const RECT *rects, UINT count, INT dx, INT dy);
     // The static part of CpuBltTo's checks (formats, sizes, no blobs): whether a copy can be deferred.
     BOOLEAN CanCpuBltTo(VioGpuAllocation *dst);
@@ -330,6 +346,9 @@ class VioGpuAllocation final : public HandleBase<"VIOGALLO"_M, VioGpuAllocation>
     static constexpr ULONGLONG GPUMMU_PAGE_UNFILLED = ~0ull;
     ULONGLONG *m_GpummuPages = NULL;
     size_t m_GpummuFilled = 0;
+
+    LONG m_BltShadowNeeded = 0;
+    VioGpuBltShadow *m_BltShadow = NULL;
 
     // Kernel mapping of m_GpummuPages for CpuBltTo, built on first use and
     // dropped whenever residency changes a page (allocation lock held).

@@ -172,6 +172,7 @@ typedef struct _VIOGPU_ADAPTERINFO
 #define VIOGPU_BLT_READY             0x502
 // Id == 0 begins a compositor frame and returns its ID; a nonzero ID retires it.
 #define VIOGPU_DWM_FRAME             0x503
+#define VIOGPU_BLT_SHADOW            0x504
 
 #pragma pack(1)
 typedef struct _VIOGPU_DISP_MODE
@@ -357,6 +358,18 @@ typedef struct _VIOGPU_BLT_ASYNC_REQ
 } VIOGPU_BLT_ASYNC_REQ;
 #pragma pack()
 
+#pragma pack(1)
+typedef struct _VIOGPU_BLT_SHADOW_REQ
+{
+    VIOGPU_UM_PTR Pixels;
+    ULONG Allocation;
+    ULONG Pitch;
+    ULONG Width;
+    ULONG Height;
+    ULONG Needed; // out for a request without pixels
+} VIOGPU_BLT_SHADOW_REQ;
+#pragma pack()
+
 typedef struct _VIOGPU_ESCAPE
 {
     USHORT Type;
@@ -384,6 +397,7 @@ typedef struct _VIOGPU_ESCAPE
         VIOGPU_FB_PRESENT_REQ FbPresent;
 
         VIOGPU_BLT_ASYNC_REQ BltAsync;
+        VIOGPU_BLT_SHADOW_REQ BltShadow;
     } DUMMYUNIONNAME;
 } VIOGPU_ESCAPE, *PVIOGPU_ESCAPE;
 #pragma pack()

@@ -13,11 +13,13 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdarg.h>
 #include <string.h>
 
 #define WIN32_NO_STATUS
 #include <windows.h>
 #undef WIN32_NO_STATUS
+#include <evntprov.h>
 #include <ntstatus.h>
 
 #include "triton.h" /* windows, winternl, d3dkmthk, d3d10umddi, d3d11_3/4, dxgiddi */
@@ -29,14 +31,47 @@
 #include <vulkan/vulkan.h>
 
 static HMODULE g_self;
+static INIT_ONCE present_trace_once = INIT_ONCE_STATIC_INIT;
+static REGHANDLE present_trace_provider;
+static const GUID present_trace_guid =
+   {0x44174f85, 0xa3cd, 0x4358, {0x98, 0x3a, 0x93, 0x98, 0x83, 0x31, 0xfb, 0x78}};
+
+static BOOL CALLBACK
+vgpu_register_present_trace(PINIT_ONCE once, PVOID param, PVOID *context)
+{
+   (void)once;
+   (void)param;
+   (void)context;
+   return EventRegister(&present_trace_guid, NULL, NULL, &present_trace_provider) == ERROR_SUCCESS;
+}
+
+BOOL
+vgpuPresentTraceEnabled(void)
+{
+   return InitOnceExecuteOnce(&present_trace_once, vgpu_register_present_trace, NULL, NULL) &&
+          EventProviderEnabled(present_trace_provider, 4, 0);
+}
+
+void
+vgpuPresentTrace(const WCHAR *format, ...)
+{
+   WCHAR text[512];
+   va_list args;
+   va_start(args, format);
+   int length = _vsnwprintf_s(text, ARRAYSIZE(text), _TRUNCATE, format, args);
+   va_end(args);
+   if (length >= 0)
+      EventWriteString(present_trace_provider, 4, 0, text);
+}
 
 BOOL WINAPI DllMain(HINSTANCE hInst, DWORD fdwReason, LPVOID lpvReserved)
 {
-   (void)lpvReserved;
    if (fdwReason == DLL_PROCESS_ATTACH) {
       g_self = hInst;
       DisableThreadLibraryCalls(hInst);
       TR_LOG("vgpu UMD (Triton DDI + DXVK) DLL_PROCESS_ATTACH");
+   } else if (fdwReason == DLL_PROCESS_DETACH && !lpvReserved && present_trace_provider) {
+      EventUnregister(present_trace_provider);
    }
    return TRUE;
 }

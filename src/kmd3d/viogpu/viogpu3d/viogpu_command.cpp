@@ -72,6 +72,7 @@ VioGpuCommand::~VioGpuCommand()
         m_privBodyCopy = NULL;
     }
 
+    VioGpuBltShadow::Free(m_BltShadow);
     m_pCommander->Unstamp(this);
 }
 
@@ -654,7 +655,7 @@ void VioGpuCommand::Run()
                     }
                     // Completion tells DWM the window changed, so it must follow the copy.
                     AddPending();
-                    if (m_pAdapter->BltCopyOrDefer(src, dst, &body, VioGpuCommand::QueueRunningCb, this))
+                    if (m_pAdapter->BltCopyOrDefer(src, dst, m_BltShadow, &body, VioGpuCommand::QueueRunningCb, this))
                     {
                         return;
                     }

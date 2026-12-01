@@ -86,6 +86,7 @@ struct vgpu_blt_frame {
    LONG heldAfterFailure;
    LONG refs;
    D3DKMT_HANDLE allocation;
+   D3DKMT_HANDLE shadowFor;
    ID3D12Resource *readback;
    D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprints[2];
    UINT64 capacity;
@@ -208,8 +209,8 @@ vgpuReleaseFailedBlts(PTRITON12_QUEUE queue)
 }
 
 static HRESULT
-vgpu_allocate_blt_source(PTRITON12_DEVICE dev, UINT width, UINT height, ULONGLONG cookie,
-                         D3DKMT_HANDLE *handle)
+vgpu_allocate_blt_source(PTRITON12_DEVICE dev, UINT width, UINT height,
+                         ULONGLONG cookie, D3DKMT_HANDLE *handle)
 {
    VIOGPU_CREATE_ALLOCATION_EXCHANGE_EX exchange = {0};
    vgpuInitBltAllocation(&exchange.Base, width, height);
@@ -238,13 +239,21 @@ vgpu_allocate_blt_source(PTRITON12_DEVICE dev, UINT width, UINT height, ULONGLON
    return SUCCEEDED(hr) && !map.VirtualAddress ? E_FAIL : hr;
 }
 
+BOOL
+vgpuNeedsBltShadow(PTRITON12_DEVICE dev, D3DKMT_HANDLE allocation)
+{
+   VIOGPU_ESCAPE esc = { .Type = VIOGPU_BLT_SHADOW, .DataLength = sizeof(esc.BltShadow) };
+   esc.BltShadow.Allocation = allocation;
+   return SUCCEEDED(tritonKmEscape(&dev->Km, &esc)) && esc.BltShadow.Needed;
+}
+
 HRESULT
 vgpuRecordBlt(PTRITON12_LIST list, PTRITON12_RESOURCE src, ULONGLONG cookie, D3DKMT_HANDLE *handle)
 {
    PTRITON12_DEVICE dev = list->pDev;
-   if (!dev->pUMCallbacks->pfnAllocateCb || !dev->pUMCallbacks->pfnDeallocateCb ||
+   if (handle && (!dev->pUMCallbacks->pfnAllocateCb || !dev->pUMCallbacks->pfnDeallocateCb ||
        !dev->KTCallbacks.pfnMapGpuVirtualAddressCb || !dev->KTCallbacks.pfnLock2Cb ||
-       !dev->KTCallbacks.pfnUnlock2Cb)
+       !dev->KTCallbacks.pfnUnlock2Cb))
       return E_NOTIMPL;
 
    D3D12_RESOURCE_DESC tex;
@@ -259,6 +268,7 @@ vgpuRecordBlt(PTRITON12_LIST list, PTRITON12_RESOURCE src, ULONGLONG cookie, D3D
       return E_OUTOFMEMORY;
    frame->refs = 1;
    frame->nv12 = nv12;
+   frame->shadowFor = handle ? 0 : src->hKMAllocation;
    frame->rowBytes = (UINT)tex.Width * 4;
    const UINT planes = nv12 ? 2 : 1;
    UINT rows[2];
@@ -296,9 +306,11 @@ vgpuRecordBlt(PTRITON12_LIST list, PTRITON12_RESOURCE src, ULONGLONG cookie, D3D
          goto fail;
       frame->capacity = size;
    }
-   hr = vgpu_allocate_blt_source(dev, (UINT)tex.Width, tex.Height, cookie, &frame->allocation);
-   if (FAILED(hr))
-      goto fail;
+   if (handle) {
+      hr = vgpu_allocate_blt_source(dev, (UINT)tex.Width, tex.Height, cookie, &frame->allocation);
+      if (FAILED(hr))
+         goto fail;
+   }
 
    D3D12_TEXTURE_COPY_LOCATION from = {0}, to = {0};
    from.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
@@ -310,7 +322,8 @@ vgpuRecordBlt(PTRITON12_LIST list, PTRITON12_RESOURCE src, ULONGLONG cookie, D3D
       to.PlacedFootprint = frame->footprints[plane];
       ID3D12GraphicsCommandList_CopyTextureRegion(list->pList, &to, 0, 0, 0, &from, NULL);
    }
-   InterlockedIncrement(&frame->refs);
+   if (handle)
+      InterlockedIncrement(&frame->refs);
    EnterCriticalSection(&dev->QueueLock);
    frame->next = list->blts;
    list->blts = frame;
@@ -319,9 +332,11 @@ vgpuRecordBlt(PTRITON12_LIST list, PTRITON12_RESOURCE src, ULONGLONG cookie, D3D
    /* The runtime submits the kernel present after the DDI returns. Keep its
     * handle alive across list reset. Each present gets immutable storage;
     * VidMm retires prior allocations behind outstanding kernel packets. */
-   struct vgpu_blt_frame *previous = InterlockedExchangePointer((void *volatile *)&src->lastBlt, frame);
-   *handle = frame->allocation;
-   vgpuReleaseBlt(dev, previous);
+   if (handle) {
+      struct vgpu_blt_frame *previous = InterlockedExchangePointer((void *volatile *)&src->lastBlt, frame);
+      *handle = frame->allocation;
+      vgpuReleaseBlt(dev, previous);
+   }
    return S_OK;
 fail:
    vgpuReleaseBlt(dev, frame);
@@ -374,11 +389,33 @@ vgpuFinishBlts(PTRITON12_DEVICE dev, struct vgpu_blt_frame *frames)
       BYTE *mapped = NULL;
       D3D12_RANGE read = {0, f->readSize};
       HRESULT hr = ID3D12Resource_Map(f->readback, 0, &read, (void **)&mapped);
+      const D3D12_PLACED_SUBRESOURCE_FOOTPRINT *fp = &f->footprints[0];
+      if (f->shadowFor) {
+         if (SUCCEEDED(hr)) {
+            if (mapped) {
+               VIOGPU_ESCAPE esc = { .Type = VIOGPU_BLT_SHADOW, .DataLength = sizeof(esc.BltShadow) };
+               esc.BltShadow.Pixels = VioGpuUmPtr(mapped + fp->Offset);
+               esc.BltShadow.Allocation = f->shadowFor;
+               esc.BltShadow.Pitch = fp->Footprint.RowPitch;
+               esc.BltShadow.Width = f->rowBytes / 4;
+               esc.BltShadow.Height = fp->Footprint.Height;
+               hr = tritonKmEscape(&dev->Km, &esc);
+            } else {
+               hr = E_FAIL;
+            }
+            const D3D12_RANGE written = {0};
+            ID3D12Resource_Unmap(f->readback, 0, &written);
+         }
+         if (vgpuPresentTraceEnabled())
+            vgpuPresentTrace(L"BGRA blt shadow alloc=0x%x %ux%u hr=0x%08lx", f->shadowFor,
+                             f->rowBytes / 4, fp->Footprint.Height, (unsigned long)hr);
+         f->published = TRUE;
+         continue;
+      }
       if (FAILED(hr))
          return hr;
       D3DDDICB_LOCK2 lock = {0};
       lock.hAllocation = f->allocation;
-      const D3D12_PLACED_SUBRESOURCE_FOOTPRINT *fp = &f->footprints[0];
       hr = dev->KTCallbacks.pfnLock2Cb(dev->Km.hRTDevice, &lock);
       if (SUCCEEDED(hr)) {
          if (lock.pData && mapped) {
@@ -392,6 +429,20 @@ vgpuFinishBlts(PTRITON12_DEVICE dev, struct vgpu_blt_frame *frames)
                for (UINT y = 0; y < fp->Footprint.Height; y++)
                   memcpy(dst + (SIZE_T)y * f->rowBytes, src + (SIZE_T)y * fp->Footprint.RowPitch,
                          f->rowBytes);
+            if (vgpuPresentTraceEnabled()) {
+               UINT nonblack = 0, alpha = 0;
+               const UINT width = f->rowBytes / 4;
+               const UINT height = fp->Footprint.Height;
+               for (UINT y = 1; y <= 5; ++y)
+                  for (UINT x = 1; x <= 5; ++x) {
+                     const BYTE *pixel = dst + (SIZE_T)((UINT64)height * y / 6) * f->rowBytes +
+                                         (SIZE_T)((UINT64)width * x / 6) * 4;
+                     nonblack += (pixel[0] | pixel[1] | pixel[2]) != 0;
+                     alpha += pixel[3] != 0;
+                  }
+               vgpuPresentTrace(L"coherent ready alloc=0x%x %ux%u nv12=%u rgb=%u/25 alpha=%u/25",
+                                f->allocation, width, height, (unsigned)f->nv12, nonblack, alpha);
+            }
          } else {
             hr = E_FAIL;
          }

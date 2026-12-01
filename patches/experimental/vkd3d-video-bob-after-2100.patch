@@ -1,0 +1,213 @@
+--- a/libs/vkd3d/command.c
++++ b/libs/vkd3d/command.c
+@@ -23364,7 +23364,7 @@
+ static void d3d12_video_process_frames(struct d3d12_command_list *list, ID3D12VideoProcessor *processor,
+         const D3D12_VIDEO_PROCESS_OUTPUT_STREAM_ARGUMENTS *output, UINT input_count,
+         const D3D12_VIDEO_PROCESS_INPUT_STREAM *input, const D3D12_VIDEO_PROCESS_TRANSFORM *transform,
+-        const INT *filter_levels)
++        const INT *filter_levels, const D3D12_VIDEO_FIELD_TYPE *field_type, UINT output_index)
+ {
+     const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
+     const struct vkd3d_video_process_ops *ops = &list->device->meta_ops.video_process;
+@@ -23405,7 +23405,7 @@
+             || !d3d12_video_rectangle_valid(&transform->SourceRectangle, src)
+             || !d3d12_video_rectangle_valid(&transform->DestinationRectangle, dst)
+             || !vkd3d_video_processor_get_conversion(processor, list->device,
+-                src->desc.Format, dst->desc.Format, filter_levels, &args))
++                src->desc.Format, dst->desc.Format, filter_levels, field_type, output_index, &args))
+         goto unsupported;
+ 
+     target_rect = &output->TargetRectangle;
+@@ -23552,7 +23552,7 @@
+         return;
+     }
+     d3d12_video_process_frames(list, processor, output, input_count, &input->InputStream[0],
+-            &input->Transform, input->FilterLevels);
++            &input->Transform, input->FilterLevels, NULL, input->RateInfo.OutputIndex);
+ }
+ 
+ static void STDMETHODCALLTYPE d3d12_video_process_ProcessFrames1(ID3D12VideoProcessCommandList2 *iface,
+@@ -23560,13 +23560,13 @@
+ {
+     struct d3d12_command_list *list = impl_from_ID3D12GraphicsCommandList((d3d12_command_list_iface *)iface);
+ 
+-    if (input_count != 1 || !input || input->Flags || input->AlphaBlending.Enable || input->FieldType != D3D12_VIDEO_FIELD_TYPE_NONE)
++    if (input_count != 1 || !input || input->Flags || input->AlphaBlending.Enable)
+     {
+         d3d12_command_list_mark_as_invalid(list, "Unsupported video processor input options.\n");
+         return;
+     }
+     d3d12_video_process_frames(list, processor, output, input_count, &input->InputStream[0],
+-            &input->Transform, input->FilterLevels);
++            &input->Transform, input->FilterLevels, &input->FieldType, input->RateInfo.OutputIndex);
+ }
+ 
+ static void STDMETHODCALLTYPE d3d12_video_process_SetProtectedResourceSession(ID3D12VideoProcessCommandList2 *iface,
+--- a/libs/vkd3d/video.c
++++ b/libs/vkd3d/video.c
+@@ -164,11 +164,20 @@
+     }
+ }
+ 
++static bool video_field_type_supported(D3D12_VIDEO_FIELD_TYPE field_type)
++{
++    return field_type == D3D12_VIDEO_FIELD_TYPE_NONE
++            || field_type == D3D12_VIDEO_FIELD_TYPE_INTERLACED_TOP_FIELD_FIRST
++            || field_type == D3D12_VIDEO_FIELD_TYPE_INTERLACED_BOTTOM_FIELD_FIRST;
++}
++
+ bool vkd3d_video_processor_get_conversion(void *iface, struct d3d12_device *device,
+-        DXGI_FORMAT src, DXGI_FORMAT dst, const INT *filter_levels, struct vkd3d_video_process_args *args)
++        DXGI_FORMAT src, DXGI_FORMAT dst, const INT *filter_levels, const D3D12_VIDEO_FIELD_TYPE *field_type,
++        UINT output_index, struct vkd3d_video_process_args *args)
+ {
+     ID3D12VideoProcessor *processor_iface = iface;
+     struct d3d12_video_processor *processor;
++    D3D12_VIDEO_FIELD_TYPE field;
+     unsigned int i;
+ 
+     if (!processor_iface || processor_iface->lpVtbl != &d3d12_video_processor_vtbl)
+@@ -176,6 +185,19 @@
+     processor = impl_from_ID3D12VideoProcessor(processor_iface);
+     if (processor->device != device || src != processor->input.Format || dst != processor->output.Format)
+         return false;
++
++    field = field_type ? *field_type : processor->input.FieldType;
++    if (!video_field_type_supported(field))
++        return false;
++    if (field != D3D12_VIDEO_FIELD_TYPE_NONE)
++    {
++        if (processor->input.DeinterlaceMode != D3D12_VIDEO_PROCESS_DEINTERLACE_FLAG_BOB)
++            return false;
++
++        /* Bob emits the first field at output index zero, then alternates. */
++        args->bob_field = 1u + ((field == D3D12_VIDEO_FIELD_TYPE_INTERLACED_BOTTOM_FIELD_FIRST) ^ (output_index & 1u));
++    }
++
+     for (i = 0; i < ARRAY_SIZE(video_procamp_defaults); ++i)
+     {
+         if ((processor->input.FilterFlags & (1u << i)) && filter_levels[i] != video_procamp_defaults[i])
+@@ -260,7 +282,7 @@
+             memset(&support->SupportFlags, 0, sizeof(*support) -
+                     offsetof(D3D12_FEATURE_DATA_VIDEO_PROCESS_SUPPORT, SupportFlags));
+ 
+-            if (support->InputFieldType != D3D12_VIDEO_FIELD_TYPE_NONE
++            if (!video_field_type_supported(support->InputFieldType)
+                     || support->InputStereoFormat != D3D12_VIDEO_FRAME_STEREO_FORMAT_NONE
+                     || support->OutputStereoFormat != D3D12_VIDEO_FRAME_STEREO_FORMAT_NONE
+                     || !support->InputSample.Width || !support->InputSample.Height
+@@ -273,6 +295,8 @@
+                 return S_OK;
+ 
+             support->SupportFlags = D3D12_VIDEO_PROCESS_SUPPORT_FLAG_SUPPORTED;
++            if (support->InputFieldType != D3D12_VIDEO_FIELD_TYPE_NONE)
++                support->DeinterlaceSupport = D3D12_VIDEO_PROCESS_DEINTERLACE_FLAG_BOB;
+             support->FilterSupport = VIDEO_PROCAMP_FILTERS;
+             for (i = 0; i < ARRAY_SIZE(video_procamp_defaults); ++i)
+             {
+@@ -324,7 +348,11 @@
+     if (video_conversion(input->Format, input->ColorSpace) < 0
+             || !video_format_is_rgb(output->Format)
+             || output->ColorSpace != DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
+-            || input->FieldType != D3D12_VIDEO_FIELD_TYPE_NONE || input->DeinterlaceMode
++            || !video_field_type_supported(input->FieldType)
++            || (input->DeinterlaceMode != D3D12_VIDEO_PROCESS_DEINTERLACE_FLAG_NONE
++                && input->DeinterlaceMode != D3D12_VIDEO_PROCESS_DEINTERLACE_FLAG_BOB)
++            || (input->FieldType != D3D12_VIDEO_FIELD_TYPE_NONE
++                && input->DeinterlaceMode != D3D12_VIDEO_PROCESS_DEINTERLACE_FLAG_BOB)
+             || input->StereoFormat != D3D12_VIDEO_FRAME_STEREO_FORMAT_NONE || output->EnableStereo
+             || (input->FilterFlags & ~VIDEO_PROCAMP_FILTERS) || input->LumaKey.Enable || input->EnableOrientation
+             || input->EnableAlphaBlending || input->NumPastFrames || input->NumFutureFrames)
+--- a/libs/vkd3d/vkd3d_private.h
++++ b/libs/vkd3d/vkd3d_private.h
+@@ -84,6 +84,7 @@
+ struct d3d12_command_list;
+ struct d3d12_command_allocator;
+ struct vkd3d_video_process_args;
++enum D3D12_VIDEO_FIELD_TYPE;
+ struct d3d12_device;
+ struct d3d12_resource;
+ 
+@@ -3570,7 +3571,8 @@
+ }
+ 
+ bool vkd3d_video_processor_get_conversion(void *iface, struct d3d12_device *device,
+-        DXGI_FORMAT src, DXGI_FORMAT dst, const INT *filter_levels, struct vkd3d_video_process_args *args);
++        DXGI_FORMAT src, DXGI_FORMAT dst, const INT *filter_levels, const enum D3D12_VIDEO_FIELD_TYPE *field_type,
++        UINT output_index, struct vkd3d_video_process_args *args);
+ void vkd3d_video_device_init(struct d3d12_device *device);
+ HRESULT vkd3d_video_device_query_interface(struct d3d12_device *device, REFIID iid, void **out);
+ 
+@@ -5202,7 +5204,8 @@
+ 
+ struct vkd3d_video_process_args
+ {
+-    float background[4];
++    float background[3];
++    uint32_t bob_field;
+     int32_t source_offset[2];
+     uint32_t source_size[2];
+     int32_t destination_offset[2];
+--- a/libs/vkd3d/shaders/cs_video_process.comp
++++ b/libs/vkd3d/shaders/cs_video_process.comp
+@@ -10,7 +10,8 @@
+ };
+ layout(push_constant) uniform Parameters
+ {
+-    vec4 background;
++    vec3 background;
++    uint bob_field;
+     ivec2 source_offset;
+     uvec2 source_size;
+     ivec2 destination_offset;
+@@ -19,6 +20,27 @@
+     uint conversion;
+     uint bgra;
+ } args;
++
++vec3 sample_field(texture2D plane, ivec2 pos)
++{
++    if (args.bob_field == 0u)
++        return texelFetch(plane, pos, 0).rgb;
++
++    int parity = int(args.bob_field) - 1;
++    if ((pos.y & 1) == parity)
++        return texelFetch(plane, pos, 0).rgb;
++
++    int last = textureSize(plane, 0).y - 1;
++    if (last == 0)
++        return texelFetch(plane, pos, 0).rgb;
++
++    /* Clamp both taps to the chosen field at the plane boundaries. */
++    int last_field_line = last - ((last ^ parity) & 1);
++    int above = max(pos.y - 1, parity);
++    int below = min(pos.y + 1, last_field_line);
++    return 0.5 * (texelFetch(plane, ivec2(pos.x, above), 0).rgb
++                + texelFetch(plane, ivec2(pos.x, below), 0).rgb);
++}
+ 
+ void main()
+ {
+@@ -30,7 +52,7 @@
+     ivec2 video_p = ivec2(p) - args.destination_offset;
+     if (any(lessThan(video_p, ivec2(0))) || any(greaterThanEqual(uvec2(video_p), args.destination_size)))
+     {
+-        vec3 rgb = args.background.rgb;
++        vec3 rgb = args.background;
+         if (args.bgra != 0u)
+             rgb = rgb.bgr;
+         pixels[index] = packUnorm4x8(vec4(rgb, 1.0));
+@@ -39,11 +61,11 @@
+ 
+     ivec2 s = args.source_offset + ivec2(min(args.source_size - 1u,
+         ((2u * uvec2(video_p) + 1u) * args.source_size) / (2u * args.destination_size)));
+-    vec3 rgb = texelFetch(luma_or_rgb, s, 0).rgb;
++    vec3 rgb = sample_field(luma_or_rgb, s);
+     if (args.conversion != 0u)
+     {
+         float y = rgb.r;
+-        vec2 uv = texelFetch(chroma, s / 2, 0).rg - vec2(128.0 / 255.0);
++        vec2 uv = sample_field(chroma, s / 2).rg - vec2(128.0 / 255.0);
+         if ((args.conversion & 1u) != 0u)
+         {
+             y = (y - 16.0 / 255.0) * (255.0 / 219.0);

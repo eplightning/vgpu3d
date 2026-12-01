@@ -397,6 +397,7 @@ VioGpuAllocation::~VioGpuAllocation(void)
     // normally still be queued here; dequeue it anyway rather than leave a
     // callback pointing at freed memory.
     KeRemoveQueueDpc(&m_deferReleaseDpc);
+    VioGpuBltShadow::Free(m_BltShadow);
     // Drop any stale pending-create entry (created but never opened) and
     // any KMT-map bindings a dead process left behind.
     m_adapter->PendingCreateRemove(this);
@@ -807,45 +808,133 @@ PVOID VioGpuAllocation::CpuMapLocked()
     return va;
 }
 
+// Bound the nonpaged memory held by live allocations and in-flight presents.
+static volatile LONG64 g_BltShadowBytes;
+static constexpr LONG64 BltShadowLimit = 128 * 1024 * 1024;
+static constexpr ULONG BltShadowTag = 'sBgV';
+
+void VioGpuBltShadow::Free(VioGpuBltShadow *shadow)
+{
+    if (shadow)
+    {
+        InterlockedAdd64(&g_BltShadowBytes, -(LONG64)shadow->Bytes);
+        ExFreePoolWithTag(shadow, BltShadowTag);
+    }
+}
+
+BOOLEAN VioGpuAllocation::BeginBltShadow()
+{
+    if (!ReadAcquire(&m_BltShadowNeeded))
+    {
+        return FALSE;
+    }
+    // A previous frame may have gone through a flip or failed before Present.
+    VioGpuBltShadow::Free((VioGpuBltShadow *)InterlockedExchangePointer((void *volatile *)&m_BltShadow, NULL));
+    return TRUE;
+}
+
+static BOOLEAN CopyBltShadowFromUser(VioGpuBltShadow *shadow, const UCHAR *pixels,
+                                    SIZE_T rowBytes, ULONG pitch, SIZE_T span)
+{
+    __try
+    {
+        ProbeForRead(const_cast<UCHAR *>(pixels), span, 1);
+        for (LONG y = 0; y < shadow->Height; ++y)
+        {
+            RtlCopyMemory(shadow->Pixels + (SIZE_T)y * rowBytes, pixels + (SIZE_T)y * pitch, rowBytes);
+        }
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return FALSE;
+    }
+    return TRUE;
+}
+
+NTSTATUS VioGpuAllocation::PublishBltShadow(const VIOGPU_BLT_SHADOW_REQ &request)
+{
+    PAGED_CODE();
+
+    if (!ReadAcquire(&m_BltShadowNeeded) || !m_IsBlob || !m_Blob.InfoValid)
+    {
+        return STATUS_INVALID_PARAMETER;
+    }
+    const ULONG width = m_Blob.Info.width, height = m_Blob.Info.height;
+    const ULONG pitch = request.Pitch;
+    if (width != request.Width || height != request.Height ||
+        !width || width > LONG_MAX / 4 || !height || height > LONG_MAX)
+    {
+        return STATUS_INVALID_PARAMETER;
+    }
+    const SIZE_T rowBytes = (SIZE_T)width * 4;
+    const SIZE_T bytes = FIELD_OFFSET(VioGpuBltShadow, Pixels) + rowBytes * height;
+    const ULONGLONG span = (ULONGLONG)pitch * (height - 1) + rowBytes;
+    if (pitch < rowBytes || bytes > BltShadowLimit / 2 || span > BltShadowLimit)
+    {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (InterlockedAdd64(&g_BltShadowBytes, bytes) > BltShadowLimit)
+    {
+        InterlockedAdd64(&g_BltShadowBytes, -(LONG64)bytes);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    auto shadow = (VioGpuBltShadow *)ExAllocatePoolUninitialized(NonPagedPoolNx, bytes, BltShadowTag);
+    if (!shadow)
+    {
+        InterlockedAdd64(&g_BltShadowBytes, -(LONG64)bytes);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    // The runtime submits the blit on the same thread as its present list.
+    shadow->Thread = PsGetCurrentThreadId();
+    shadow->Bytes = bytes;
+    shadow->Width = (LONG)width;
+    shadow->Height = (LONG)height;
+    if (!CopyBltShadowFromUser(shadow, VIOGPU_UM_PTR_AS(const UCHAR *, request.Pixels), rowBytes, pitch, (SIZE_T)span))
+    {
+        VioGpuBltShadow::Free(shadow);
+        return STATUS_INVALID_USER_BUFFER;
+    }
+    VioGpuBltShadow::Free((VioGpuBltShadow *)InterlockedExchangePointer((void *volatile *)&m_BltShadow, shadow));
+    return STATUS_SUCCESS;
+}
+
+VioGpuBltShadow *VioGpuAllocation::TakeBltShadow()
+{
+    PAGED_CODE();
+
+    if (!m_IsBlob || !m_Blob.InfoValid || m_Blob.Info.format != VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM)
+    {
+        return NULL;
+    }
+    InterlockedExchange(&m_BltShadowNeeded, 1);
+    auto shadow = (VioGpuBltShadow *)InterlockedExchangePointer((void *volatile *)&m_BltShadow, NULL);
+    if (shadow && shadow->Thread != PsGetCurrentThreadId())
+    {
+        VioGpuBltShadow::Free(shadow);
+        return NULL;
+    }
+    return shadow;
+}
+
+BOOLEAN VioGpuAllocation::AcceptsCpuBlt() const
+{
+    const LONG width = (LONG)m_3dOptions.width, height = (LONG)m_3dOptions.height;
+    return !m_IsBlob && IsLinear32BppVirtioFormat(m_3dOptions.format) &&
+           width > 0 && height > 0 && (ULONGLONG)width * 4 * height <= m_Size;
+}
+
 BOOLEAN VioGpuAllocation::CanCpuBltTo(VioGpuAllocation *dst)
 {
     PAGED_CODE();
 
-    if (dst == NULL || dst == this || m_IsBlob || dst->m_IsBlob || !IsLinear32BppVirtioFormat(m_3dOptions.format) ||
-        !IsLinear32BppVirtioFormat(dst->m_3dOptions.format))
-    {
-        return FALSE;
-    }
-    const LONG sw = (LONG)m_3dOptions.width, sh = (LONG)m_3dOptions.height;
-    const LONG dw = (LONG)dst->m_3dOptions.width, dh = (LONG)dst->m_3dOptions.height;
-    return sw > 0 && sh > 0 && dw > 0 && dh > 0 && (ULONGLONG)sw * 4 * sh <= m_Size &&
-           (ULONGLONG)dw * 4 * dh <= dst->m_Size;
+    return dst && dst != this && AcceptsCpuBlt() && dst->AcceptsCpuBlt();
 }
 
-BOOLEAN VioGpuAllocation::CpuBltTo(VioGpuAllocation *dst, const RECT *rects, UINT count, INT dx, INT dy)
+static void CopyBltRows(const UCHAR *s, LONG sw, LONG sh, UCHAR *d, LONG dw, LONG dh,
+                        const RECT *rects, UINT count, INT dx, INT dy)
 {
-    PAGED_CODE();
-
-    if (rects == NULL || !CanCpuBltTo(dst))
-    {
-        return FALSE;
-    }
-    const LONG sw = (LONG)m_3dOptions.width, sh = (LONG)m_3dOptions.height;
-    const LONG dw = (LONG)dst->m_3dOptions.width, dh = (LONG)dst->m_3dOptions.height;
     const SIZE_T sstride = (SIZE_T)sw * 4, dstride = (SIZE_T)dw * 4;
 
-    // Lock both in address order so two opposite blts cannot deadlock.
-    VioGpuAllocation *first = (this < dst) ? this : dst;
-    VioGpuAllocation *second = (this < dst) ? dst : this;
-    auto guard1 = first->LockGuard();
-    auto guard2 = second->LockGuard();
-
-    UCHAR *s = (UCHAR *)CpuMapLocked();
-    UCHAR *d = (UCHAR *)dst->CpuMapLocked();
-    if (s == NULL || d == NULL)
-    {
-        return FALSE;
-    }
     for (UINT i = 0; i < count; i++)
     {
         // Clip to the destination, then to where the source exists.
@@ -866,6 +955,51 @@ BOOLEAN VioGpuAllocation::CpuBltTo(VioGpuAllocation *dst, const RECT *rects, UIN
                           s + (SIZE_T)(y + dy) * sstride + (SIZE_T)(x0 + dx) * 4, row);
         }
     }
+}
+
+BOOLEAN VioGpuAllocation::CpuBltTo(VioGpuAllocation *dst, const RECT *rects, UINT count, INT dx, INT dy)
+{
+    PAGED_CODE();
+
+    if (rects == NULL || !CanCpuBltTo(dst))
+    {
+        return FALSE;
+    }
+    const LONG sw = (LONG)m_3dOptions.width, sh = (LONG)m_3dOptions.height;
+    const LONG dw = (LONG)dst->m_3dOptions.width, dh = (LONG)dst->m_3dOptions.height;
+
+    // Lock both in address order so two opposite blts cannot deadlock.
+    VioGpuAllocation *first = (this < dst) ? this : dst;
+    VioGpuAllocation *second = (this < dst) ? dst : this;
+    auto guard1 = first->LockGuard();
+    auto guard2 = second->LockGuard();
+
+    UCHAR *s = (UCHAR *)CpuMapLocked();
+    UCHAR *d = (UCHAR *)dst->CpuMapLocked();
+    if (s == NULL || d == NULL)
+    {
+        return FALSE;
+    }
+    CopyBltRows(s, sw, sh, d, dw, dh, rects, count, dx, dy);
+    return TRUE;
+}
+
+BOOLEAN VioGpuAllocation::CpuBltFrom(const VioGpuBltShadow *shadow, const RECT *rects, UINT count, INT dx, INT dy)
+{
+    PAGED_CODE();
+
+    if (!rects || !AcceptsCpuBlt())
+    {
+        return FALSE;
+    }
+    auto guard = LockGuard();
+    auto dest = (UCHAR *)CpuMapLocked();
+    if (!dest)
+    {
+        return FALSE;
+    }
+    CopyBltRows(shadow->Pixels, shadow->Width, shadow->Height, dest, (LONG)m_3dOptions.width,
+                (LONG)m_3dOptions.height, rects, count, dx, dy);
     return TRUE;
 }
 

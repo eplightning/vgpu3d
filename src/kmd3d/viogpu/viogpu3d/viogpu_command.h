@@ -23,6 +23,7 @@ class VioGpuDevice;
 class VioGpuContext;
 class VioGpuAllocation;
 class VioGpuCommander;
+struct VioGpuBltShadow;
 
 // DMA private data (VIOGPU_DMA_PRIVATE, viogpum.h).  SubmitCommandVirtual
 // also runs for dxgkrnl-originated paging packets whose private data is not
@@ -66,6 +67,7 @@ inline void VioGpuDmaPrivClaim(void *priv, ULONG privSize)
 class VioGpuCommand final : public HandleBase<"VIOGCOMM"_M, VioGpuCommand>
 {
     friend class VioGpuCommander;
+    friend class VioGpuDevice;
 
   public:
     VioGpuCommand(VioGpuAdapter *adapter);
@@ -151,6 +153,7 @@ class VioGpuCommand final : public HandleBase<"VIOGCOMM"_M, VioGpuCommand>
     VioGpuCommander *m_pCommander;
     VioGpuDevice *m_pDevice;
 
+    VioGpuBltShadow *m_BltShadow = NULL;
     VioGpuAllocation **m_allocations;
     UINT m_allocationsLength;
 

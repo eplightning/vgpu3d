@@ -185,7 +185,7 @@ diff --git a/src/virtio/neptune/triton/triton12.h b/src/virtio/neptune/triton/tr
      UINT                         IfaceTried;
      PTRITON12_DEVICE             pDev;
      /* Recording-thread stamp, kept only under
-@@ -342,7 +375,21 @@
+@@ -342,7 +375,24 @@
       * list). */
      UINT                         ApiType;
      BOOL                         AwaitingReset;
@@ -195,6 +195,9 @@ diff --git a/src/virtio/neptune/triton/triton12.h b/src/virtio/neptune/triton/tr
  } TRITON12_LIST, *PTRITON12_LIST;
 +
 +#ifdef VGPU_DXVK_INPROC
++BOOL vgpuPresentTraceEnabled(void);
++void vgpuPresentTrace(const WCHAR *format, ...);
++BOOL vgpuNeedsBltShadow(PTRITON12_DEVICE dev, D3DKMT_HANDLE allocation);
 +HRESULT vgpuRecordBlt(PTRITON12_LIST list, PTRITON12_RESOURCE src, ULONGLONG cookie, D3DKMT_HANDLE *handle);
 +struct vgpu_blt_frame *vgpuAcquireBlts(PTRITON12_LIST list);
 +HRESULT vgpuFinishBlts(PTRITON12_DEVICE dev, struct vgpu_blt_frame *frames);
@@ -379,7 +382,7 @@ diff --git a/src/virtio/neptune/triton/tritonDDI12.c b/src/virtio/neptune/triton
      /* Cache only host answers: a FAILED query is either a transport
       * fault (DEVICE_REMOVED) or the host's per-format rejection, and
       * the XR_BIAS NOT_SUPPORTED answer derived from the latter is cheap
-@@ -1148,19 +1216,339 @@
+@@ -1148,19 +1216,340 @@
          pMap[i] = i;
  }
  
@@ -445,6 +448,7 @@ diff --git a/src/virtio/neptune/triton/tritonDDI12.c b/src/virtio/neptune/triton
 +    caps->ScaleSupport.OutputSizeRange =
 +        (D3D12DDI_VIDEO_SIZE_RANGE_0032){range->MaxWidth, range->MaxHeight, range->MinWidth, range->MinHeight};
 +    caps->ScaleSupport.Flags = (D3D12DDI_VIDEO_SCALE_SUPPORT_FLAGS_0022)query.ScaleSupport.Flags;
++    caps->DeinterlaceSupport = (D3D12DDI_VIDEO_PROCESS_DEINTERLACE_FLAGS_0020)query.DeinterlaceSupport;
 +    caps->FilterSupport = (D3D12DDI_VIDEO_PROCESS_FILTER_FLAGS_0020)query.FilterSupport;
 +    C_ASSERT(sizeof(caps->FilterRangeSupport) == sizeof(query.FilterRangeSupport));
 +    memcpy(caps->FilterRangeSupport, query.FilterRangeSupport, sizeof(caps->FilterRangeSupport));
@@ -724,7 +728,7 @@ diff --git a/src/virtio/neptune/triton/tritonDDI12.c b/src/virtio/neptune/triton
      return S_OK;
  }
  
-@@ -1170,12 +1558,17 @@
+@@ -1170,12 +1559,17 @@
                                              UINT32 *puFeatureVersions,
                                              UINT32 *pFeatureVersions)
  {
@@ -746,7 +750,7 @@ diff --git a/src/virtio/neptune/triton/tritonDDI12.c b/src/virtio/neptune/triton
      return S_OK;
  }
  
-@@ -1184,10 +1577,15 @@
+@@ -1184,10 +1578,15 @@
                                D3D12DDI_FEATURE_0020 Feature,
                                UINT32 FeatureVersion)
  {
@@ -764,7 +768,7 @@ diff --git a/src/virtio/neptune/triton/tritonDDI12.c b/src/virtio/neptune/triton
  }
  
  static HRESULT APIENTRY
-@@ -1242,6 +1640,8 @@
+@@ -1242,6 +1641,8 @@
             (int)tableType, tableSize, tableNum, pTable);
      if (!pTable || !tableSize)
          return S_OK;
@@ -773,7 +777,7 @@ diff --git a/src/virtio/neptune/triton/tritonDDI12.c b/src/virtio/neptune/triton
      /* Installers fill what is implemented; every slot still NULL after
       * them gets its typed stub (triton12_stubs.h), so an unimplemented
       * entry the runtime reaches is a named log line instead of a jump
-@@ -1357,6 +1757,41 @@
+@@ -1357,6 +1758,41 @@
          t12StubFill_D3D12DDI_COMMAND_QUEUE_FUNCS_CORE_0001(
              (D3D12DDI_COMMAND_QUEUE_FUNCS_CORE_0001 *)pTable, tableSize);
          break;
@@ -2155,7 +2159,7 @@ diff --git a/src/virtio/neptune/triton/tritonList12.c b/src/virtio/neptune/trito
  
  static void APIENTRY
  t12SetBackgroundProcessingMode0063(D3D12DDI_HDEVICE hDevice,
-@@ -1802,6 +2293,116 @@
+@@ -1802,6 +2293,164 @@
      t->pfnWriteBufferImmediate             = t12WriteBufferImmediate;
      t->pfnSetViewInstanceMask              = t12SetViewInstanceMask;
  }
@@ -2169,6 +2173,32 @@ diff --git a/src/virtio/neptune/triton/tritonList12.c b/src/virtio/neptune/trito
 +    t12ListError((PTRITON12_LIST)list.pDrvPrivate, "DecodeFrame", DXGI_ERROR_UNSUPPORTED);
 +}
 +
++/* Older MinGW headers end at ID3D12VideoProcessCommandList. */
++#ifndef __ID3D12VideoProcessCommandList1_INTERFACE_DEFINED__
++typedef struct D3D12_VIDEO_PROCESS_INPUT_STREAM_ARGUMENTS1 {
++    D3D12_VIDEO_PROCESS_INPUT_STREAM InputStream[2];
++    D3D12_VIDEO_PROCESS_TRANSFORM Transform;
++    D3D12_VIDEO_PROCESS_INPUT_STREAM_FLAGS Flags;
++    D3D12_VIDEO_PROCESS_INPUT_STREAM_RATE RateInfo;
++    INT FilterLevels[D3D12_VIDEO_PROCESS_MAX_FILTERS];
++    D3D12_VIDEO_PROCESS_ALPHA_BLENDING AlphaBlending;
++    D3D12_VIDEO_FIELD_TYPE FieldType;
++} D3D12_VIDEO_PROCESS_INPUT_STREAM_ARGUMENTS1;
++
++typedef struct ID3D12VideoProcessCommandList1 ID3D12VideoProcessCommandList1;
++typedef struct ID3D12VideoProcessCommandList1Vtbl {
++    ID3D12VideoProcessCommandListVtbl base;
++    void (STDMETHODCALLTYPE *ProcessFrames1)(ID3D12VideoProcessCommandList1 *list,
++        ID3D12VideoProcessor *processor, const D3D12_VIDEO_PROCESS_OUTPUT_STREAM_ARGUMENTS *output,
++        UINT count, const D3D12_VIDEO_PROCESS_INPUT_STREAM_ARGUMENTS1 *input);
++} ID3D12VideoProcessCommandList1Vtbl;
++struct ID3D12VideoProcessCommandList1 {
++    const ID3D12VideoProcessCommandList1Vtbl *lpVtbl;
++};
++#define ID3D12VideoProcessCommandList1_ProcessFrames1(list, processor, output, count, input) \
++    (list)->lpVtbl->ProcessFrames1(list, processor, output, count, input)
++#endif
++
 +static void APIENTRY
 +t12ProcessFrame(D3D12DDI_HCOMMANDLIST list, D3D12DDI_HVIDEOPROCESSOR_0020 handle,
 +                const D3D12DDIARG_VIDEO_PROCESS_OUTPUT_STREAM_ARGUMENTS_0032 *out,
@@ -2179,7 +2209,7 @@ diff --git a/src/virtio/neptune/triton/tritonList12.c b/src/virtio/neptune/trito
 +    if (!l || !l->pList)
 +        return;
 +    if (l->ApiType != D3D12_COMMAND_LIST_TYPE_VIDEO_PROCESS || !processor || !*processor ||
-+        !out || !in || count != 1 || in->FieldType != D3D12DDI_VIDEO_FIELD_TYPE_0020_NONE ||
++        !out || !in || count != 1 ||
 +        in->InputStream[1].hDrvInputTexture.pDrvPrivate || out->OutputStream[1].hDrvTexture2D.pDrvPrivate) {
 +        t12ListError(l, "ProcessFrame", DXGI_ERROR_UNSUPPORTED);
 +        return;
@@ -2207,8 +2237,30 @@ diff --git a/src/virtio/neptune/triton/tritonList12.c b/src/virtio/neptune/trito
 +    memcpy(&input.Transform.DestinationRectangle, &in->Transform.DestinationRectangle, sizeof(D3D12_RECT));
 +    memcpy(&output.TargetRectangle, &out->TargetRectangle, sizeof(D3D12_RECT));
 +    memcpy(input.FilterLevels, in->FilterLevels, sizeof(input.FilterLevels));
-+    ID3D12VideoProcessCommandList_ProcessFrames((ID3D12VideoProcessCommandList *)l->pList,
-+                                                *processor, &output, count, &input);
++    ID3D12VideoProcessCommandList *videoList = (ID3D12VideoProcessCommandList *)l->pList;
++    if (in->FieldType == D3D12DDI_VIDEO_FIELD_TYPE_0020_NONE) {
++        ID3D12VideoProcessCommandList_ProcessFrames(videoList, *processor, &output, count, &input);
++        return;
++    }
++
++    static const GUID list1Id = {0x542c5c4d, 0x7596, 0x434f, {0x8c, 0x93, 0x4e, 0xfa, 0x67, 0x66, 0xf2, 0x67}};
++    ID3D12VideoProcessCommandList1 *list1 = NULL;
++    HRESULT hr = ID3D12VideoProcessCommandList_QueryInterface(videoList, &list1Id, (void **)&list1);
++    if (FAILED(hr)) {
++        t12ListError(l, "ProcessFrames1", hr);
++        return;
++    }
++    D3D12_VIDEO_PROCESS_INPUT_STREAM_ARGUMENTS1 fields = {
++        .InputStream = {input.InputStream[0]},
++        .Transform = input.Transform,
++        .Flags = input.Flags,
++        .RateInfo = input.RateInfo,
++        .AlphaBlending = input.AlphaBlending,
++        .FieldType = (D3D12_VIDEO_FIELD_TYPE)in->FieldType,
++    };
++    memcpy(fields.FilterLevels, input.FilterLevels, sizeof(fields.FilterLevels));
++    ID3D12VideoProcessCommandList1_ProcessFrames1(list1, *processor, &output, count, &fields);
++    ID3D12VideoProcessCommandList_Release((ID3D12VideoProcessCommandList *)list1);
 +}
 +
 +#define INSTALL_VIDEO_LIST_FUNCS(t) do { \
@@ -2327,34 +2379,88 @@ diff --git a/src/virtio/neptune/triton/tritonPresent12.c b/src/virtio/neptune/tr
          HRESULT hr = E_INVALIDARG;
          BOOL resolvable = desc.SampleDesc.Count <= 1;
          if (!resolvable) {
-@@ -536,6 +541,25 @@
-      * carries the frame's writes (a D3D11On12 swapchain records its clear,
-      * update and draw there) would show the previous frame. */
+@@ -523,24 +528,50 @@
+     static LONG s_presentN;
+     LONG n = InterlockedIncrement(&s_presentN);
+ 
+-    /* Companion-backed back buffer: copy the rendered native frame into
+-     * the shared companion the KM allocation names, before the arm below
+-     * so the GPU-done gate covers the copy.  A blt present instead records
+-     * the copy at the end of the open list the runtime executes ahead of
+-     * the kernel present: a downlevel presenter (D3D9On12, D3D11On12)
+-     * records the frame's last writes there, so a copy issued now would
+-     * read the previous frame.  This KMD claims neither DirectFlip nor
+-     * independent flip, so the runtime delivers every D3D9On12, D3D11On12
+-     * and native D3D12 present as a blt, windowed or fullscreen, and no
+-     * presenter reaches the flip copy below.  A flip whose open list
+-     * carries the frame's writes (a D3D11On12 swapchain records its clear,
+-     * update and draw there) would show the previous frame. */
++    /* Downlevel presenters can record the frame's final writes on the open
++     * list. Fill the companion there when the runtime supplies that list. */
      const BOOL blt = pArgs->Flags.Blt ? TRUE : FALSE;
 +#ifdef VGPU_DXVK_INPROC
 +    const BOOL nv12 = src && src->Desc.Format == DXGI_FORMAT_NV12;
-+    if (blt && !pOut->hDstAllocation && l && l->pList && !l->AwaitingReset && src &&
-+        src->pResource && pArgs->SurfacesToPresent == 1 &&
-+        ((src->pCompanion && src->Desc.Format == DXGI_FORMAT_B8G8R8X8_UNORM) ||
-+         (nv12 && pArgs->phSurfacesToPresent[0].SubResourceIndex == 0)) &&
-+        src->Desc.SampleDesc.Count == 1 &&
-+        src->Desc.ResourceType == D3D12DDI_RT_TEXTURE2D &&
-+        src->Desc.DepthOrArraySize == 1 && src->Desc.MipLevels <= 1) {
++    const WCHAR *copyPath = L"allocation";
++    const D3DKMT_HANDLE originalSrc = pOut->hSrcAllocation;
++    const BOOL canReadback = blt && !pOut->hDstAllocation && l && l->pList &&
++        !l->AwaitingReset && src && src->pResource && pArgs->SurfacesToPresent == 1 &&
++        pArgs->phSurfacesToPresent[0].SubResourceIndex == 0 &&
++        src->Desc.SampleDesc.Count == 1 && src->Desc.ResourceType == D3D12DDI_RT_TEXTURE2D &&
++        src->Desc.DepthOrArraySize == 1 && src->Desc.MipLevels <= 1;
++    if (canReadback && (nv12 || (src->pCompanion && src->Desc.Format == DXGI_FORMAT_B8G8R8X8_UNORM))) {
 +        pOut->hSrcAllocation = 0;
 +        HRESULT hr = vgpuRecordBlt(l, src, t12MintAllocCookie(), &pOut->hSrcAllocation);
 +        if (FAILED(hr)) {
 +            TR_LOG("12.Blt: record failed hr=0x%08lx", (unsigned long)hr);
++            if (vgpuPresentTraceEnabled())
++                vgpuPresentTrace(L"present %ld coherent record failed 0x%08lx src=0x%x fmt=%u",
++                                 n, (unsigned long)hr, originalSrc, (unsigned)src->Desc.Format);
 +            q->pDev->pUMCallbacks->pfnSetErrorCb(q->pDev->hRTDevice, hr);
 +            return;
 +        }
++        copyPath = L"coherent";
 +        pOut->AddedGpuWork = TRUE;
 +    } else
 +#endif
      if (src && src->pCompanion && src->pResource) {
          if (blt && l && l->pList && !l->AwaitingReset) {
++#ifdef VGPU_DXVK_INPROC
++            copyPath = L"companion-list";
++            /* Flags.Blt also reaches here for redirected flips. Keep the
++             * exportable companion and stage pixels only for a KMD blt. */
++            if (canReadback && originalSrc && src->Desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM &&
++                vgpuNeedsBltShadow(q->pDev, originalSrc) &&
++                SUCCEEDED(vgpuRecordBlt(l, src, 0, NULL)))
++                copyPath = L"companion-shadow";
++#endif
              t12RecordCompanionFill(l->pList, src);
-@@ -677,10 +701,15 @@
+             pOut->AddedGpuWork = TRUE;
+         } else if (q->pQueue) {
++#ifdef VGPU_DXVK_INPROC
++            copyPath = L"companion-queue";
++#endif
+             t12PresentCompanionCopy(q, src);
+             /* A blt present's copy went to the host queue directly, past
+              * the gate ExecuteCommandLists would have submitted behind it;
+@@ -675,12 +706,32 @@
+                     (int)gated);
+     }
  
++#ifdef VGPU_DXVK_INPROC
++    if (vgpuPresentTraceEnabled())
++        vgpuPresentTrace(L"present %ld path=%ls flags=0x%x interval=%u composition=%u surfaces=%u rects=%u "
++                         L"src=0x%x->0x%x %llux%u fmt=%u sub=%u companion=%u residencyOnly=%u "
++                         L"dst=0x%x %llux%u fmt=%u sub=%u list=%u reset=%u added=%u",
++                         n, copyPath, pArgs->Flags.Value, pArgs->FlipInterval, (unsigned)pArgs->OptimizeForComposition,
++                         pArgs->SurfacesToPresent, pArgs->DirtyRects,
++                         originalSrc, pOut->hSrcAllocation,
++                         src ? (unsigned long long)src->Desc.Width : 0ull, src ? src->Desc.Height : 0,
++                         src ? (unsigned)src->Desc.Format : 0, src ? pArgs->phSurfacesToPresent[0].SubResourceIndex : 0,
++                         !!(src && src->pCompanion), !!(src && src->ResidencyOnlyAlloc),
++                         pOut->hDstAllocation, dst ? (unsigned long long)dst->Desc.Width : 0ull,
++                         dst ? dst->Desc.Height : 0, dst ? (unsigned)dst->Desc.Format : 0, pArgs->DstSubResourceIndex,
++                         !!(l && l->pList), !!(l && l->AwaitingReset), (unsigned)pOut->AddedGpuWork);
++#endif
      if (n <= 8 || (n & 255) == 0)
          TR_LOG("12.Present #%ld: src=0x%x dst=0x%x ctx=%p surfaces=%u "
 -               "flipInterval=%d", (long)n,
@@ -2822,7 +2928,7 @@ diff --git a/src/virtio/virtio-gpu/wddm_hw.h b/src/virtio/virtio-gpu/wddm_hw.h
  {
      return (HANDLE)(ULONG_PTR)v;
  }
-@@ -154,6 +154,25 @@
+@@ -154,6 +154,26 @@
  // wait for that frame.  No payload.
  #define VIOGPU_PRESENT_GATE_HINT     0x402
  
@@ -2844,11 +2950,12 @@ diff --git a/src/virtio/virtio-gpu/wddm_hw.h b/src/virtio/virtio-gpu/wddm_hw.h
 +#define VIOGPU_BLT_READY             0x502
 +// Id == 0 begins a compositor frame and returns its ID; a nonzero ID retires it.
 +#define VIOGPU_DWM_FRAME             0x503
++#define VIOGPU_BLT_SHADOW            0x504
 +
  #pragma pack(1)
  typedef struct _VIOGPU_DISP_MODE
  {
-@@ -311,6 +330,33 @@
+@@ -311,6 +331,45 @@
  #pragma pack()
  
  #pragma pack(1)
@@ -2879,10 +2986,22 @@ diff --git a/src/virtio/virtio-gpu/wddm_hw.h b/src/virtio/virtio-gpu/wddm_hw.h
 +} VIOGPU_BLT_ASYNC_REQ;
 +#pragma pack()
 +
++#pragma pack(1)
++typedef struct _VIOGPU_BLT_SHADOW_REQ
++{
++    VIOGPU_UM_PTR Pixels;
++    ULONG Allocation;
++    ULONG Pitch;
++    ULONG Width;
++    ULONG Height;
++    ULONG Needed; // out for a request without pixels
++} VIOGPU_BLT_SHADOW_REQ;
++#pragma pack()
++
  typedef struct _VIOGPU_ESCAPE
  {
      USHORT Type;
-@@ -334,6 +380,10 @@
+@@ -334,6 +393,11 @@
          VIOGPU_PRESENT_FENCE_REQ PresentFence;
  
          VIOGPU_GATE_ARM_REQ GateArm;
@@ -2890,10 +3009,11 @@ diff --git a/src/virtio/virtio-gpu/wddm_hw.h b/src/virtio/virtio-gpu/wddm_hw.h
 +        VIOGPU_FB_PRESENT_REQ FbPresent;
 +
 +        VIOGPU_BLT_ASYNC_REQ BltAsync;
++        VIOGPU_BLT_SHADOW_REQ BltShadow;
      } DUMMYUNIONNAME;
  } VIOGPU_ESCAPE, *PVIOGPU_ESCAPE;
  #pragma pack()
-@@ -443,6 +493,14 @@
+@@ -443,6 +507,14 @@
  } VIOGPU_RESOURCE_SHARED_TEXTURE_OPTIONS;
  #pragma pack()
  
@@ -2908,7 +3028,7 @@ diff --git a/src/virtio/virtio-gpu/wddm_hw.h b/src/virtio/virtio-gpu/wddm_hw.h
  #define VIOGPU_RESOURCE_TYPE_3D     0
  #define VIOGPU_RESOURCE_TYPE_BLOB   1
  #define VIOGPU_RESOURCE_TYPE_IMPORT 2
-@@ -475,6 +533,13 @@
+@@ -475,6 +547,13 @@
      VIOGPU_CREATE_ALLOCATION_EXCHANGE Base;
      ULONGLONG LookupCookie; // nonzero => recorded in the adapter cookie map
  } VIOGPU_CREATE_ALLOCATION_EXCHANGE_EX;
@@ -2922,7 +3042,7 @@ diff --git a/src/virtio/virtio-gpu/wddm_hw.h b/src/virtio/virtio-gpu/wddm_hw.h
  #pragma pack()
  
  // Cross-process lookup key for TYPE_SHARED allocations (KMD-internal): the
-@@ -482,7 +547,7 @@
+@@ -482,7 +561,7 @@
  // blob_id) is unique among live shared textures -- the pending blob is
  // staged per transport context under a per-context-monotonic blob_id.
  // Bit 62 namespaces these away from KMD-minted EX cookies (bit 63).
@@ -2931,7 +3051,7 @@ diff --git a/src/virtio/virtio-gpu/wddm_hw.h b/src/virtio/virtio-gpu/wddm_hw.h
  {
      return (1ULL << 62) | ((ULONGLONG)create_ctx_id << 44) | (blob_id & ((1ULL << 44) - 1));
  }
-@@ -520,11 +585,26 @@
+@@ -520,11 +599,26 @@
  #define VIOGPU_CMD_GATE               0x9 // Hold DMA completion until the VIOGPU_ARM_GATE
                                            // token (ULONGLONG body) fires -- KMD-internal,
                                            // never reaches virtio

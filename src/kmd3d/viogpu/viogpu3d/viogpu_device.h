@@ -6,6 +6,7 @@
 class VioGpuAdapter;
 class VioGpuDevice;
 class VioGpuAllocation;
+class VioGpuCommand;
 class VioGpuDeviceAllocation;
 class CtrlQueue;
 
@@ -57,7 +58,8 @@ class VioGpuDevice final : public HandleBase<"VIOGDEVI"_M, VioGpuDevice>
 
     NTSTATUS OpenAllocation(_In_ CONST DXGKARG_OPENALLOCATION *pOpenAllocation);
 
-    NTSTATUS GenerateBltPresent(DXGKARG_PRESENT *pPresent, VioGpuDeviceAllocation *src, VioGpuDeviceAllocation *dst);
+    NTSTATUS GenerateBltPresent(DXGKARG_PRESENT *pPresent, VioGpuDeviceAllocation *src, VioGpuDeviceAllocation *dst,
+                                VioGpuCommand *cmd);
     NTSTATUS Present(_Inout_ DXGKARG_PRESENT *pPresent);
     NTSTATUS Render(DXGKARG_RENDER *pRender);
 

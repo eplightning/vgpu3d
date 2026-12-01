@@ -80,7 +80,8 @@ VioGpuDevice::~VioGpuDevice()
     ObDereferenceObject(m_Process);
 }
 
-NTSTATUS VioGpuDevice::GenerateBltPresent(DXGKARG_PRESENT *pPresent, VioGpuDeviceAllocation *srcDev, VioGpuDeviceAllocation *dstDev)
+NTSTATUS VioGpuDevice::GenerateBltPresent(DXGKARG_PRESENT *pPresent, VioGpuDeviceAllocation *srcDev,
+                                           VioGpuDeviceAllocation *dstDev, VioGpuCommand *cmd)
 {
     VioGpuAllocation *src = srcDev->GetAllocation();
     VioGpuAllocation *dst = dstDev->GetAllocation();
@@ -144,8 +145,9 @@ NTSTATUS VioGpuDevice::GenerateBltPresent(DXGKARG_PRESENT *pPresent, VioGpuDevic
     // scheduler, and copying into it at any other time tore windows that
     // presented faster than DWM composed. Without
     // room in the DMA buffer it copies now, as before.
-    if (src->IsCoherent() && dst->IsCoherent() && !src->IsBlob() && !dst->IsBlob() && !dst->IsPrimary() &&
-        src->CanCpuBltTo(dst))
+    const BOOLEAN cpuDst = dst->IsCoherent() && !dst->IsPrimary() && dst->AcceptsCpuBlt();
+    VioGpuBltShadow *shadow = cpuDst ? src->TakeBltShadow() : NULL;
+    if (cpuDst && (shadow || (src->IsCoherent() && src->CanCpuBltTo(dst))))
     {
         VIOGPU_BLT_CPU_COPY_CMD body;
         RtlZeroMemory(&body, sizeof(body));
@@ -165,6 +167,7 @@ NTSTATUS VioGpuDevice::GenerateBltPresent(DXGKARG_PRESENT *pPresent, VioGpuDevic
         if (pPresent->DmaSize >= sizeof(VIOGPU_COMMAND_HDR) + bodySize)
         {
             VIOGPU_COMMAND_HDR *cmd_hdr = (VIOGPU_COMMAND_HDR *)dmaBuf;
+            cmd->m_BltShadow = shadow;
             cmd_hdr->type = VIOGPU_CMD_BLT_CPU_COPY;
             cmd_hdr->size = (UINT)bodySize;
             cmd_hdr->flags = 0;
@@ -175,7 +178,11 @@ NTSTATUS VioGpuDevice::GenerateBltPresent(DXGKARG_PRESENT *pPresent, VioGpuDevic
             pPresent->pDmaBuffer = dmaBuf;
             return STATUS_SUCCESS;
         }
-        if (src->CpuBltTo(dst, pPresent->pDstSubRects, pPresent->SubRectCnt, dx, dy))
+        const BOOLEAN copied = shadow
+            ? dst->CpuBltFrom(shadow, pPresent->pDstSubRects, pPresent->SubRectCnt, dx, dy)
+            : src->CpuBltTo(dst, pPresent->pDstSubRects, pPresent->SubRectCnt, dx, dy);
+        VioGpuBltShadow::Free(shadow);
+        if (copied)
         {
             return STATUS_SUCCESS;
         }
@@ -594,7 +601,7 @@ NTSTATUS VioGpuDevice::Present(_Inout_ DXGKARG_PRESENT *pPresent)
         if (pPresent->pDmaBuffer && dst && src)
         {
             char *bodyStart = (char *)pPresent->pDmaBuffer;
-            GenerateBltPresent(pPresent, src, dst);
+            GenerateBltPresent(pPresent, src, dst, cmd);
             // Built here, never by the UMD: the body may carry BLT_CPU_COPY.
             cmd->SetKmdAuthored();
             // Carry the just-built body to SubmitCommandVirtual by
