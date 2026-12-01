@@ -4,6 +4,19 @@
 #include "viogpum.h"
 
 #define VIOGPU_MAX_RUNNING 1
+enum : UINT
+{
+    VIOGPU_GRAPHICS_NODE = 0,
+    VIOGPU_VIDEO_PROCESS_NODE = 1,
+    VIOGPU_MAX_ENGINE_NODES = 2,
+};
+
+extern BOOLEAN g_VioGpuVideoProcessNodeEnabled;
+
+inline UINT VioGpuEngineNodeCount()
+{
+    return g_VioGpuVideoProcessNodeEnabled ? VIOGPU_MAX_ENGINE_NODES : 1;
+}
 
 class VioGpuAdapter;
 class VioGpuDevice;
@@ -149,6 +162,11 @@ class VioGpuCommand final : public HandleBase<"VIOGCOMM"_M, VioGpuCommand>
         return m_FenceId;
     }
 
+    UINT NodeOrdinal() const
+    {
+        return m_NodeOrdinal;
+    }
+
   private:
     // The node/engine dxgkrnl submitted this DMA buffer on. The
     // DMA_COMPLETED interrupt must report these back unchanged so the
@@ -230,11 +248,11 @@ class VioGpuCommander
     // Preempt request: stop starting queued packets and report the highest
     // fence id ever dequeued for execution (the preempt target).  Taken
     // under the queue lock so a dequeue cannot slip between the two.
-    void PreemptHold(UINT *lastDequeued);
+    void PreemptHold(UINT node, UINT *lastDequeued);
     // Preempt ack: resume, discarding every queued packet with an id at or
     // below dropThrough (dxgkrnl re-owns and resubmits those); 0 resumes
     // without discarding.  Callable at DISPATCH (the completion DPC).
-    void PreemptRelease(UINT dropThrough);
+    void PreemptRelease(UINT node, UINT dropThrough);
 
     // Build -> submit hand-off.  A build-phase DDI registers its command and
     // writes the returned cookie into the packet's private data; the submit
@@ -275,8 +293,12 @@ class VioGpuCommander
     ULONGLONG m_StampSecret;
 
     // Under m_Lock.
-    BOOLEAN m_PreemptHold;
-    UINT m_LastDequeuedFenceId;
-    BOOLEAN m_DropActive;
-    UINT m_DropThroughFenceId;
+    struct NODE_QUEUE_STATE
+    {
+        BOOLEAN PreemptHold;
+        UINT LastDequeuedFenceId;
+        BOOLEAN DropActive;
+        UINT DropThroughFenceId;
+    };
+    NODE_QUEUE_STATE m_NodeQueue[VIOGPU_MAX_ENGINE_NODES];
 };

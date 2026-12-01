@@ -82,6 +82,8 @@ void InitializeDebugPrints(IN PDRIVER_OBJECT DriverObject, IN PUNICODE_STRING Re
 #include <ntddk.h>
 #include "viogpu_device.h"
 
+BOOLEAN g_VioGpuVideoProcessNodeEnabled = FALSE;
+
 #pragma code_seg(push)
 #pragma code_seg("PAGE")
 
@@ -93,6 +95,7 @@ static VOID VioGpuReadDriverParameters(_In_ PUNICODE_STRING pRegistryPath)
 
     static const WCHAR paramsSuffix[] = L"\\Parameters";
     ULONG debugLevel = 0;
+    ULONG videoProcessNode = 0;
     ULONG defaultValue = 0;
 
     // Build a NUL-terminated "<service>\Parameters" path for
@@ -107,7 +110,7 @@ static VOID VioGpuReadDriverParameters(_In_ PUNICODE_STRING pRegistryPath)
     RtlCopyMemory(path, pRegistryPath->Buffer, pRegistryPath->Length);
     RtlCopyMemory((PUCHAR)path + pRegistryPath->Length, paramsSuffix, sizeof(paramsSuffix));
 
-    RTL_QUERY_REGISTRY_TABLE query[2];
+    RTL_QUERY_REGISTRY_TABLE query[3];
     RtlZeroMemory(query, sizeof(query));
     // DbgPrint verbosity (TRACE_LEVEL_*).  Absent or 0 keeps the
     // compiled-in level, which is silent unless DBG_VERBOSE was defined --
@@ -118,6 +121,9 @@ static VOID VioGpuReadDriverParameters(_In_ PUNICODE_STRING pRegistryPath)
     query[0].DefaultType = (REG_DWORD << RTL_QUERY_REGISTRY_TYPECHECK_SHIFT) | REG_DWORD;
     query[0].DefaultData = &defaultValue;
     query[0].DefaultLength = sizeof(defaultValue);
+    query[1] = query[0];
+    query[1].Name = (PWSTR)L"VideoProcessNode";
+    query[1].EntryContext = &videoProcessNode;
 
     NTSTATUS status = RtlQueryRegistryValues(RTL_REGISTRY_ABSOLUTE, path, query, NULL, NULL);
     ExFreePoolWithTag(path, VIOGPU3D_REGPATH_TAG);
@@ -131,6 +137,7 @@ static VOID VioGpuReadDriverParameters(_In_ PUNICODE_STRING pRegistryPath)
     {
         nDebugLevel = (int)debugLevel;
     }
+    g_VioGpuVideoProcessNodeEnabled = videoProcessNode == 1;
 }
 
 
@@ -557,7 +564,7 @@ VioGpu3DDdiGetNodeMetadata(_In_ CONST HANDLE hAdapter,
 
     // WDDMv2 packs the physical adapter index into the high word.
     NodeOrdinal = DXGKNODEMETADATA_GETNODEORDINAL(NodeOrdinal);
-    if (NodeOrdinal >= 1)
+    if (NodeOrdinal >= VioGpuEngineNodeCount())
     {
         return STATUS_INVALID_PARAMETER;
     }
@@ -566,10 +573,9 @@ VioGpu3DDdiGetNodeMetadata(_In_ CONST HANDLE hAdapter,
     // name (RtlAppendUnicodeStringToString) and an uninitialized array
     // here is a kernel AV (bugcheck 0x7E during adapter init).
     RtlZeroMemory(pGetNodeMetadata, sizeof(*pGetNodeMetadata));
-    pGetNodeMetadata->EngineType = DXGK_ENGINE_TYPE_3D;
+    pGetNodeMetadata->EngineType = NodeOrdinal == VIOGPU_VIDEO_PROCESS_NODE
+        ? DXGK_ENGINE_TYPE_VIDEO_PROCESSING : DXGK_ENGINE_TYPE_3D;
     pGetNodeMetadata->Flags.Value = 0;
-    // A GpuMmu adapter whose only node claims no GpuMmu leaves VidMm
-    // with an inconsistent node description.
     pGetNodeMetadata->GpuMmuSupported = TRUE;
     pGetNodeMetadata->IoMmuSupported = FALSE;
 
@@ -1241,6 +1247,10 @@ VioGpu3DDdiCreateContext(_In_ CONST HANDLE hDevice, _Inout_ DXGKARG_CREATECONTEX
     VioGpuDevice *pDevice = VioGpuDevice::FromHandle(hDevice);
     VIOGPU_ASSERT_CHK(pDevice != NULL);
 
+    if (pCreateContext->NodeOrdinal >= VioGpuEngineNodeCount())
+    {
+        return STATUS_INVALID_PARAMETER;
+    }
     const BOOLEAN kernelContext = pCreateContext->Flags.GdiContext || pCreateContext->Flags.SystemContext;
     DbgPrint(kernelContext ? TRACE_LEVEL_WARNING : TRACE_LEVEL_VERBOSE,
              ("<---> %s context type: System(%d) GDI(%d) virtual-addressing(%d)\n",
@@ -1261,10 +1271,8 @@ VioGpu3DDdiCreateContext(_In_ CONST HANDLE hDevice, _Inout_ DXGKARG_CREATECONTEX
     pCreateContext->ContextInfo.AllocationListSize = kernelContext ? DXGK_ALLOCATION_LIST_SIZE_GDICONTEXT : 1024;
     pCreateContext->ContextInfo.PatchLocationListSize = kernelContext ? DXGK_ALLOCATION_LIST_SIZE_GDICONTEXT : 1024;
 
-    // Explicit (zero) context caps; single node, so the paging companion is
-    // node 0.
     pCreateContext->ContextInfo.Caps.Value = 0;
-    pCreateContext->ContextInfo.PagingCompanionNodeId = 0;
+    pCreateContext->ContextInfo.PagingCompanionNodeId = VIOGPU_GRAPHICS_NODE;
     // DMA buffers must live in the aperture segment (bit 0 = segment 1).
     // Leaving the set at 0 makes VidMm take its legacy contiguous-memory path
     // (MSDN: "allocates contiguous paged-locked memory") which never creates
@@ -1845,7 +1853,12 @@ VioGpu3DDdiQueryCurrentFence(_In_ CONST HANDLE hAdapter, _Inout_ DXGKARG_QUERYCU
 
     VioGpuAdapter *pAdapter = VioGpuAdapter::FromHandle(hAdapter);
     VIOGPU_ASSERT_CHK(pAdapter != NULL);
-    pCurrentFence->CurrentFence = InterlockedOr(&pAdapter->m_LastCompletedFenceId, 0);
+    if (pCurrentFence->NodeOrdinal >= VioGpuEngineNodeCount())
+    {
+        return STATUS_INVALID_PARAMETER;
+    }
+    auto &state = pAdapter->m_FenceNodes[pCurrentFence->NodeOrdinal];
+    pCurrentFence->CurrentFence = InterlockedOr(&state.LastCompletedFenceId, 0);
 
     return STATUS_SUCCESS;
 };
@@ -1857,16 +1870,12 @@ VioGpu3DDdiResetEngine(_In_ CONST HANDLE hAdapter, _Inout_ DXGKARG_RESETENGINE *
     VioGpuAdapter *pAdapter = VioGpuAdapter::FromHandle(hAdapter);
     VIOGPU_ASSERT_CHK(pAdapter != NULL);
 
-    if (pResetEngine == NULL)
+    if (pResetEngine == NULL || pResetEngine->NodeOrdinal >= VioGpuEngineNodeCount())
     {
         return STATUS_INVALID_PARAMETER;
     }
 
-    // LastAbortedFenceId is [out] and must be written or the scheduler reads
-    // an uninitialised id.  There is one node here, so an engine reset is the
-    // adapter-wide fence sync-up: everything submitted is declared
-    // aborted/complete and the node is ready for new packets.
-    UINT syncedTo = pAdapter->ResetFenceStateFromTimeout();
+    UINT syncedTo = pAdapter->ResetFenceStateFromTimeout(pResetEngine->NodeOrdinal);
     pResetEngine->LastAbortedFenceId = syncedTo;
 
     DbgPrint(TRACE_LEVEL_ERROR,
@@ -1915,9 +1924,13 @@ VioGpu3DDdiCollectDbgInfo(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKARG_COLLECT
         VioGpuAdapter *adapter = VioGpuAdapter::FromHandle(hAdapter);
         if (adapter)
         {
-            DbgPrint(TRACE_LEVEL_ERROR,
-                     ("<---> %s fence submitted=%d completed=%d\n", __FUNCTION__,
-                      adapter->m_LastSubmittedFenceId, adapter->m_LastCompletedFenceId));
+            for (UINT node = 0; node < VioGpuEngineNodeCount(); ++node)
+            {
+                auto &state = adapter->m_FenceNodes[node];
+                DbgPrint(TRACE_LEVEL_ERROR,
+                         ("<---> %s node=%u fence submitted=%d completed=%d\n", __FUNCTION__,
+                          node, state.LastSubmittedFenceId, state.LastCompletedFenceId));
+            }
         }
     }
 
@@ -1932,10 +1945,6 @@ VioGpu3DDdiResetFromTimeout(_In_ CONST HANDLE hAdapter)
 
     if (adapter)
     {
-        DbgPrint(TRACE_LEVEL_ERROR,
-                 ("<---> %s fence submitted=%d completed=%d\n", __FUNCTION__,
-                  adapter->m_LastSubmittedFenceId, adapter->m_LastCompletedFenceId));
-
         // Sync the fence bookkeeping up to the last submission.  Without this
         // the watermark stays stuck below it after the timeout -- dxgkrnl's
         // post-reset accounting never balances and the node cannot restart.
@@ -1943,8 +1952,12 @@ VioGpu3DDdiResetFromTimeout(_In_ CONST HANDLE hAdapter)
         // completions are squashed by the skip window the sync-up sets);
         // tearing them down here would race the host responses that still
         // reference them.
-        UINT syncedTo = adapter->ResetFenceStateFromTimeout();
-        DbgPrint(TRACE_LEVEL_ERROR, ("<---> %s fence state synced to %u\n", __FUNCTION__, syncedTo));
+        for (UINT node = 0; node < VioGpuEngineNodeCount(); ++node)
+        {
+            UINT syncedTo = adapter->ResetFenceStateFromTimeout(node);
+            DbgPrint(TRACE_LEVEL_ERROR, ("<---> %s node=%u fence state synced to %u\n",
+                                        __FUNCTION__, node, syncedTo));
+        }
     }
 
     return STATUS_SUCCESS;

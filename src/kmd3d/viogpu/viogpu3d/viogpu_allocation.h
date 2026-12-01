@@ -262,6 +262,7 @@ class VioGpuAllocation final : public HandleBase<"VIOGALLO"_M, VioGpuAllocation>
     // one, but escape payloads are unvalidated UMD bytes, so this is what
     // stands between a caller and an allocation it never opened.
     BOOLEAN IsOpenOn(VioGpuDevice *pDevice);
+    BOOLEAN IsOpenInProcess(PEPROCESS process);
   private:
     inline LinkedList<VioGpuDeviceAllocation>::Entry *Find(VioGpuDevice *pDevice);
     inline BOOLEAN MapBlobLocked(UINT ctx_id, void (*complete_cb)(void *, void *, void *), void *complete_ctx);
@@ -274,6 +275,8 @@ class VioGpuAllocation final : public HandleBase<"VIOGALLO"_M, VioGpuAllocation>
     static VOID NTAPI DeferredReleaseWorker(PDEVICE_OBJECT DeviceObject, PVOID Context);
     static VOID NTAPI DeferredReleaseDpc(_KDPC *Dpc, PVOID Context, PVOID Arg1, PVOID Arg2);
     void QueueDeferredReleaseWorkItem();
+
+    VioGpuAllocation *m_AliasSource = NULL;
 
     VioGpuAdapter *m_adapter;
     UINT m_Id;

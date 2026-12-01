@@ -8,7 +8,7 @@ Signature="$Windows NT$"
 Class=Display
 ClassGUID={4d36e968-e325-11ce-bfc1-08002be10318}
 Provider=%VGPU%
-DriverVer=11/05/2026,1.0.0.0
+DriverVer=12/01/2026,1.0.26335.1300
 CatalogFile=vgpu3d.cat
 PnpLockdown=1
 
@@ -89,7 +89,8 @@ AddReg = VioGpu3D_Service_AddReg
 
 [VioGpu3D_Service_AddReg]
 ; KMD trace level (TRACE_LEVEL_*): 4 = information.  5 (verbose) traces every DPC and floods DbgView.
-HKR,"Parameters","DebugLevel",%REG_DWORD%,4
+HKR,"Parameters","DebugLevel",%REG_DWORD%,2
+HKR,"Parameters","VideoProcessNode",%REG_DWORD%,1
 
 [VioGpu3D_GpuSvc_Inst]
 DisplayName = %VioGpuSvc.DisplayName%

@@ -44,10 +44,58 @@ index 94a72f4..b718166 100644
  
  /* Views keep the host desc they were created with, so recreating them after
 diff --git a/src/virtio/neptune/triton/triton12.h b/src/virtio/neptune/triton/triton12.h
-index 9eb6257..62b7696 100644
 --- a/src/virtio/neptune/triton/triton12.h
 +++ b/src/virtio/neptune/triton/triton12.h
-@@ -105,6 +105,13 @@ typedef struct TRITON12_DEVICE
+@@ -15,13 +15,28 @@
+ #include "triton.h"   /* windows.h, d3dkmthk.h, TR_LOG plumbing */
+ 
+ #include <d3d12.h>
++#include <d3d12video.h>
+ #include <d3d12umddi.h>
+ 
+ struct triton_host_caps12;
+ 
+ /* Command-list types a command pool can back: DIRECT, BUNDLE, COMPUTE,
+- * COPY (D3D12_COMMAND_LIST_TYPE 0..3). */
+-#define TRITON12_POOL_TYPES 4
++ * COPY and VIDEO_PROCESS. */
++#define TRITON12_POOL_TYPES (D3D12_COMMAND_LIST_TYPE_VIDEO_PROCESS + 1)
++
++void triton12InstallVideoDecodeListFuncs(D3D12DDI_COMMAND_LIST_FUNCS_VIDEO_DECODE_0041_1 *t);
++void triton12InstallVideoProcessListFuncs(D3D12DDI_COMMAND_LIST_FUNCS_VIDEO_PROCESS_0043 *t);
++void triton12InstallVideoEncodeListFuncs(D3D12DDI_COMMAND_LIST_FUNCS_VIDEO_ENCODE_0053 *t);
++void triton12InstallVideoQueueFuncs(D3D12DDI_COMMAND_QUEUE_FUNCS_VIDEO_0020 *t);
++void triton12VideoCapsTestLog(const char *event, UINT code, UINT value);
++
++static inline BOOL
++triton12IsVideoQueue(D3D12DDI_COMMAND_QUEUE_FLAGS flags)
++{
++    return (flags & (D3D12DDI_COMMAND_QUEUE_FLAG_0022_VIDEO_DECODE |
++                     D3D12DDI_COMMAND_QUEUE_FLAG_0022_VIDEO_PROCESS |
++                     D3D12DDI_COMMAND_QUEUE_FLAG_0053_VIDEO_ENCODE)) != 0;
++}
+ 
+ typedef struct TRITON12_ADAPTER
+ {
+@@ -32,6 +47,8 @@
+      * pfnSetCommandListDDITableCb or the runtime dispatches through a
+      * NULL table. */
+     D3D12DDI_HRTTABLE       hRTTableCmdList[2];
++    D3D12DDI_HRTTABLE       hRTTableVideoDecodeList;
++    D3D12DDI_HRTTABLE       hRTTableVideoProcessList;
+     /* Host capset TRITON_HOSTCAP_* bits (tritonSharedBridgeAdapterProbe),
+      * latched at OpenAdapter12.  Gates every capability whose backing
+      * varies by host backend (DXIL/SM6, FL 12_0). */
+@@ -83,6 +100,8 @@
+      * ScratchLock holds across that create and Close, which are host
+      * calls; it is separate from QueueLock so submissions never wait on
+      * a list create. */
++    ID3D12VideoDevice           *pVideoDevice;
++    BOOL                         VideoProfileTest;
+     ID3D12CommandAllocator      *pScratchAlloc[TRITON12_POOL_TYPES];
+     CRITICAL_SECTION             ScratchLock;
+     /* Escapes, runtime virtio context and residency requests on the
+@@ -105,6 +124,13 @@
      BOOL                         QueueLockInit;
      struct TRITON12_QUEUE       *Queues[TRITON12_MAX_QUEUES];
      UINT                         QueueCount;
@@ -61,7 +109,7 @@ index 9eb6257..62b7696 100644
  
      /* ---- tile-mapping decode edge (see t12UpdateTileMappings) ----
       *
-@@ -125,6 +132,7 @@ triton12Device(D3D12DDI_HDEVICE hDevice)
+@@ -125,6 +151,7 @@
  /* Whether textures on CPU-visible heaps are built ROW_MAJOR for CPU access
   * (see TRITON12_ADAPTER). */
  BOOL triton12CpuVisibleTextures(PTRITON12_ADAPTER pAdapter);
@@ -69,7 +117,7 @@ index 9eb6257..62b7696 100644
  
  typedef struct TRITON12_DESCRIPTOR_HEAP
  {
-@@ -192,6 +200,9 @@ typedef struct TRITON12_RESOURCE
+@@ -192,6 +219,9 @@
       * a present source a companion in its place where the source's shape
       * allows one. */
      BOOL                         ResidencyOnlyAlloc;
@@ -79,7 +127,7 @@ index 9eb6257..62b7696 100644
  } TRITON12_RESOURCE, *PTRITON12_RESOURCE;
  
  typedef struct TRITON12_QUERYHEAP
-@@ -207,6 +218,9 @@ typedef struct TRITON12_FENCE
+@@ -207,6 +237,9 @@
  typedef struct TRITON12_QUEUE
  {
      ID3D12CommandQueue          *pQueue;
@@ -89,7 +137,7 @@ index 9eb6257..62b7696 100644
      PTRITON12_DEVICE             pDev;
      /* Per-queue kernel context (pfnCreateContextVirtualCb): the runtime
       * binds it to hRTCommandQueue and performs its kernel-side fence
-@@ -327,7 +341,7 @@ typedef struct TRITON12_LIST
+@@ -327,7 +360,7 @@
       * recording entries do not QueryInterface per call.  IfaceTried marks
       * an index as resolved, NULL included.  A list records on one thread
       * at a time, so no lock. */
@@ -98,7 +146,7 @@ index 9eb6257..62b7696 100644
      UINT                         IfaceTried;
      PTRITON12_DEVICE             pDev;
      /* Recording-thread stamp, kept only under
-@@ -342,8 +356,22 @@ typedef struct TRITON12_LIST
+@@ -342,7 +375,21 @@
       * list). */
      UINT                         ApiType;
      BOOL                         AwaitingReset;
@@ -106,7 +154,7 @@ index 9eb6257..62b7696 100644
 +    struct vgpu_blt_frame *blts;
 +#endif
  } TRITON12_LIST, *PTRITON12_LIST;
- 
++
 +#ifdef VGPU_DXVK_INPROC
 +HRESULT vgpuRecordBlt(PTRITON12_LIST list, PTRITON12_RESOURCE src, ULONGLONG cookie, D3DKMT_HANDLE *handle);
 +struct vgpu_blt_frame *vgpuAcquireBlts(PTRITON12_LIST list);
@@ -117,10 +165,9 @@ index 9eb6257..62b7696 100644
 +void vgpuDiscardBlts(PTRITON12_LIST list);
 +void vgpuReleaseBlt(PTRITON12_DEVICE dev, struct vgpu_blt_frame *frame);
 +#endif
-+
+ 
  /* Each object family installs its own slots into the tables the runtime
   * hands to pfnFillDDITable. */
- void triton12InstallDescriptorFuncs(D3D12DDI_DEVICE_FUNCS_CORE_0022 *t);
 diff --git a/src/virtio/neptune/triton/tritonDDI.c b/src/virtio/neptune/triton/tritonDDI.c
 index f012201..582dd86 100644
 --- a/src/virtio/neptune/triton/tritonDDI.c
@@ -147,23 +194,60 @@ index f012201..582dd86 100644
          ID3D11DeviceContext1_Flush(p->pCtx1);
      /* Tear down the present kernel context before the device goes away, under
 diff --git a/src/virtio/neptune/triton/tritonDDI12.c b/src/virtio/neptune/triton/tritonDDI12.c
-index bae8e4f..0cb25b0 100644
 --- a/src/virtio/neptune/triton/tritonDDI12.c
 +++ b/src/virtio/neptune/triton/tritonDDI12.c
-@@ -123,6 +123,9 @@ triton12DestroyDevice(D3D12DDI_HDEVICE hDevice)
+@@ -11,6 +11,8 @@
+  * of its own.
+  */
+ 
++#include <initguid.h>
++#include <d3d12video.h>
+ #include "triton12.h"
+ #include "triton_log.h"
+ #include "tritonSharedBridge.h"
+@@ -27,6 +29,8 @@
+                                  D3D_FEATURE_LEVEL MinimumFeatureLevel,
+                                  REFIID riid,
+                                  void **ppDevice);
++
++static BOOL triton12VideoCapsEnabled(void);
+ 
+ /* ---------- adapter funcs ---------- */
+ 
+@@ -79,6 +83,13 @@
+         TR_LOG("12.CreateDevice: inner Neptune ID3D12Device up (%p)", (void *)dev);
+     }
+     p->pDev = dev;
++    if (triton12VideoCapsEnabled()) {
++        ID3D12Device_QueryInterface(dev, &IID_ID3D12VideoDevice, (void **)&p->pVideoDevice);
++        WCHAR value[2];
++        p->VideoProfileTest = p->pVideoDevice &&
++            !(GetEnvironmentVariableW(L"VGPU_D3D12_VIDEO_PROFILE_TEST", value, ARRAYSIZE(value)) == 1 &&
++              value[0] == L'0');
++    }
+ 
+     /* Host tiled-resource support, which picks the reserved-resource
+      * path in tritonResource12.c: a nonzero tier means the host honours
+@@ -122,6 +133,13 @@
+             ID3D12CommandAllocator_Release(p->pScratchAlloc[i]);
              p->pScratchAlloc[i] = NULL;
          }
-     }
++    }
 +#ifdef VGPU_DXVK_INPROC
 +    vgpuDestroyReadbacks(p);
 +#endif
++    if (p->pVideoDevice) {
++        ID3D12VideoDevice_Release(p->pVideoDevice);
++        p->pVideoDevice = NULL;
+     }
      if (p->pDev) {
          ID3D12Device_Release(p->pDev);
-         p->pDev = NULL;
-@@ -250,6 +253,30 @@ triton12CpuVisibleTextures(PTRITON12_ADAPTER pAdapter)
+@@ -248,6 +266,30 @@
+         return FALSE;
+     triton12HostCaps(pAdapter);
      return pAdapter->CpuVisibleTextures;
- }
- 
++}
++
 +/* vgpu: DXR (forwarded to vkd3d-proton, tritonList12.c) is on by default.
 + * VGPU_DXR=0/1 (environment) overrides HKLM\SOFTWARE\vgpu DxrTier (DWORD,
 + * 0 = off; 64-bit view, also read by WOW64 processes). */
@@ -186,12 +270,10 @@ index bae8e4f..0cb25b0 100644
 +    }
 +    InterlockedExchange(&cached, v);
 +    return v != 0;
-+}
-+
+ }
+ 
  #define HC12(bit) ((hc->have & TRITON_HC12_##bit) != 0)
- #define CAP12_HOST(name, lv, bit, hv) \
-     TRITON_CAP_HOST("d3d12", name, lv, HC12(bit), hv)
-@@ -589,9 +616,14 @@ triton12GetCaps(D3D12DDI_HADAPTER hAdapter, const D3D12DDIARG_GETCAPS *pArgs)
+@@ -589,9 +631,14 @@
          if (OPT12_AT(0054)) {
              D3D12DDI_D3D12_OPTIONS_DATA_0054 *o =
                  (D3D12DDI_D3D12_OPTIONS_DATA_0054 *)pArgs->pData;
@@ -209,6 +291,491 @@ index bae8e4f..0cb25b0 100644
          }
          if (OPT12_AT(0062)) {
              D3D12DDI_D3D12_OPTIONS_DATA_0062 *o =
+@@ -1020,6 +1067,26 @@
+ VOID APIENTRY triton12GetMipPacking(D3D12DDI_HDEVICE, D3D12DDI_HRESOURCE,
+                                     UINT *, UINT *); /* tritonResource12.c */
+ 
++static UINT
++triton12VideoFormatFlags(PTRITON12_DEVICE device, DXGI_FORMAT format)
++{
++    if (!device->pVideoDevice)
++        return 0;
++
++    switch (format) {
++    case DXGI_FORMAT_NV12:
++        return D3D12DDI_FORMAT_SUPPORT_VIDEO_PROCESSOR_INPUT;
++    case DXGI_FORMAT_P016:
++        return device->VideoProfileTest ? D3D12DDI_FORMAT_SUPPORT_DECODER_OUTPUT : 0;
++    case DXGI_FORMAT_B8G8R8A8_UNORM:
++    case DXGI_FORMAT_B8G8R8X8_UNORM:
++    case DXGI_FORMAT_R8G8B8A8_UNORM:
++        return D3D12DDI_FORMAT_SUPPORT_VIDEO_PROCESSOR_INPUT | D3D12DDI_FORMAT_SUPPORT_VIDEO_PROCESSOR_OUTPUT;
++    default:
++        return 0;
++    }
++}
++
+ static VOID APIENTRY
+ triton12CheckFormatSupport(D3D12DDI_HDEVICE hDevice, DXGI_FORMAT Format,
+                            UINT *pOut)
+@@ -1030,10 +1097,11 @@
+     *pOut = 0;
+     if (!p || !p->pDev)
+         return;
++    const UINT videoFlags = triton12VideoFormatFlags(p, Format);
+     if ((UINT)Format < 256u) {
+         const LONG64 e = s_fmt12Cache[Format];
+         if (e & T12_QCACHE_VALID) {
+-            *pOut = (UINT)e;
++            *pOut = (UINT)e | videoFlags;
+             return;
+         }
+     }
+@@ -1107,7 +1175,7 @@
+         caps = D3D12DDI_FORMAT_SUPPORT_NOT_SUPPORTED;
+     }
+ 
+-    *pOut = caps;
++    *pOut = SUCCEEDED(hr) ? caps | videoFlags : caps;
+     /* Cache only host answers: a FAILED query is either a transport
+      * fault (DEVICE_REMOVED) or the host's per-format rejection, and
+      * the XR_BIAS NOT_SUPPORTED answer derived from the latter is cheap
+@@ -1148,19 +1216,339 @@
+         pMap[i] = i;
+ }
+ 
+-/* ---------- extended features (table type 8): none supported ---------- */
++static BOOL
++triton12VideoCapsEnabled(void)
++{
++    WCHAR value[2];
++    return !(GetEnvironmentVariableW(L"VGPU_D3D12_VIDEO_CAPS_TEST", value,
++                                    ARRAYSIZE(value)) == 1 && value[0] == L'0');
++}
++
++void
++triton12VideoCapsTestLog(const char *event, UINT code, UINT value)
++{
++    WCHAR setting[2];
++    if (GetEnvironmentVariableW(L"VGPU_D3D12_VIDEO_CAPS_LOG", setting, ARRAYSIZE(setting)) != 1 ||
++        setting[0] != L'1')
++        return;
++    HANDLE output = GetStdHandle(STD_OUTPUT_HANDLE);
++    if (output == NULL || output == INVALID_HANDLE_VALUE)
++        return;
++    char line[128];
++    int length = snprintf(line, sizeof(line), "Triton video %s %u (%u)\r\n", event, code, value);
++    DWORD written;
++    if (length > 0 && (size_t)length < sizeof(line))
++        WriteFile(output, line, length, &written, NULL);
++}
++
++#define CLEAR_VIDEO_CAPS(type, first_output) do { \
++    if (pArgs->DataSize != sizeof(type)) \
++        return E_INVALIDARG; \
++    const size_t offset = offsetof(type, first_output); \
++    memset((char *)pArgs->pData + offset, 0, sizeof(type) - offset); \
++    return S_OK; \
++} while (0)
++
++static HRESULT
++triton12VideoProcessCaps(ID3D12VideoDevice *video, D3D12DDI_VIDEO_PROCESS_SUPPORT_DATA_0032 *caps)
++{
++    D3D12_FEATURE_DATA_VIDEO_PROCESS_SUPPORT query = {
++        .NodeIndex = caps->NodeIndex,
++        .InputSample = {
++            .Width = caps->InputSample.Width,
++            .Height = caps->InputSample.Height,
++            .Format = {caps->InputSample.Format.Format, caps->InputSample.Format.ColorSpace},
++        },
++        .InputFieldType = (D3D12_VIDEO_FIELD_TYPE)caps->InputFieldType,
++        .InputStereoFormat = (D3D12_VIDEO_FRAME_STEREO_FORMAT)caps->InputStereoFormat,
++        .InputFrameRate = caps->InputFrameRate,
++        .OutputFormat = {caps->OutputFormat.Format, caps->OutputFormat.ColorSpace},
++        .OutputStereoFormat = (D3D12_VIDEO_FRAME_STEREO_FORMAT)caps->OutputStereoFormat,
++        .OutputFrameRate = caps->OutputFrameRate,
++    };
++    HRESULT hr = ID3D12VideoDevice_CheckFeatureSupport(video, D3D12_FEATURE_VIDEO_PROCESS_SUPPORT,
++                                                       &query, sizeof(query));
++    if (FAILED(hr))
++        return hr;
++
++    memset(&caps->SupportFlags, 0, sizeof(*caps) - offsetof(D3D12DDI_VIDEO_PROCESS_SUPPORT_DATA_0032, SupportFlags));
++    caps->SupportFlags = (D3D12DDI_VIDEO_PROCESS_SUPPORT_FLAGS_0022)query.SupportFlags;
++    const D3D12_VIDEO_SIZE_RANGE *range = &query.ScaleSupport.OutputSizeRange;
++    caps->ScaleSupport.OutputSizeRange =
++        (D3D12DDI_VIDEO_SIZE_RANGE_0032){range->MaxWidth, range->MaxHeight, range->MinWidth, range->MinHeight};
++    caps->ScaleSupport.Flags = (D3D12DDI_VIDEO_SCALE_SUPPORT_FLAGS_0022)query.ScaleSupport.Flags;
++    caps->FilterSupport = (D3D12DDI_VIDEO_PROCESS_FILTER_FLAGS_0020)query.FilterSupport;
++    C_ASSERT(sizeof(caps->FilterRangeSupport) == sizeof(query.FilterRangeSupport));
++    memcpy(caps->FilterRangeSupport, query.FilterRangeSupport, sizeof(caps->FilterRangeSupport));
++    return S_OK;
++}
++
++static BOOL
++triton12IsTestDecodeProfile(PTRITON12_DEVICE p, const GUID *profile)
++{
++    return p->VideoProfileTest &&
++        IsEqualGUID(profile, &D3D12DDI_VIDEO_DECODE_PROFILE_AV1_12BIT_PROFILE2_420);
++}
++
++static BOOL
++triton12HasTestDecodeFormat(PTRITON12_DEVICE p, const D3D12DDI_VIDEO_DECODE_CONFIGURATION_0020 *config)
++{
++    return triton12IsTestDecodeProfile(p, &config->DecodeProfile) &&
++        IsEqualGUID(&config->BitstreamEncryption, &D3D12DDI_VIDEO_DECODE_BITSTREAM_ENCRYPTION_NONE) &&
++        config->InterlaceType == D3D12DDI_VIDEO_CODED_INTERLACE_TYPE_0020_NONE;
++}
++
++static HRESULT APIENTRY
++triton12VideoGetCaps(D3D12DDI_HDEVICE hDevice,
++                     const D3D12DDIARG_VIDEO_GETCAPS_0020 *pArgs)
++{
++    PTRITON12_DEVICE p = triton12Device(hDevice);
++    if (!p || !p->pVideoDevice || !pArgs || !pArgs->pData)
++        return E_INVALIDARG;
++    if (pArgs->Type != D3D12DDICAPS_TYPE_VIDEO_0020_PROCESS_SUPPORT &&
++        pArgs->Type != D3D12DDICAPS_TYPE_VIDEO_0020_PROCESS_REFERENCE_INFO)
++        triton12VideoCapsTestLog("query", pArgs->Type, pArgs->DataSize);
++
++    switch (pArgs->Type) {
++    case D3D12DDICAPS_TYPE_VIDEO_0032_DECODE_PROFILE_COUNT: {
++        D3D12DDI_VIDEO_DECODE_PROFILE_COUNT_DATA_0032 *caps = pArgs->pData;
++        if (pArgs->DataSize != sizeof(*caps))
++            return E_INVALIDARG;
++        /* Windows rejects processing-only display adapters during video-cap
++         * discovery. This profile supplies cache metadata;
++         * no picture configuration is supported and decoder creation still fails. */
++        caps->ProfileCount = p->VideoProfileTest ? 1 : 0;
++        triton12VideoCapsTestLog("decode profile count", caps->NodeIndex, caps->ProfileCount);
++        return S_OK;
++    }
++    case D3D12DDICAPS_TYPE_VIDEO_0020_DECODE_PROFILES: {
++        const D3D12DDI_VIDEO_DECODE_PROFILES_DATA_0020 *caps = pArgs->pData;
++        if (pArgs->DataSize != sizeof(*caps))
++            return E_INVALIDARG;
++        if (!caps->ProfileCount)
++            return S_OK;
++        if (!p->VideoProfileTest || caps->ProfileCount != 1 || !caps->pProfiles)
++            return E_INVALIDARG;
++        caps->pProfiles[0] = D3D12DDI_VIDEO_DECODE_PROFILE_AV1_12BIT_PROFILE2_420;
++        return S_OK;
++    }
++    case D3D12DDICAPS_TYPE_VIDEO_0032_DECODE_BITSTREAM_ENCRYPTION_SCHEME_COUNT: {
++        D3D12DDI_VIDEO_DECODE_BITSTREAM_ENCRYPTION_SCHEME_COUNT_DATA_0032 *caps = pArgs->pData;
++        if (pArgs->DataSize != sizeof(*caps))
++            return E_INVALIDARG;
++        caps->BitstreamEncryptionSchemeCount = triton12IsTestDecodeProfile(p, &caps->DecodeProfile) ? 1 : 0;
++        return S_OK;
++    }
++    case D3D12DDICAPS_TYPE_VIDEO_0020_DECODE_BITSTREAM_ENCRYPTION_SCHEMES: {
++        const D3D12DDI_VIDEO_DECODE_BITSTREAM_ENCRYPTION_SCHEMES_DATA_0020 *caps = pArgs->pData;
++        if (pArgs->DataSize != sizeof(*caps))
++            return E_INVALIDARG;
++        if (!caps->EncryptionSchemeCount)
++            return S_OK;
++        if (caps->EncryptionSchemeCount != 1 || !caps->pEncryptionSchemes ||
++            !triton12IsTestDecodeProfile(p, &caps->DecodeProfile))
++            return E_INVALIDARG;
++        caps->pEncryptionSchemes[0] = D3D12DDI_VIDEO_DECODE_BITSTREAM_ENCRYPTION_NONE;
++        return S_OK;
++    }
++    case D3D12DDICAPS_TYPE_VIDEO_0032_DECODE_FORMAT_COUNT: {
++        D3D12DDI_VIDEO_DECODE_FORMAT_COUNT_DATA_0032 *caps = pArgs->pData;
++        if (pArgs->DataSize != sizeof(*caps))
++            return E_INVALIDARG;
++        caps->FormatCount = triton12HasTestDecodeFormat(p, &caps->Configuration) ? 1 : 0;
++        return S_OK;
++    }
++    case D3D12DDICAPS_TYPE_VIDEO_0020_DECODE_FORMATS: {
++        const D3D12DDI_VIDEO_DECODE_FORMATS_DATA_0020 *caps = pArgs->pData;
++        if (pArgs->DataSize != sizeof(*caps))
++            return E_INVALIDARG;
++        if (!caps->FormatCount)
++            return S_OK;
++        if (caps->FormatCount != 1 || !caps->pOutputFormats ||
++            !triton12HasTestDecodeFormat(p, &caps->Configuration))
++            return E_INVALIDARG;
++        caps->pOutputFormats[0] = DXGI_FORMAT_P016;
++        return S_OK;
++    }
++    case D3D12DDICAPS_TYPE_VIDEO_0020_DECODE_SUPPORT:
++        CLEAR_VIDEO_CAPS(D3D12DDI_VIDEO_DECODE_SUPPORT_DATA_0020, SupportFlags);
++    case D3D12DDICAPS_TYPE_VIDEO_0020_DECODE_CONVERSION_SUPPORT:
++        CLEAR_VIDEO_CAPS(D3D12DDI_VIDEO_DECODE_CONVERSION_SUPPORT_DATA_0032, SupportFlags);
++    case D3D12DDICAPS_TYPE_VIDEO_0053_FEATURE_AREA_SUPPORT: {
++        D3D12DDI_VIDEO_FEATURE_AREA_SUPPORT_DATA_0053 *caps = pArgs->pData;
++        if (pArgs->DataSize != sizeof(*caps) || caps->NodeIndex)
++            return E_INVALIDARG;
++        /* D3D9On12 initializes a decode queue even with zero usable formats. */
++        caps->VideoDecodeSupport = p->VideoProfileTest;
++        caps->VideoProcessSupport = TRUE;
++        caps->VideoEncodeSupport = FALSE;
++        triton12VideoCapsTestLog("process area supported", caps->NodeIndex, caps->VideoProcessSupport);
++        return S_OK;
++    }
++    case D3D12DDICAPS_TYPE_VIDEO_0020_PROCESS_SUPPORT:
++        if (pArgs->DataSize != sizeof(D3D12DDI_VIDEO_PROCESS_SUPPORT_DATA_0032))
++            return E_INVALIDARG;
++        return triton12VideoProcessCaps(p->pVideoDevice, pArgs->pData);
++    case D3D12DDICAPS_TYPE_VIDEO_0020_PROCESS_MAX_INPUT_STREAMS: {
++        D3D12DDI_VIDEO_PROCESS_MAX_INPUT_STREAMS_DATA_0020 *caps = pArgs->pData;
++        struct { UINT NodeIndex, MaxInputStreams; } query = {0};
++        if (pArgs->DataSize != sizeof(*caps))
++            return E_INVALIDARG;
++        query.NodeIndex = caps->NodeIndex;
++        HRESULT hr = ID3D12VideoDevice_CheckFeatureSupport(p->pVideoDevice,
++            D3D12_FEATURE_VIDEO_PROCESS_MAX_INPUT_STREAMS, &query, sizeof(query));
++        if (SUCCEEDED(hr))
++            caps->MaxInputStreams = query.MaxInputStreams;
++        return hr;
++    }
++    case D3D12DDICAPS_TYPE_VIDEO_0032_PROCESSOR_SIZE:
++        CLEAR_VIDEO_CAPS(D3D12DDI_VIDEO_PROCESSOR_SIZE_DATA_0043, MemoryPoolL0Size);
++    case D3D12DDICAPS_TYPE_VIDEO_0020_PROCESS_REFERENCE_INFO:
++        CLEAR_VIDEO_CAPS(D3D12DDI_VIDEO_PROCESS_REFERENCE_INFO_DATA_0020, PastFrames);
++    default:
++        return E_NOTIMPL;
++    }
++}
++
++#undef CLEAR_VIDEO_CAPS
++
++#define DEFINE_UNSUPPORTED_VIDEO_OBJECT(name, args_type, handle_type, size, error) \
++    static SIZE_T APIENTRY triton12Video##name##Size(D3D12DDI_HDEVICE device, \
++                                                   const args_type *args) \
++    { \
++        (void)device; (void)args; \
++        return size; \
++    } \
++    static HRESULT APIENTRY triton12VideoCreate##name(D3D12DDI_HDEVICE device, \
++                                                    const args_type *args, handle_type handle) \
++    { \
++        (void)device; (void)args; (void)handle; \
++        return error; \
++    } \
++    static VOID APIENTRY triton12VideoDestroy##name(D3D12DDI_HDEVICE device, \
++                                                  handle_type handle) \
++    { \
++        (void)device; (void)handle; \
++    }
++
++/* D3D12 treats unsupported HRESULTs from decoder creation as driver faults.
++ * Its create-object error policy accepts E_OUTOFMEMORY without removing
++ * the device. Keep actual decode support disabled for every configuration. */
++DEFINE_UNSUPPORTED_VIDEO_OBJECT(Decoder, D3D12DDIARG_CREATE_VIDEO_DECODER_0032,
++                                D3D12DDI_HVIDEODECODER_0020, sizeof(UINT), E_OUTOFMEMORY)
++DEFINE_UNSUPPORTED_VIDEO_OBJECT(DecoderHeap, D3D12DDIARG_CREATE_VIDEO_DECODER_HEAP_0033,
++                                D3D12DDI_HVIDEODECODERHEAP_0032, sizeof(UINT), E_OUTOFMEMORY)
++DEFINE_UNSUPPORTED_VIDEO_OBJECT(MotionEstimator, D3D12DDIARG_CREATE_VIDEO_MOTION_ESTIMATOR_0053,
++                                D3D12DDI_HVIDEOMOTIONESTIMATOR_0053, 0, DXGI_ERROR_UNSUPPORTED)
++DEFINE_UNSUPPORTED_VIDEO_OBJECT(MotionVectorHeap, D3D12DDIARG_CREATE_VIDEO_MOTION_VECTOR_HEAP_0053,
++                                D3D12DDI_HVIDEOMOTIONVECTORHEAP_0053, 0, DXGI_ERROR_UNSUPPORTED)
++#undef DEFINE_UNSUPPORTED_VIDEO_OBJECT
++
++static SIZE_T APIENTRY
++triton12VideoProcessorSize(D3D12DDI_HDEVICE device, const D3D12DDIARG_CREATE_VIDEO_PROCESSOR_0043 *args)
++{
++    (void)device; (void)args;
++    return sizeof(ID3D12VideoProcessor *);
++}
++
++C_ASSERT(sizeof(D3D12DDI_VIDEO_SIZE_RANGE_0032) == sizeof(D3D12_VIDEO_SIZE_RANGE));
++
++static HRESULT APIENTRY
++triton12VideoCreateProcessor(D3D12DDI_HDEVICE device, const D3D12DDIARG_CREATE_VIDEO_PROCESSOR_0043 *args,
++                             D3D12DDI_HVIDEOPROCESSOR_0020 handle)
++{
++    PTRITON12_DEVICE p = triton12Device(device);
++    ID3D12VideoProcessor **processor = handle.pDrvPrivate;
++    if (!p || !p->pVideoDevice || !processor || !args || args->NumInputStreams != 1 || !args->pInputStreams)
++        return E_INVALIDARG;
++
++    *processor = NULL;
++    const D3D12DDI_VIDEO_PROCESSOR_INPUT_STREAM_DESC_0043 *in = args->pInputStreams;
++    const D3D12DDI_VIDEO_PROCESS_OUTPUT_STREAM_DESC_0032 *out = &args->OutputStream;
++    D3D12_VIDEO_PROCESS_INPUT_STREAM_DESC input = {
++        .Format = in->Format,
++        .ColorSpace = in->ColorSpace,
++        .SourceAspectRatio = in->SourceAspectRatio,
++        .DestinationAspectRatio = in->DestinationAspectRatio,
++        .FrameRate = in->FrameRate,
++        .EnableOrientation = in->EnableOrientation,
++        .FilterFlags = (D3D12_VIDEO_PROCESS_FILTER_FLAGS)in->FilterFlags,
++        .StereoFormat = (D3D12_VIDEO_FRAME_STEREO_FORMAT)in->StereoFormat,
++        .DeinterlaceMode = (D3D12_VIDEO_PROCESS_DEINTERLACE_FLAGS)in->DeinterlaceMode,
++        .EnableAlphaBlending = in->EnableAlphaBlending,
++        .LumaKey = {in->LumaKey.Enable, in->LumaKey.Lower, in->LumaKey.Upper},
++        .NumPastFrames = in->NumPastFrames,
++        .NumFutureFrames = in->NumFutureFrames,
++        .EnableAutoProcessing = in->EnableAutoProcessing,
++    };
++    memcpy(&input.SourceSizeRange, &in->SourceSizeRange, sizeof(input.SourceSizeRange));
++    memcpy(&input.DestinationSizeRange, &in->DestinationSizeRange, sizeof(input.DestinationSizeRange));
++
++    D3D12_VIDEO_PROCESS_OUTPUT_STREAM_DESC output = {
++        .Format = out->Format,
++        .ColorSpace = out->ColorSpace,
++        .AlphaFillMode = (D3D12_VIDEO_PROCESS_ALPHA_FILL_MODE)out->AlphaFillMode,
++        .AlphaFillModeSourceStreamIndex = out->AlphaFillModeSourceStreamIndex,
++        .FrameRate = out->FrameRate,
++        .EnableStereo = out->EnableStereo,
++    };
++    memcpy(output.BackgroundColor, out->BackgroundColor, sizeof(output.BackgroundColor));
++    HRESULT hr = ID3D12VideoDevice_CreateVideoProcessor(p->pVideoDevice, args->NodeMask, &output,
++                                                          1, &input, &IID_ID3D12VideoProcessor, (void **)processor);
++    triton12VideoCapsTestLog("create processor", hr, in->Format);
++    return hr;
++}
++
++static VOID APIENTRY
++triton12VideoDestroyProcessor(D3D12DDI_HDEVICE device, D3D12DDI_HVIDEOPROCESSOR_0020 handle)
++{
++    (void)device;
++    ID3D12VideoProcessor **processor = handle.pDrvPrivate;
++    if (processor && *processor) {
++        ID3D12VideoProcessor_Release(*processor);
++        *processor = NULL;
++    }
++}
++
++
++static void
++triton12InstallVideoDeviceFuncs(D3D12DDI_DEVICE_FUNCS_VIDEO_0053 *t)
++{
++    t->pfnGetCaps = triton12VideoGetCaps;
++    t->pfnCalcPrivateVideoDecoderSize = triton12VideoDecoderSize;
++    t->pfnCreateVideoDecoder = triton12VideoCreateDecoder;
++    t->pfnDestroyVideoDecoder = triton12VideoDestroyDecoder;
++    t->pfnCalcPrivateVideoDecoderHeapSize = triton12VideoDecoderHeapSize;
++    t->pfnCreateVideoDecoderHeap = triton12VideoCreateDecoderHeap;
++    t->pfnDestroyVideoDecoderHeap = triton12VideoDestroyDecoderHeap;
++    t->pfnCalcPrivateVideoProcessorSize = triton12VideoProcessorSize;
++    t->pfnCreateVideoProcessor = triton12VideoCreateProcessor;
++    t->pfnDestroyVideoProcessor = triton12VideoDestroyProcessor;
++    t->pfnCalcPrivateVideoMotionEstimatorSize = triton12VideoMotionEstimatorSize;
++    t->pfnCreateVideoMotionEstimator = triton12VideoCreateMotionEstimator;
++    t->pfnDestroyVideoMotionEstimator = triton12VideoDestroyMotionEstimator;
++    t->pfnCalcPrivateVideoMotionVectorHeapSize = triton12VideoMotionVectorHeapSize;
++    t->pfnCreateVideoMotionVectorHeap = triton12VideoCreateMotionVectorHeap;
++    t->pfnDestroyVideoMotionVectorHeap = triton12VideoDestroyMotionVectorHeap;
++}
++
+ 
+ static HRESULT APIENTRY
+ triton12GetSupportedExtendedFeatures(D3D12DDI_HDEVICE hDevice,
+                                      UINT32 *puFeatures,
+                                      D3D12DDI_FEATURE_0020 *pFeatures)
+ {
+-    (void)hDevice;
+-    (void)pFeatures;
+-    TR_LOG_HOT("12.GetSupportedExtendedFeatures: n=%u", puFeatures ? *puFeatures : 0);
++    PTRITON12_DEVICE p = triton12Device(hDevice);
+     if (!puFeatures)
+         return E_INVALIDARG;
+-    *puFeatures = 0; /* no extended features */
++    const UINT count = p && p->pVideoDevice ? 1 : 0;
++    if (pFeatures && *puFeatures < count)
++        return E_INVALIDARG;
++    if (pFeatures && count)
++        pFeatures[0] = D3D12DDI_FEATURE_0020_VIDEO;
++    *puFeatures = count;
++    if (count)
++        triton12VideoCapsTestLog("extended features", D3D12DDI_FEATURE_0020_VIDEO, pFeatures != NULL);
+     return S_OK;
+ }
+ 
+@@ -1170,12 +1558,17 @@
+                                             UINT32 *puFeatureVersions,
+                                             UINT32 *pFeatureVersions)
+ {
+-    (void)hDevice;
+-    (void)pFeatureVersions;
+-    TR_LOG("12.GetSupportedExtendedFeatureVersions: feature=%d", (int)Feature);
++    PTRITON12_DEVICE p = triton12Device(hDevice);
+     if (!puFeatureVersions)
+         return E_INVALIDARG;
+-    *puFeatureVersions = 0;
++    const UINT count = Feature == D3D12DDI_FEATURE_0020_VIDEO && p && p->pVideoDevice ? 1 : 0;
++    if (pFeatureVersions && *puFeatureVersions < count)
++        return E_INVALIDARG;
++    if (pFeatureVersions && count)
++        pFeatureVersions[0] = D3D12DDI_FEATURE_VERSION_VIDEO_0053_0;
++    *puFeatureVersions = count;
++    if (count)
++        triton12VideoCapsTestLog("extended version", Feature, D3D12DDI_FEATURE_VERSION_VIDEO_0053_0);
+     return S_OK;
+ }
+ 
+@@ -1184,10 +1577,15 @@
+                               D3D12DDI_FEATURE_0020 Feature,
+                               UINT32 FeatureVersion)
+ {
+-    (void)hDevice;
++    PTRITON12_DEVICE p = triton12Device(hDevice);
+     TR_LOG("12.EnableExtendedFeature: feature=%d ver=%u", (int)Feature,
+            FeatureVersion);
+-    return E_NOTIMPL; /* nothing to enable */
++    if (Feature == D3D12DDI_FEATURE_0020_VIDEO &&
++        FeatureVersion == D3D12DDI_FEATURE_VERSION_VIDEO_0053_0 && p && p->pVideoDevice) {
++        triton12VideoCapsTestLog("enable", Feature, FeatureVersion);
++        return S_OK;
++    }
++    return E_NOTIMPL;
+ }
+ 
+ static HRESULT APIENTRY
+@@ -1242,6 +1640,8 @@
+            (int)tableType, tableSize, tableNum, pTable);
+     if (!pTable || !tableSize)
+         return S_OK;
++    if (triton12VideoCapsEnabled())
++        triton12VideoCapsTestLog("table", tableType, tableSize);
+     /* Installers fill what is implemented; every slot still NULL after
+      * them gets its typed stub (triton12_stubs.h), so an unimplemented
+      * entry the runtime reaches is a named log line instead of a jump
+@@ -1357,6 +1757,41 @@
+         t12StubFill_D3D12DDI_COMMAND_QUEUE_FUNCS_CORE_0001(
+             (D3D12DDI_COMMAND_QUEUE_FUNCS_CORE_0001 *)pTable, tableSize);
+         break;
++    case D3D12DDI_TABLE_TYPE_0020_DEVICE_VIDEO:
++        if (!triton12VideoCapsEnabled() || tableSize != sizeof(D3D12DDI_DEVICE_FUNCS_VIDEO_0053))
++            return E_NOTIMPL;
++        triton12InstallVideoDeviceFuncs(pTable);
++        break;
++    case D3D12DDI_TABLE_TYPE_0022_COMMAND_LIST_VIDEO_DECODE: {
++        PTRITON12_ADAPTER adapter = (PTRITON12_ADAPTER)hAdapter.pDrvPrivate;
++        if (!adapter || !triton12VideoCapsEnabled() ||
++            tableSize != sizeof(D3D12DDI_COMMAND_LIST_FUNCS_VIDEO_DECODE_0041_1))
++            return E_NOTIMPL;
++        adapter->hRTTableVideoDecodeList = hRTTable;
++        triton12InstallVideoDecodeListFuncs(pTable);
++        break;
++    }
++    case D3D12DDI_TABLE_TYPE_0022_COMMAND_LIST_VIDEO_PROCESS: {
++        PTRITON12_ADAPTER adapter = (PTRITON12_ADAPTER)hAdapter.pDrvPrivate;
++        if (!adapter || !triton12VideoCapsEnabled() ||
++            tableSize != sizeof(D3D12DDI_COMMAND_LIST_FUNCS_VIDEO_PROCESS_0043))
++            return E_NOTIMPL;
++        adapter->hRTTableVideoProcessList = hRTTable;
++        triton12InstallVideoProcessListFuncs(pTable);
++        break;
++    }
++    case D3D12DDI_TABLE_TYPE_0022_COMMAND_QUEUE_VIDEO_DECODE:
++    case D3D12DDI_TABLE_TYPE_0022_COMMAND_QUEUE_VIDEO_PROCESS:
++    case D3D12DDI_TABLE_TYPE_0053_COMMAND_QUEUE_VIDEO_ENCODE:
++        if (!triton12VideoCapsEnabled() || tableSize != sizeof(D3D12DDI_COMMAND_QUEUE_FUNCS_VIDEO_0020))
++            return E_NOTIMPL;
++        triton12InstallVideoQueueFuncs(pTable);
++        break;
++    case D3D12DDI_TABLE_TYPE_0053_COMMAND_LIST_VIDEO_ENCODE:
++        if (!triton12VideoCapsEnabled() || tableSize != sizeof(D3D12DDI_COMMAND_LIST_FUNCS_VIDEO_ENCODE_0053))
++            return E_NOTIMPL;
++        triton12InstallVideoEncodeListFuncs(pTable);
++        break;
+     case D3D12DDI_TABLE_TYPE_DXGI:
+         /* Every DXGI DDI revision is a prefix-compatible array of
+          * HRESULT (*)(arg *) entries, so the newest layout stubs any. */
 diff --git a/src/virtio/neptune/triton/tritonDescriptor12.c b/src/virtio/neptune/triton/tritonDescriptor12.c
 index 537df8d..480106a 100644
 --- a/src/virtio/neptune/triton/tritonDescriptor12.c
@@ -460,10 +1027,9 @@ index bc4e182..6be5d28 100644
     InterlockedDecrement(&pD->presentInFlight);
     return hr;
 diff --git a/src/virtio/neptune/triton/tritonKm.c b/src/virtio/neptune/triton/tritonKm.c
-index 4a359d5..9453f48 100644
 --- a/src/virtio/neptune/triton/tritonKm.c
 +++ b/src/virtio/neptune/triton/tritonKm.c
-@@ -78,7 +78,7 @@ tritonKmEnsureRuntimeCtx(TRITON_KM *km)
+@@ -78,7 +78,7 @@
        memset(&esc, 0, sizeof(esc));
        esc.Type             = VIOGPU_CTX_INIT;
        esc.DataLength       = sizeof(esc.CtxInit);
@@ -472,7 +1038,7 @@ index 4a359d5..9453f48 100644
        esc.CtxInit.NumRings = 1;
        HRESULT hr = tritonKmEscape(km, &esc);
        if (SUCCEEDED(hr))
-@@ -110,6 +110,22 @@ tritonKmLoadFence(volatile const UINT64 *va)
+@@ -110,6 +110,22 @@
  #endif
  }
  
@@ -495,7 +1061,7 @@ index 4a359d5..9453f48 100644
  /* WDDM2 explicit residency.  GpuMmu allocations are not resident at create,
   * and VidMm refuses any DMA buffer that references an allocation holding no
   * residency request ("Failed to reference DMA buffer: Allocation is not
-@@ -120,14 +136,14 @@ tritonKmLoadFence(volatile const UINT64 *va)
+@@ -120,14 +136,14 @@
   * allocations it owns resident, never the ones pfnAllocateCb hands back to
   * the driver.  Requests are never revoked; the reference dies with the
   * allocation. */
@@ -513,7 +1079,7 @@ index 4a359d5..9453f48 100644
        EnterCriticalSection(km->pLock);
        if (!km->PagingQueueTried) {
           if (km->pCallbacks->pfnCreatePagingQueueCb &&
-@@ -150,7 +166,7 @@ tritonKmRequestResidency(TRITON_KM *km, D3DKMT_HANDLE hAllocation)
+@@ -150,7 +166,7 @@
        LeaveCriticalSection(km->pLock);
     }
     if (!km->hPagingQueue)
@@ -522,7 +1088,7 @@ index 4a359d5..9453f48 100644
  
     D3DDDI_MAKERESIDENT mr;
     memset(&mr, 0, sizeof(mr));
-@@ -158,26 +174,10 @@ tritonKmRequestResidency(TRITON_KM *km, D3DKMT_HANDLE hAllocation)
+@@ -158,34 +174,19 @@
     mr.NumAllocations = 1;
     mr.AllocationList = &hAllocation;
     HRESULT hr = km->pCallbacks->pfnMakeResidentCb(km->hRTDevice, &mr);
@@ -553,11 +1119,35 @@ index 4a359d5..9453f48 100644
  }
  
  BOOL
+-tritonKmFillSharedExchange(VIOGPU_CREATE_ALLOCATION_EXCHANGE *ax,
++tritonKmFillSharedExchange(VIOGPU_CREATE_ALLOCATION_ALIAS *alias,
+                            void *pResourceWrapper,
+                            const TRITON_KM_SHARED_DESC *d, BOOL primary)
+ {
+-   memset(ax, 0, sizeof(*ax));
++   memset(alias, 0, sizeof(*alias));
++   VIOGPU_CREATE_ALLOCATION_EXCHANGE *ax = &alias->Base.Base;
+    ax->Type = VIOGPU_RESOURCE_TYPE_SHARED;
+    VIOGPU_RESOURCE_SHARED_TEXTURE_OPTIONS *o = &ax->OptionsShared;
+ 
+@@ -196,6 +197,13 @@
+              (unsigned long long)d->Width, d->Height, (int)d->Format);
+       return FALSE;
+    }
++#ifdef VGPU_DXVK_INPROC
++   if (exp.create_ctx_id == VIOGPU_SHARED_IMPORT_CTX) {
++      alias->SourceCookie = exp.backing_cookie;
++      if (!alias->SourceCookie)
++         return FALSE;
++   }
++#endif
+    o->blob_id         = exp.blob_id;
+    o->create_ctx_id   = exp.create_ctx_id;
+    o->plane_count     = exp.plane_count;
 diff --git a/src/virtio/neptune/triton/tritonKm.h b/src/virtio/neptune/triton/tritonKm.h
-index 879f031..5d14afb 100644
 --- a/src/virtio/neptune/triton/tritonKm.h
 +++ b/src/virtio/neptune/triton/tritonKm.h
-@@ -53,7 +53,8 @@ void    tritonKmDestroy(TRITON_KM *km);
+@@ -53,7 +53,8 @@
  
  HRESULT tritonKmEscape(const TRITON_KM *km, VIOGPU_ESCAPE *esc);
  void    tritonKmEnsureRuntimeCtx(TRITON_KM *km);
@@ -567,20 +1157,79 @@ index 879f031..5d14afb 100644
  
  /* The D3D11 description of a texture being exported as a shared blob. */
  typedef struct TRITON_KM_SHARED_DESC {
+@@ -74,7 +75,7 @@
+  * as this context's pending blob and fill the VIOGPU_RESOURCE_TYPE_SHARED
+  * private data the caller hands to its pfnAllocateCb.  primary marks a
+  * flippable scanout primary.  Returns FALSE when the export fails. */
+-BOOL tritonKmFillSharedExchange(VIOGPU_CREATE_ALLOCATION_EXCHANGE *ax,
++BOOL tritonKmFillSharedExchange(VIOGPU_CREATE_ALLOCATION_ALIAS *alias,
+                                 void *pResourceWrapper,
+                                 const TRITON_KM_SHARED_DESC *d,
+                                 BOOL primary);
 diff --git a/src/virtio/neptune/triton/tritonList12.c b/src/virtio/neptune/triton/tritonList12.c
-index 117e4b2..5ecbff6 100644
 --- a/src/virtio/neptune/triton/tritonList12.c
 +++ b/src/virtio/neptune/triton/tritonList12.c
-@@ -36,7 +36,7 @@ t12ListApiType(D3D12DDI_COMMAND_LIST_TYPE Type,
+@@ -13,6 +13,9 @@
+  */
+ 
+ #include "triton12.h"
++
++static const IID t12VideoProcessListIid =
++    {0xaeb2543a, 0x167f, 0x4682, {0xac, 0xc8, 0xd1, 0x59, 0xed, 0x4a, 0x62, 0x09}};
+ #include "triton_log.h"
+ 
+ #include "npt_env.h"
+@@ -23,6 +26,8 @@
+ t12ListApiType(D3D12DDI_COMMAND_LIST_TYPE Type,
+                D3D12DDI_COMMAND_QUEUE_FLAGS QueueFlags)
+ {
++    if (QueueFlags & D3D12DDI_COMMAND_QUEUE_FLAG_0022_VIDEO_PROCESS)
++        return D3D12_COMMAND_LIST_TYPE_VIDEO_PROCESS;
+     if (Type == D3D12DDI_COMMAND_LIST_TYPE_BUNDLE)
+         return D3D12_COMMAND_LIST_TYPE_BUNDLE;
+     /* 3D FIRST: direct lists carry 3D|COMPUTE|COPY (see
+@@ -36,7 +41,39 @@
      return D3D12_COMMAND_LIST_TYPE_DIRECT;
  }
  
 -enum { T12_LIST1, T12_LIST2, T12_LIST6 };
++static BOOL
++t12IsProcessList(PTRITON12_LIST list)
++{
++    return list->ApiType == D3D12_COMMAND_LIST_TYPE_VIDEO_PROCESS;
++}
++
++static HRESULT
++t12ResetInnerList(PTRITON12_LIST list, ID3D12CommandAllocator *alloc)
++{
++    if (t12IsProcessList(list))
++        return ID3D12VideoProcessCommandList_Reset((ID3D12VideoProcessCommandList *)list->pList, alloc);
++    return ID3D12GraphicsCommandList_Reset(list->pList, alloc, NULL);
++}
++
++static HRESULT
++t12CloseInnerList(PTRITON12_LIST list)
++{
++    if (t12IsProcessList(list))
++        return ID3D12VideoProcessCommandList_Close((ID3D12VideoProcessCommandList *)list->pList);
++    return ID3D12GraphicsCommandList_Close(list->pList);
++}
++
++static void
++t12InnerResourceBarriers(PTRITON12_LIST list, UINT count, const D3D12_RESOURCE_BARRIER *barriers)
++{
++    if (t12IsProcessList(list))
++        ID3D12VideoProcessCommandList_ResourceBarrier((ID3D12VideoProcessCommandList *)list->pList,
++                                                       count, barriers);
++    else
++        ID3D12GraphicsCommandList_ResourceBarrier(list->pList, count, barriers);
++}
++
 +enum { T12_LIST1, T12_LIST2, T12_LIST6, T12_LIST4 };
  
  static void *
  t12ListIface(PTRITON12_LIST l, UINT which)
-@@ -45,6 +45,7 @@ t12ListIface(PTRITON12_LIST l, UINT which)
+@@ -45,6 +82,7 @@
          &IID_ID3D12GraphicsCommandList1,
          &IID_ID3D12GraphicsCommandList2,
          &IID_ID3D12GraphicsCommandList6,
@@ -588,7 +1237,169 @@ index 117e4b2..5ecbff6 100644
      };
      if (!l || !l->pList)
          return NULL;
-@@ -374,6 +375,10 @@ t12ResetCommandList0040(D3D12DDI_HCOMMANDLIST hList,
+@@ -57,18 +95,34 @@
+     return l->pIface[which];
+ }
+ 
+-/* Hand the runtime the list's dispatch table (direct or bundle), captured
+- * in pfnFillDDITable. */
+-static void
++static D3D12DDI_HRTTABLE
++t12VideoListTable(PTRITON12_ADAPTER adapter, D3D12DDI_COMMAND_QUEUE_FLAGS flags)
++{
++    return flags & D3D12DDI_COMMAND_QUEUE_FLAG_0022_VIDEO_DECODE ?
++        adapter->hRTTableVideoDecodeList : adapter->hRTTableVideoProcessList;
++}
++
++static BOOL
++t12IsVideoList(D3D12DDI_COMMAND_QUEUE_FLAGS flags)
++{
++    return (flags & (D3D12DDI_COMMAND_QUEUE_FLAG_0022_VIDEO_DECODE |
++                     D3D12DDI_COMMAND_QUEUE_FLAG_0022_VIDEO_PROCESS)) != 0;
++}
++
++static HRESULT
+ t12ListSetTable(PTRITON12_DEVICE p, D3D12DDI_COMMAND_LIST_TYPE type,
+-                D3D12DDI_HRTCOMMANDLIST hRTList)
++                D3D12DDI_COMMAND_QUEUE_FLAGS flags, D3D12DDI_HRTCOMMANDLIST hRTList)
+ {
+     if (!p->pUMCallbacks || !p->pUMCallbacks->pfnSetCommandListDDITableCb ||
+         !p->pAdapter)
+-        return;
+-    const UINT idx = (type == D3D12DDI_COMMAND_LIST_TYPE_BUNDLE) ? 1 : 0;
+-    p->pUMCallbacks->pfnSetCommandListDDITableCb(
+-        hRTList, p->pAdapter->hRTTableCmdList[idx]);
++        return t12IsVideoList(flags) ? E_NOTIMPL : S_OK;
++    const BOOL video = t12IsVideoList(flags);
++    D3D12DDI_HRTTABLE table = video ? t12VideoListTable(p->pAdapter, flags) :
++        p->pAdapter->hRTTableCmdList[type == D3D12DDI_COMMAND_LIST_TYPE_BUNDLE];
++    if (video && !table.handle)
++        return E_NOTIMPL;
++    p->pUMCallbacks->pfnSetCommandListDDITableCb(hRTList, table);
++    return S_OK;
+ }
+ 
+ /* A failed host Reset/Close on a VOID DDI: without pfnSetErrorCb the API
+@@ -90,7 +144,9 @@
+ t12CalcPrivateCommandAllocatorSize(D3D12DDI_HDEVICE hDevice,
+                                    const D3D12DDIARG_CREATECOMMANDALLOCATOR *pArgs)
+ {
+-    (void)hDevice; (void)pArgs;
++    (void)hDevice;
++    if (pArgs && triton12IsVideoQueue(pArgs->QueueFlags))
++        triton12VideoCapsTestLog("allocator size", pArgs->QueueFlags, sizeof(TRITON12_ALLOCATOR));
+     return sizeof(TRITON12_ALLOCATOR);
+ }
+ 
+@@ -103,10 +159,14 @@
+         pArgs ? (PTRITON12_ALLOCATOR)pArgs->hDrvCommandAllocator.pDrvPrivate : NULL;
+     if (!p || !p->pDev || !a)
+         return E_INVALIDARG;
++    if (pArgs->QueueFlags & D3D12DDI_COMMAND_QUEUE_FLAG_0053_VIDEO_ENCODE)
++        return DXGI_ERROR_UNSUPPORTED;
+     memset(a, 0, sizeof(*a));
+     HRESULT hr = ID3D12Device_CreateCommandAllocator(
+         p->pDev, t12ListApiType(pArgs->Type, pArgs->QueueFlags),
+         &IID_ID3D12CommandAllocator, (void **)&a->pAlloc);
++    if (triton12IsVideoQueue(pArgs->QueueFlags))
++        triton12VideoCapsTestLog("inner allocator creation", pArgs->QueueFlags, hr);
+     TR_LOG_HR(hr, "12.CreateCommandAllocator: type=%d qflags=0x%x -> 0x%08lx",
+            (int)pArgs->Type, (unsigned)pArgs->QueueFlags, (unsigned long)hr);
+     return hr;
+@@ -145,7 +205,9 @@
+ t12CalcPrivateCommandPoolSize(D3D12DDI_HDEVICE hDevice,
+                               const D3D12DDIARG_CREATE_COMMAND_POOL_0040 *pArgs)
+ {
+-    (void)hDevice; (void)pArgs;
++    PTRITON12_DEVICE p = triton12Device(hDevice);
++    if (p && p->pVideoDevice && pArgs)
++        triton12VideoCapsTestLog("command pool size", pArgs->PoolFlags, sizeof(TRITON12_POOL));
+     return sizeof(TRITON12_POOL);
+ }
+ 
+@@ -267,19 +329,27 @@
+         pArgs ? (PTRITON12_ALLOCATOR)pArgs->hDrvCommandAllocator.pDrvPrivate : NULL;
+     if (!p || !p->pDev || !l || !a || !a->pAlloc)
+         return E_INVALIDARG;
++    if (pArgs->QueueFlags & D3D12DDI_COMMAND_QUEUE_FLAG_0053_VIDEO_ENCODE)
++        return DXGI_ERROR_UNSUPPORTED;
+     memset(l, 0, sizeof(*l));
+     l->pDev = p;
+ 
++    const D3D12_COMMAND_LIST_TYPE type = t12ListApiType(pArgs->Type, pArgs->QueueFlags);
++    l->ApiType = type;
++    REFIID iid = t12IsProcessList(l) ? &t12VideoProcessListIid : &IID_ID3D12GraphicsCommandList;
+     HRESULT hr = ID3D12Device_CreateCommandList(
+-        p->pDev, 0, t12ListApiType(pArgs->Type, pArgs->QueueFlags), a->pAlloc,
+-        NULL, &IID_ID3D12GraphicsCommandList, (void **)&l->pList);
++        p->pDev, 0, type, a->pAlloc, NULL, iid, (void **)&l->pList);
+     TR_LOG_HR(hr, "12.CreateCommandList: type=%d qflags=0x%x -> 0x%08lx",
+            (int)pArgs->Type, (unsigned)pArgs->QueueFlags, (unsigned long)hr);
+     if (FAILED(hr))
+         return hr;
+ 
+-    t12ListSetTable(p, pArgs->Type, pArgs->hRTCommandList);
+-    return S_OK;
++    hr = t12ListSetTable(p, pArgs->Type, pArgs->QueueFlags, pArgs->hRTCommandList);
++    if (FAILED(hr)) {
++        IUnknown_Release((IUnknown *)l->pList);
++        l->pList = NULL;
++    }
++    return hr;
+ }
+ 
+ static SIZE_T APIENTRY
+@@ -304,6 +374,8 @@
+     PTRITON12_LIST l = (PTRITON12_LIST)hList.pDrvPrivate;
+     if (!p || !p->pDev || !l || !pArgs)
+         return E_INVALIDARG;
++    if (pArgs->QueueFlags & D3D12DDI_COMMAND_QUEUE_FLAG_0053_VIDEO_ENCODE)
++        return DXGI_ERROR_UNSUPPORTED;
+     memset(l, 0, sizeof(*l));
+     l->pDev = p;
+     const D3D12_COMMAND_LIST_TYPE type =
+@@ -332,11 +404,16 @@
+         LeaveCriticalSection(&p->ScratchLock);
+         return E_OUTOFMEMORY;
+     }
++    REFIID iid = t12IsProcessList(l) ? &t12VideoProcessListIid : &IID_ID3D12GraphicsCommandList;
+     hr = ID3D12Device_CreateCommandList(
+-        p->pDev, 0, type, p->pScratchAlloc[si], NULL,
+-        &IID_ID3D12GraphicsCommandList, (void **)&l->pList);
+-    if (SUCCEEDED(hr))
+-        ID3D12GraphicsCommandList_Close(l->pList);
++        p->pDev, 0, type, p->pScratchAlloc[si], NULL, iid, (void **)&l->pList);
++    if (SUCCEEDED(hr)) {
++        hr = t12CloseInnerList(l);
++        if (FAILED(hr)) {
++            IUnknown_Release((IUnknown *)l->pList);
++            l->pList = NULL;
++        }
++    }
+     LeaveCriticalSection(&p->ScratchLock);
+ 
+     TR_LOG_HR(hr, "12.CreateCommandList(0040): type=%d qflags=0x%x id=%llu -> 0x%08lx",
+@@ -346,8 +423,12 @@
+         return hr;
+     l->AwaitingReset = TRUE;
+ 
+-    t12ListSetTable(p, pArgs->Type, hRTList);
+-    return S_OK;
++    hr = t12ListSetTable(p, pArgs->Type, pArgs->QueueFlags, hRTList);
++    if (FAILED(hr)) {
++        IUnknown_Release((IUnknown *)l->pList);
++        l->pList = NULL;
++    }
++    return hr;
+ }
+ 
+ static VOID APIENTRY
+@@ -370,10 +451,14 @@
+         return;
+     l->RecordTid = GetCurrentThreadId();
+     l->AwaitingReset = FALSE;
+-    HRESULT hr = ID3D12GraphicsCommandList_Reset(l->pList, alloc, NULL);
++    HRESULT hr = t12ResetInnerList(l, alloc);
      TR_LOG_HOT("12.ResetCommandList(0040) -> 0x%08lx", (unsigned long)hr);
      if (FAILED(hr))
          t12ListError(l, "ResetCommandList(0040)", hr);
@@ -599,7 +1410,7 @@ index 117e4b2..5ecbff6 100644
  }
  
  static VOID APIENTRY
-@@ -389,6 +394,9 @@ t12DestroyCommandList(D3D12DDI_HDEVICE hDevice, D3D12DDI_HCOMMANDLIST hList)
+@@ -389,8 +474,11 @@
          l->pIface[i] = NULL;
      }
      l->IfaceTried = 0;
@@ -607,9 +1418,26 @@ index 117e4b2..5ecbff6 100644
 +    vgpuDiscardBlts(l);
 +#endif
      if (l->pList) {
-         ID3D12GraphicsCommandList_Release(l->pList);
+-        ID3D12GraphicsCommandList_Release(l->pList);
++        IUnknown_Release((IUnknown *)l->pList);
          l->pList = NULL;
-@@ -434,6 +442,10 @@ t12ResetCommandList(D3D12DDI_HCOMMANDLIST hList,
+     }
+ }
+@@ -414,7 +502,7 @@
+         return;
+     }
+     t12ListStampTid(l);
+-    HRESULT hr = ID3D12GraphicsCommandList_Close(l->pList);
++    HRESULT hr = t12CloseInnerList(l);
+     TR_LOG_HOT("12.CloseCommandList -> 0x%08lx", (unsigned long)hr);
+     if (FAILED(hr))
+         t12ListError(l, "CloseCommandList", hr);
+@@ -430,10 +518,14 @@
+     if (!l || !l->pList || !a || !a->pAlloc)
+         return;
+     l->RecordTid = GetCurrentThreadId();
+-    HRESULT hr = ID3D12GraphicsCommandList_Reset(l->pList, a->pAlloc, NULL);
++    HRESULT hr = t12ResetInnerList(l, a->pAlloc);
      TR_LOG_HOT("12.ResetCommandList -> 0x%08lx", (unsigned long)hr);
      if (FAILED(hr))
          t12ListError(l, "ResetCommandList", hr);
@@ -620,7 +1448,107 @@ index 117e4b2..5ecbff6 100644
  }
  
  static VOID APIENTRY
-@@ -1581,20 +1593,334 @@ static VOID APIENTRY
+@@ -500,7 +592,7 @@
+     UINT n = 0;
+     for (UINT i = 0; i < Count; i++) {
+         if (n == ARRAYSIZE(bar)) {
+-            ID3D12GraphicsCommandList_ResourceBarrier(l->pList, n, bar);
++            t12InnerResourceBarriers(l, n, bar);
+             n = 0;
+         }
+         const D3D12DDIARG_RESOURCE_BARRIER_0022 *b = &pBarriers[i];
+@@ -565,7 +657,7 @@
+         }
+     }
+     if (n)
+-        ID3D12GraphicsCommandList_ResourceBarrier(l->pList, n, bar);
++        t12InnerResourceBarriers(l, n, bar);
+ }
+ 
+ /* ---------- command signatures (ExecuteIndirect) ----------
+@@ -1245,8 +1337,10 @@
+     PTRITON12_LIST l = t12List(hList);
+     PTRITON12_QUERYHEAP q = (PTRITON12_QUERYHEAP)hHeap.pDrvPrivate;
+     if (l && l->pList && q && q->pHeap)
+-        ID3D12GraphicsCommandList_BeginQuery(l->pList, q->pHeap,
+-                                             (D3D12_QUERY_TYPE)Type, Index);
++        (t12IsProcessList(l) ? ID3D12VideoProcessCommandList_BeginQuery((ID3D12VideoProcessCommandList *)l->pList, q->pHeap,
++                                             (D3D12_QUERY_TYPE)Type, Index) :
++         ID3D12GraphicsCommandList_BeginQuery(l->pList, q->pHeap,
++                                             (D3D12_QUERY_TYPE)Type, Index));
+ }
+ 
+ static VOID APIENTRY
+@@ -1256,8 +1350,10 @@
+     PTRITON12_LIST l = t12List(hList);
+     PTRITON12_QUERYHEAP q = (PTRITON12_QUERYHEAP)hHeap.pDrvPrivate;
+     if (l && l->pList && q && q->pHeap)
+-        ID3D12GraphicsCommandList_EndQuery(l->pList, q->pHeap,
+-                                           (D3D12_QUERY_TYPE)Type, Index);
++        (t12IsProcessList(l) ? ID3D12VideoProcessCommandList_EndQuery((ID3D12VideoProcessCommandList *)l->pList, q->pHeap,
++                                           (D3D12_QUERY_TYPE)Type, Index) :
++         ID3D12GraphicsCommandList_EndQuery(l->pList, q->pHeap,
++                                           (D3D12_QUERY_TYPE)Type, Index));
+ }
+ 
+ static VOID APIENTRY
+@@ -1269,9 +1365,12 @@
+     PTRITON12_QUERYHEAP q = (PTRITON12_QUERYHEAP)hHeap.pDrvPrivate;
+     PTRITON12_RESOURCE d = (PTRITON12_RESOURCE)hDest.pDrvPrivate;
+     if (l && l->pList && q && q->pHeap && d && d->pResource)
+-        ID3D12GraphicsCommandList_ResolveQueryData(
++        (t12IsProcessList(l) ? ID3D12VideoProcessCommandList_ResolveQueryData(
++            (ID3D12VideoProcessCommandList *)l->pList, q->pHeap, (D3D12_QUERY_TYPE)Type, Start, Count,
++            d->pResource, Offset) :
++         ID3D12GraphicsCommandList_ResolveQueryData(
+             l->pList, q->pHeap, (D3D12_QUERY_TYPE)Type, Start, Count,
+-            d->pResource, Offset);
++            d->pResource, Offset));
+ }
+ 
+ static VOID APIENTRY
+@@ -1301,8 +1400,10 @@
+     region.pRects = pArgs ? (const D3D12_RECT *)pArgs->pRects : NULL;
+     region.FirstSubresource = pArgs ? pArgs->FirstSubresource : 0;
+     region.NumSubresources = pArgs ? pArgs->NumSubresources : 1;
+-    ID3D12GraphicsCommandList_DiscardResource(l->pList, r->pResource,
+-                                              pArgs ? &region : NULL);
++    (t12IsProcessList(l) ? ID3D12VideoProcessCommandList_DiscardResource((ID3D12VideoProcessCommandList *)l->pList, r->pResource,
++                                              pArgs ? &region : NULL) :
++     ID3D12GraphicsCommandList_DiscardResource(l->pList, r->pResource,
++                                              pArgs ? &region : NULL));
+ }
+ 
+ static VOID APIENTRY
+@@ -1312,9 +1413,12 @@
+     PTRITON12_LIST l = t12List(hList);
+     PTRITON12_RESOURCE r = (PTRITON12_RESOURCE)hBuffer.pDrvPrivate;
+     if (l && l->pList)
+-        ID3D12GraphicsCommandList_SetPredication(
++        (t12IsProcessList(l) ? ID3D12VideoProcessCommandList_SetPredication(
++            (ID3D12VideoProcessCommandList *)l->pList, (r && r->pResource) ? r->pResource : NULL, Offset,
++            (D3D12_PREDICATION_OP)Op) :
++         ID3D12GraphicsCommandList_SetPredication(
+             l->pList, (r && r->pResource) ? r->pResource : NULL, Offset,
+-            (D3D12_PREDICATION_OP)Op);
++            (D3D12_PREDICATION_OP)Op));
+ }
+ 
+ static VOID APIENTRY
+@@ -1477,6 +1581,12 @@
+     PTRITON12_LIST l = t12List(hList);
+     if (!l || !l->pList || !Count || !pParams)
+         return;
++    if (t12IsProcessList(l)) {
++        ID3D12VideoProcessCommandList_WriteBufferImmediate((ID3D12VideoProcessCommandList *)l->pList,
++            Count, (const D3D12_WRITEBUFFERIMMEDIATE_PARAMETER *)pParams,
++            (const D3D12_WRITEBUFFERIMMEDIATE_MODE *)pModes);
++        return;
++    }
+     ID3D12GraphicsCommandList2 *l2 = t12ListIface(l, T12_LIST2);
+     if (l2) {
+         static LONG once;
+@@ -1581,20 +1691,334 @@
  t12DestroySchedulingGroup(D3D12DDI_HDEVICE hDevice, D3D12DDI_HSCHEDULINGGROUP_0050 h)
  { (void)hDevice; (void)h; }
  
@@ -958,7 +1886,7 @@ index 117e4b2..5ecbff6 100644
  
  static void APIENTRY
  t12GetRaytracingAccelerationStructurePrebuildInfo(
-@@ -1602,9 +1928,19 @@ t12GetRaytracingAccelerationStructurePrebuildInfo(
+@@ -1602,9 +2026,19 @@
      const D3D12DDI_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0054 *pInputs,
      D3D12DDI_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO_0054 *pInfo)
  {
@@ -981,7 +1909,7 @@ index 117e4b2..5ecbff6 100644
  }
  
  static D3D12DDI_DRIVER_MATCHING_IDENTIFIER_STATUS APIENTRY
-@@ -1618,19 +1954,32 @@ t12CheckDriverMatchingIdentifier(D3D12DDI_HDEVICE hDevice,
+@@ -1618,19 +2052,32 @@
  
  static void *APIENTRY
  t12GetShaderIdentifier(D3D12DDI_HSTATEOBJECT_0054 h, LPCWSTR pName)
@@ -1018,7 +1946,7 @@ index 117e4b2..5ecbff6 100644
  
  static void APIENTRY
  t12SetBackgroundProcessingMode(D3D12DDI_HDEVICE hDevice,
-@@ -1648,28 +1997,63 @@ t12ExecuteMetaCommand(D3D12DDI_HCOMMANDLIST hList, D3D12DDI_HMETACOMMAND_0052 h,
+@@ -1648,28 +2095,63 @@
                        const void *p, SIZE_T cb)
  { (void)hList; (void)h; (void)p; (void)cb; }
  
@@ -1087,7 +2015,7 @@ index 117e4b2..5ecbff6 100644
  
  static VOID APIENTRY
  t12RSSetShadingRate(D3D12DDI_HCOMMANDLIST hList, D3D12DDI_SHADING_RATE_0062 Rate,
-@@ -1683,13 +2067,22 @@ t12RSSetShadingRateImage(D3D12DDI_HCOMMANDLIST hList, D3D12DDI_HRESOURCE h)
+@@ -1683,13 +2165,22 @@
  static SIZE_T APIENTRY
  t12CalcPrivateAddToStateObjectSize(D3D12DDI_HDEVICE hDevice,
                                     const D3D12DDIARG_ADD_TO_STATE_OBJECT_0072 *pArgs)
@@ -1112,11 +2040,155 @@ index 117e4b2..5ecbff6 100644
  
  static void APIENTRY
  t12SetBackgroundProcessingMode0063(D3D12DDI_HDEVICE hDevice,
+@@ -1802,6 +2293,116 @@
+     t->pfnWriteBufferImmediate             = t12WriteBufferImmediate;
+     t->pfnSetViewInstanceMask              = t12SetViewInstanceMask;
+ }
++
++static VOID APIENTRY
++t12UnsupportedDecodeFrame(D3D12DDI_HCOMMANDLIST list, D3D12DDI_HVIDEODECODER_0020 decoder,
++                          const D3D12DDI_VIDEO_DECODE_OUTPUT_STREAM_ARGUMENTS_0041_1 *output,
++                          const D3D12DDI_VIDEO_DECODE_INPUT_STREAM_ARGUMENTS_0032 *input)
++{
++    (void)decoder; (void)output; (void)input;
++    t12ListError((PTRITON12_LIST)list.pDrvPrivate, "DecodeFrame", DXGI_ERROR_UNSUPPORTED);
++}
++
++static void APIENTRY
++t12ProcessFrame(D3D12DDI_HCOMMANDLIST list, D3D12DDI_HVIDEOPROCESSOR_0020 handle,
++                const D3D12DDIARG_VIDEO_PROCESS_OUTPUT_STREAM_ARGUMENTS_0032 *out,
++                const D3D12DDIARG_VIDEO_PROCESS_INPUT_STREAM_ARGUMENTS_0043 *in, UINT count)
++{
++    PTRITON12_LIST l = t12List(list);
++    ID3D12VideoProcessor **processor = handle.pDrvPrivate;
++    if (!l || !l->pList)
++        return;
++    if (l->ApiType != D3D12_COMMAND_LIST_TYPE_VIDEO_PROCESS || !processor || !*processor ||
++        !out || !in || count != 1 || in->FieldType != D3D12DDI_VIDEO_FIELD_TYPE_0020_NONE ||
++        in->InputStream[1].hDrvInputTexture.pDrvPrivate || out->OutputStream[1].hDrvTexture2D.pDrvPrivate) {
++        t12ListError(l, "ProcessFrame", DXGI_ERROR_UNSUPPORTED);
++        return;
++    }
++    PTRITON12_RESOURCE src = in->InputStream[0].hDrvInputTexture.pDrvPrivate;
++    PTRITON12_RESOURCE dst = out->OutputStream[0].hDrvTexture2D.pDrvPrivate;
++    if (!src || !dst || !src->pResource || !dst->pResource ||
++        in->InputStream[0].ReferenceInfo.NumPastFrames || in->InputStream[0].ReferenceInfo.NumFutureFrames) {
++        t12ListError(l, "ProcessFrame", E_INVALIDARG);
++        return;
++    }
++
++    D3D12_VIDEO_PROCESS_INPUT_STREAM_ARGUMENTS input = {
++        .InputStream = {{.pTexture2D = src->pResource, .Subresource = in->InputStream[0].Subresource}},
++        .Transform.Orientation = (D3D12_VIDEO_PROCESS_ORIENTATION)in->Transform.Orientation,
++        .Flags = (D3D12_VIDEO_PROCESS_INPUT_STREAM_FLAGS)in->Flags,
++        .RateInfo = {in->RateInfo.OutputIndex, in->RateInfo.InputFrameOrField},
++        .AlphaBlending = {in->AlphaBlending.Enable, in->AlphaBlending.Alpha},
++    };
++    D3D12_VIDEO_PROCESS_OUTPUT_STREAM_ARGUMENTS output = {
++        .OutputStream = {{dst->pResource, out->OutputStream[0].Subresource}},
++    };
++    C_ASSERT(sizeof(D3D12_RECT) == sizeof(D3D12DDI_RECT));
++    memcpy(&input.Transform.SourceRectangle, &in->Transform.SourceRectangle, sizeof(D3D12_RECT));
++    memcpy(&input.Transform.DestinationRectangle, &in->Transform.DestinationRectangle, sizeof(D3D12_RECT));
++    memcpy(&output.TargetRectangle, &out->TargetRectangle, sizeof(D3D12_RECT));
++    memcpy(input.FilterLevels, in->FilterLevels, sizeof(input.FilterLevels));
++    ID3D12VideoProcessCommandList_ProcessFrames((ID3D12VideoProcessCommandList *)l->pList,
++                                                *processor, &output, count, &input);
++}
++
++#define INSTALL_VIDEO_LIST_FUNCS(t) do { \
++    (t)->pfnCloseCommandList = t12CloseCommandList; \
++    (t)->pfnResetCommandList = t12ResetCommandList0040; \
++    (t)->pfnDiscardResource = t12DiscardResource; \
++    (t)->pfnSetMarker = t12SetMarker; \
++    (t)->pfnSetPredication = t12SetPredication; \
++    (t)->pfnBeginQuery = t12BeginQuery; \
++    (t)->pfnEndQuery = t12EndQuery; \
++    (t)->pfnResolveQueryData = t12ResolveQueryData; \
++    (t)->pfnResourceBarrier = t12ResourceBarrier; \
++    (t)->pfnSetProtectedResourceSession = t12SetProtectedResourceSession; \
++    (t)->pfnWriteBufferImmediate = t12WriteBufferImmediate; \
++} while (0)
++
++void
++triton12InstallVideoDecodeListFuncs(D3D12DDI_COMMAND_LIST_FUNCS_VIDEO_DECODE_0041_1 *t)
++{
++    INSTALL_VIDEO_LIST_FUNCS(t);
++    t->pfnDecodeFrame = t12UnsupportedDecodeFrame;
++}
++
++void
++triton12InstallVideoProcessListFuncs(D3D12DDI_COMMAND_LIST_FUNCS_VIDEO_PROCESS_0043 *t)
++{
++    INSTALL_VIDEO_LIST_FUNCS(t);
++    t->pfnProcessFrame = t12ProcessFrame;
++}
++
++static VOID APIENTRY
++t12UnsupportedEstimateMotion(D3D12DDI_HCOMMANDLIST list, D3D12DDI_HVIDEOMOTIONESTIMATOR_0053 estimator,
++                             const D3D12DDI_VIDEO_MOTION_ESTIMATOR_OUTPUT_0053 *output,
++                             const D3D12DDI_VIDEO_MOTION_ESTIMATOR_INPUT_0053 *input)
++{
++    (void)estimator; (void)output; (void)input;
++    PTRITON12_LIST l = t12List(list);
++    if (l)
++        t12ListError(l, "EstimateMotion", DXGI_ERROR_UNSUPPORTED);
++}
++
++static VOID APIENTRY
++t12UnsupportedResolveMotionVectors(D3D12DDI_HCOMMANDLIST list,
++                                   const D3D12DDI_RESOLVE_VIDEO_MOTION_VECTOR_HEAP_OUTPUT_0053 *output,
++                                   const D3D12DDI_RESOLVE_VIDEO_MOTION_VECTOR_HEAP_INPUT_0053 *input)
++{
++    (void)output; (void)input;
++    PTRITON12_LIST l = t12List(list);
++    if (l)
++        t12ListError(l, "ResolveVideoMotionVectorHeap", DXGI_ERROR_UNSUPPORTED);
++}
++
++void
++triton12InstallVideoEncodeListFuncs(D3D12DDI_COMMAND_LIST_FUNCS_VIDEO_ENCODE_0053 *t)
++{
++    INSTALL_VIDEO_LIST_FUNCS(t);
++    t->pfnEstimateMotion = t12UnsupportedEstimateMotion;
++    t->pfnResolveVideoMotionVectorHeap = t12UnsupportedResolveMotionVectors;
++}
++#undef INSTALL_VIDEO_LIST_FUNCS
+ 
+ void
+ triton12InstallListFuncs(D3D12DDI_COMMAND_LIST_FUNCS_3D_0022 *t)
 diff --git a/src/virtio/neptune/triton/tritonPresent12.c b/src/virtio/neptune/triton/tritonPresent12.c
-index 033c07f..0438b37 100644
 --- a/src/virtio/neptune/triton/tritonPresent12.c
 +++ b/src/virtio/neptune/triton/tritonPresent12.c
-@@ -114,9 +114,14 @@ triton12RegisterSharedBlob(PTRITON12_DEVICE p, PTRITON12_RESOURCE r,
+@@ -70,14 +70,14 @@
+     d.CpuAccessFlags = 0;
+     d.MiscFlags      = D3D11_RESOURCE_MISC_SHARED;
+ 
+-    VIOGPU_CREATE_ALLOCATION_EXCHANGE ax;
+-    if (!tritonKmFillSharedExchange(&ax, pSurf, &d, primary))
++    VIOGPU_CREATE_ALLOCATION_ALIAS alias;
++    if (!tritonKmFillSharedExchange(&alias, pSurf, &d, primary))
+         return FALSE;
+ 
+     D3D12DDI_ALLOCATION_INFO_0022 ai;
+     memset(&ai, 0, sizeof(ai));
+-    ai.pPrivateDriverData    = &ax;
+-    ai.PrivateDriverDataSize = sizeof(ax);
++    ai.pPrivateDriverData    = &alias;
++    ai.PrivateDriverDataSize = alias.SourceCookie ? sizeof(alias) : sizeof(alias.Base.Base);
+     if (primary) {
+         ai.Flags = D3D12DDI_ALLOCATION_INFO_FLAGS_0022_PRIMARY;
+         ai.VidPnSourceId = 0;
+@@ -100,7 +100,7 @@
+     r->hKMAllocation = ai.hAllocation;
+     tritonKmRequestResidency(&p->Km, ai.hAllocation);
+     TR_LOG_HOT("12.shared: exporter blob_id=0x%llx alloc=0x%x %llux%u primary=%d",
+-           (unsigned long long)ax.OptionsShared.blob_id, ai.hAllocation,
++           (unsigned long long)alias.Base.Base.OptionsShared.blob_id, ai.hAllocation,
+            (unsigned long long)r->Desc.Width, r->Desc.Height, primary);
+     return TRUE;
+ }
+@@ -114,9 +114,14 @@
  static ULONGLONG
  t12MintAllocCookie(void)
  {
@@ -1131,7 +2203,7 @@ index 033c07f..0438b37 100644
  }
  
  D3DKMT_HANDLE
-@@ -480,7 +485,7 @@ t12Present(D3D12DDI_HCOMMANDLIST hList, D3D12DDI_HCOMMANDQUEUE hQueue,
+@@ -480,7 +485,7 @@
      if (src && src->pResource && !src->pCompanion && !src->CompanionFailed &&
          q->pDev && (src->ResidencyOnlyAlloc || !src->hKMAllocation)) {
          D3D12_RESOURCE_DESC desc;
@@ -1140,14 +2212,17 @@ index 033c07f..0438b37 100644
          HRESULT hr = E_INVALIDARG;
          BOOL resolvable = desc.SampleDesc.Count <= 1;
          if (!resolvable) {
-@@ -536,6 +541,22 @@ t12Present(D3D12DDI_HCOMMANDLIST hList, D3D12DDI_HCOMMANDQUEUE hQueue,
+@@ -536,6 +541,25 @@
       * carries the frame's writes (a D3D11On12 swapchain records its clear,
       * update and draw there) would show the previous frame. */
      const BOOL blt = pArgs->Flags.Blt ? TRUE : FALSE;
 +#ifdef VGPU_DXVK_INPROC
++    const BOOL nv12 = src && src->Desc.Format == DXGI_FORMAT_NV12;
 +    if (blt && !pOut->hDstAllocation && l && l->pList && !l->AwaitingReset && src &&
-+        src->pCompanion && src->pResource && pArgs->SurfacesToPresent == 1 &&
-+        src->Desc.Format == DXGI_FORMAT_B8G8R8X8_UNORM && src->Desc.SampleDesc.Count == 1 &&
++        src->pResource && pArgs->SurfacesToPresent == 1 &&
++        ((src->pCompanion && src->Desc.Format == DXGI_FORMAT_B8G8R8X8_UNORM) ||
++         (nv12 && pArgs->phSurfacesToPresent[0].SubResourceIndex == 0)) &&
++        src->Desc.SampleDesc.Count == 1 &&
 +        src->Desc.ResourceType == D3D12DDI_RT_TEXTURE2D &&
 +        src->Desc.DepthOrArraySize == 1 && src->Desc.MipLevels <= 1) {
 +        pOut->hSrcAllocation = 0;
@@ -1163,7 +2238,7 @@ index 033c07f..0438b37 100644
      if (src && src->pCompanion && src->pResource) {
          if (blt && l && l->pList && !l->AwaitingReset) {
              t12RecordCompanionFill(l->pList, src);
-@@ -677,10 +698,15 @@ t12Present(D3D12DDI_HCOMMANDLIST hList, D3D12DDI_HCOMMANDQUEUE hQueue,
+@@ -677,10 +701,15 @@
  
      if (n <= 8 || (n & 255) == 0)
          TR_LOG("12.Present #%ld: src=0x%x dst=0x%x ctx=%p surfaces=%u "
@@ -1183,10 +2258,74 @@ index 033c07f..0438b37 100644
  
  /* _0028 appends SyncIntervalOverride{Valid,}: left clear, the runtime's
 diff --git a/src/virtio/neptune/triton/tritonQueue12.c b/src/virtio/neptune/triton/tritonQueue12.c
-index c658197..34004c4 100644
 --- a/src/virtio/neptune/triton/tritonQueue12.c
 +++ b/src/virtio/neptune/triton/tritonQueue12.c
-@@ -239,6 +239,9 @@ t12DestroyCommandQueue(D3D12DDI_HDEVICE hDevice, D3D12DDI_HCOMMANDQUEUE hQueue)
+@@ -39,6 +39,8 @@
+ static D3D12_COMMAND_LIST_TYPE
+ t12QueueFlagsToApiType(D3D12DDI_COMMAND_QUEUE_FLAGS Flags)
+ {
++    if (Flags & D3D12DDI_COMMAND_QUEUE_FLAG_0022_VIDEO_PROCESS)
++        return D3D12_COMMAND_LIST_TYPE_VIDEO_PROCESS;
+     /* A DIRECT queue carries 3D|COMPUTE|COPY (0x7) -- test 3D FIRST.
+      * Checking COMPUTE first made the app's direct queue a compute
+      * queue on the inner device, and the recorded clear/draw work then
+@@ -53,12 +55,20 @@
+     return D3D12_COMMAND_LIST_TYPE_DIRECT;
+ }
+ 
++static SIZE_T
++t12CommandQueueSize(D3D12DDI_COMMAND_QUEUE_FLAGS flags)
++{
++    if (triton12IsVideoQueue(flags))
++        triton12VideoCapsTestLog("queue size", flags, sizeof(TRITON12_QUEUE));
++    return sizeof(TRITON12_QUEUE);
++}
++
+ static SIZE_T APIENTRY
+ t12CalcPrivateCommandQueueSize(D3D12DDI_HDEVICE hDevice,
+                                const D3D12DDIARG_CREATECOMMANDQUEUE_0001 *pArgs)
+ {
+-    (void)hDevice; (void)pArgs;
+-    return sizeof(TRITON12_QUEUE);
++    (void)hDevice;
++    return t12CommandQueueSize(pArgs ? pArgs->QueueFlags : D3D12DDI_COMMAND_QUEUE_FLAG_NONE);
+ }
+ 
+ static HRESULT APIENTRY
+@@ -74,6 +84,8 @@
+     PTRITON12_QUEUE q = pArgs ? (PTRITON12_QUEUE)pArgs->hDrvCommandQueue.pDrvPrivate : NULL;
+     if (!p || !p->pDev || !q)
+         return E_INVALIDARG;
++    if (pArgs->QueueFlags & D3D12DDI_COMMAND_QUEUE_FLAG_0053_VIDEO_ENCODE)
++        return DXGI_ERROR_UNSUPPORTED;
+     memset(q, 0, sizeof(*q));
+     q->pDev = p;
+ 
+@@ -83,6 +95,8 @@
+     desc.Priority = priority;
+     HRESULT hr = ID3D12Device_CreateCommandQueue(
+         p->pDev, &desc, &IID_ID3D12CommandQueue, (void **)&q->pQueue);
++    if (triton12IsVideoQueue(pArgs->QueueFlags))
++        triton12VideoCapsTestLog("inner queue creation", desc.Type, hr);
+     TR_LOG_HR(hr, "12.CreateCommandQueue: flags=0x%x priority=%d -> 0x%08lx",
+            (unsigned)pArgs->QueueFlags, (int)priority, (unsigned long)hr);
+     if (FAILED(hr))
+@@ -95,10 +109,13 @@
+     if (p->pUMCallbacks && p->pUMCallbacks->pfnCreateContextVirtualCb) {
+         D3DDDICB_CREATECONTEXTVIRTUAL ctx;
+         memset(&ctx, 0, sizeof(ctx));
+-        ctx.NodeOrdinal = 0;
++        /* Match the video-processing node exposed by the vgpu miniport. */
++        ctx.NodeOrdinal = desc.Type == D3D12_COMMAND_LIST_TYPE_VIDEO_PROCESS ? 1 : 0;
+         ctx.EngineAffinity = 1;
+         HRESULT chr = p->pUMCallbacks->pfnCreateContextVirtualCb(
+             pArgs->hRTCommandQueue, &ctx);
++        if (triton12IsVideoQueue(pArgs->QueueFlags))
++            triton12VideoCapsTestLog("kernel context creation", ctx.NodeOrdinal, chr);
+         TR_LOG("12.CreateCommandQueue: CreateContextVirtualCb -> 0x%08lx "
+                "hCtx=%p", (unsigned long)chr, ctx.hContext);
+         if (FAILED(chr)) {
+@@ -239,6 +256,9 @@
          ID3D12CommandQueue_Release(q->pQueue);
          q->pQueue = NULL;
      }
@@ -1196,10 +2335,11 @@ index c658197..34004c4 100644
      if (q->hPresentArmEvent) {
          CloseHandle(q->hPresentArmEvent);
          q->hPresentArmEvent = NULL;
-@@ -288,6 +291,31 @@ triton12QueueGate(PTRITON12_QUEUE q)
+@@ -287,6 +307,31 @@
+                (unsigned long)hr, (unsigned long long)v);
          return FALSE;
      }
- 
++
 +#ifdef VGPU_DXVK_INPROC
 +    /* vgpu: the D3D12 device is vkd3d-proton in this process, with no host
 +     * side to retire a kernel gate token.  Wait here until the work behind
@@ -1224,11 +2364,10 @@ index c658197..34004c4 100644
 +        return TRUE;
 +    }
 +#endif
-+
+ 
      UINT64 kmdToken = 0;
      if (!npt_d3d12_ecl_gate_arm(q->pDrainFence, v, &kmdToken)) {
-         static LONG armFail;
-@@ -448,19 +476,54 @@ t12ExecuteCommandLists(D3D12DDI_HCOMMANDQUEUE hQueue, UINT Count,
+@@ -448,19 +493,54 @@
       * would drop the whole batch. */
      ID3D12CommandList *lists[64];
      UINT n = 0, total = 0;
@@ -1285,23 +2424,80 @@ index c658197..34004c4 100644
  }
  
  static void APIENTRY
+@@ -528,8 +608,9 @@
+ t12CalcPrivateCommandQueueSize##ver(D3D12DDI_HDEVICE hDevice,                  \
+                                     const D3D12DDIARG_CREATECOMMANDQUEUE_##ver *pArgs) \
+ {                                                                              \
+-    (void)hDevice; (void)pArgs;                                                \
+-    return sizeof(TRITON12_QUEUE);                                             \
++    (void)hDevice;                                                             \
++    return t12CommandQueueSize(pArgs ? pArgs->QueueFlags                         \
++                               : D3D12DDI_COMMAND_QUEUE_FLAG_NONE);            \
+ }                                                                              \
+ static HRESULT APIENTRY                                                        \
+ t12CreateCommandQueue##ver(D3D12DDI_HDEVICE hDevice,                           \
+@@ -710,6 +791,16 @@
+ }
+ 
+ void
++triton12InstallVideoQueueFuncs(D3D12DDI_COMMAND_QUEUE_FUNCS_VIDEO_0020 *t)
++{
++    t->pfnExecuteCommandLists = t12ExecuteCommandLists;
++    t->pfnSignalFence = t12SignalFence;
++    t->pfnWaitForFence = t12WaitForFence;
++    t->pfnUpdateTileMappings = t12UpdateTileMappings;
++    t->pfnCopyTileMappings = t12CopyTileMappings;
++}
++
++void
+ triton12InstallQueueFuncs(D3D12DDI_COMMAND_QUEUE_FUNCS_CORE_0001 *t)
+ {
+     t->pfnExecuteCommandLists = t12ExecuteCommandLists;
 diff --git a/src/virtio/neptune/triton/tritonResource.c b/src/virtio/neptune/triton/tritonResource.c
-index e47217f..5c52f90 100644
 --- a/src/virtio/neptune/triton/tritonResource.c
 +++ b/src/virtio/neptune/triton/tritonResource.c
-@@ -15,6 +15,11 @@
+@@ -15,6 +15,12 @@
  
  #include "virtio/virtio-gpu/wddm_hw.h"   /* VIOGPU resource / shared-allocation ABI */
  
 +#ifdef VGPU_DXVK_INPROC
 +void vgpuBltSourceRelease(PTRITON_DEVICE pD, PTRITON_RESOURCE r); /* vgpu_triton_backend.c */
++BOOL vgpuDirectBlobScanout(void);
 +BOOL vgpuBlobScanout(void);                                          /* vgpu_triton_backend.c */
 +#endif
 +
  /* tritonQuery.c; the DDI table in tritonDDI.c carries the same prototype. */
  void APIENTRY tritonCheckFormatSupport(D3D10DDI_HDEVICE, DXGI_FORMAT, UINT *);
  
-@@ -206,6 +211,16 @@ tritonCreateResource(D3D10DDI_HDEVICE hDevice,
+@@ -147,14 +153,14 @@
+     d.CpuAccessFlags = d3d11Cpu;
+     d.MiscFlags      = d3d11Misc;
+ 
+-    VIOGPU_CREATE_ALLOCATION_EXCHANGE ax;
+-    if (!tritonKmFillSharedExchange(&ax, pTex, &d, primary))
++    VIOGPU_CREATE_ALLOCATION_ALIAS alias;
++    if (!tritonKmFillSharedExchange(&alias, pTex, &d, primary))
+         return FALSE;
+ 
+     D3DDDI_ALLOCATIONINFO2 ai;
+     memset(&ai, 0, sizeof(ai));
+-    ai.pPrivateDriverData    = &ax;
+-    ai.PrivateDriverDataSize = sizeof(ax);
++    ai.pPrivateDriverData    = &alias;
++    ai.PrivateDriverDataSize = alias.SourceCookie ? sizeof(alias) : sizeof(alias.Base.Base);
+     if (primary) {
+         ai.Flags.Primary = 1;
+         ai.VidPnSourceId = 0;
+@@ -175,7 +181,7 @@
+     r->IsShared      = pTex == r->pResource;
+     tritonKmRequestResidency(&pD->Km, ai.hAllocation);
+     TR_LOG_HOT("shared: exporter blob_id=0x%llx alloc=0x%x %ux%u primary=%d",
+-               ax.OptionsShared.blob_id, ai.hAllocation, r->Width, r->Height,
++               alias.Base.Base.OptionsShared.blob_id, ai.hAllocation, r->Width, r->Height,
+                primary);
+     return TRUE;
+ }
+@@ -206,6 +212,16 @@
      r->pResource        = NULL;
      r->pPresentCompanion = NULL;
      r->pViewList        = NULL;
@@ -1318,7 +2514,7 @@ index e47217f..5c52f90 100644
      /* A resource is a display primary only when the runtime supplies
       * pPrimaryDesc (d3d10umddi.h: "If pPrimaryDesc absent, blt/copy style
       * is implied when used with Present").  BIND_PRESENT alone marks any
-@@ -242,10 +257,22 @@ tritonCreateResource(D3D10DDI_HDEVICE hDevice,
+@@ -242,10 +258,22 @@
      const BOOL exportableShape = pArgs->MipLevels <= 1 &&
                                   pArgs->ArraySize <= 1 &&
                                   pArgs->SampleDesc.Count <= 1;
@@ -1341,41 +2537,57 @@ index e47217f..5c52f90 100644
  
  
      /* Top-level dimensions come from the mip-0 entry of pMipInfoList. */
-@@ -323,7 +350,33 @@ tritonCreateResource(D3D10DDI_HDEVICE hDevice,
-             ID3D11Resource_Release(r->pResource);
-             r->pResource = NULL;
-             tritonSetCreateError(pD, E_FAIL);
-+            return;
-+        }
+@@ -313,17 +341,47 @@
+             tritonSetCreateError(pD, FAILED(phr) ? phr : E_FAIL);
+             return;
+         }
++        ID3D11Texture2D *priv = NULL;
 +#ifdef VGPU_DXVK_INPROC
-+        /* vgpu: the app must not render into the pitch-linear primary itself: NVIDIA cannot use
-+         * linear colour targets in every configuration (Unigine Heaven/Superposition in exclusive
-+         * fullscreen hung the host GPU channel on their first frame, no host error).  With the
-+         * framebuffer-copy scanout nothing reads the primary's dma-buf, so the app renders into
-+         * optimal private storage and the linear primary only keeps the KM allocation (flips,
-+         * blob scanout through the present companion sync). */
-+        if (!vgpuBlobScanout()) {
++        if (!vgpuDirectBlobScanout()) {
++            /* NVIDIA cannot render to pitch-linear color targets in every configuration.
++             * Keep the linear texture as the KM allocation and copy into it at present
++             * time when blob scanout is active. */
 +            D3D11_USAGE pu;
 +            UINT pcpu, pbind, pmisc;
 +            tritonTranslateUsage(pArgs, &pu, &pcpu, &pbind, &pmisc);
 +            D3D11_TEXTURE2D_DESC pd = d;
 +            pd.BindFlags = pbind | D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
 +            pd.MiscFlags = pmisc & ~(UINT)D3D11_RESOURCE_MISC_SHARED;
-+            ID3D11Texture2D *priv = NULL;
 +            HRESULT prh = ID3D11Device1_CreateTexture2D(pD->pDev1, &pd, NULL, &priv);
-+            if (SUCCEEDED(prh) && priv) {
-+                r->pPresentCompanion = r->pResource;
-+                r->pResource = (ID3D11Resource *)priv;
-+            } else {
++            if (FAILED(prh) || !priv) {
++                if (vgpuBlobScanout()) {
++                    TR_LOG("present: private primary storage failed hr=0x%08lx", prh);
++                    ID3D11Texture2D_Release(tex);
++                    tritonSetCreateError(pD, FAILED(prh) ? prh : E_FAIL);
++                    return;
++                }
 +                TR_LOG("present: private primary storage failed hr=0x%08lx; rendering into the "
 +                       "linear primary", prh);
 +            }
-         }
++        }
 +#endif
+         r->pResource = (ID3D11Resource *)tex;
+-
+         if (!tritonRegisterSharedBlob(pD, r, r->pResource, D3D11_USAGE_DEFAULT,
+                                       D3D11_BIND_RENDER_TARGET |
+                                       D3D11_BIND_SHADER_RESOURCE,
+                                       0, D3D11_RESOURCE_MISC_SHARED,
+                                       scFmt, TRUE)) {
+-            ID3D11Resource_Release(r->pResource);
++            ID3D11Texture2D_Release(tex);
+             r->pResource = NULL;
++            if (priv)
++                ID3D11Texture2D_Release(priv);
+             tritonSetCreateError(pD, E_FAIL);
++            return;
+         }
++        r->pResource = (ID3D11Resource *)(priv ? priv : tex);
++        if (priv)
++            r->pPresentCompanion = (ID3D11Resource *)tex;
          return;
      }
  
-@@ -520,6 +573,9 @@ tritonDestroyResource(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hResource)
+@@ -520,6 +578,9 @@
          ID3D11Resource_Release(r->pResource);
          r->pResource = NULL;
      }
@@ -1385,6 +2597,19 @@ index e47217f..5c52f90 100644
      if (r->pPresentCompanion) {
          ID3D11Resource_Release(r->pPresentCompanion);
          r->pPresentCompanion = NULL;
+@@ -670,6 +731,12 @@
+     desc.texture_layout   = so->texture_layout;
+     desc.modifier         = so->modifier;
+     desc.allocation_size  = so->allocation_size;
++    if (ax->Type == VIOGPU_RESOURCE_TYPE_SHARED && so->create_ctx_id == VIOGPU_SHARED_IMPORT_CTX &&
++        pArgs->pOpenAllocationInfo[0].PrivateDriverDataSize == sizeof(VIOGPU_CREATE_ALLOCATION_ALIAS) &&
++        ((const VIOGPU_CREATE_ALLOCATION_ALIAS *)ax)->SourceCookie) {
++        desc.backing_cookie = VioGpuSharedTexCookie(so->create_ctx_id, so->blob_id);
++        desc.allocation_size = esc.ResourceInfo.Size;
++    }
+     for (UINT i = 0; i < so->plane_count && i < TRITON_SHARED_MAX_PLANES; i++) {
+         desc.planes[i].offset = so->planes[i].offset;
+         desc.planes[i].pitch  = so->planes[i].pitch;
 diff --git a/src/virtio/neptune/triton/tritonResource12.c b/src/virtio/neptune/triton/tritonResource12.c
 index 2a23e5b..157be98 100644
 --- a/src/virtio/neptune/triton/tritonResource12.c
@@ -1411,10 +2636,9 @@ index 2a23e5b..157be98 100644
          ID3D12Resource_Release(r->pCompanion);
          r->pCompanion = NULL;
 diff --git a/src/virtio/virtio-gpu/wddm_hw.h b/src/virtio/virtio-gpu/wddm_hw.h
-index e2da5c4..9198566 100644
 --- a/src/virtio/virtio-gpu/wddm_hw.h
 +++ b/src/virtio/virtio-gpu/wddm_hw.h
-@@ -45,12 +45,12 @@ typedef ULONGLONG VIOGPU_UM_PTR;    // user-mode VA, zero-extended
+@@ -45,12 +45,12 @@
  typedef ULONGLONG VIOGPU_UM_HANDLE; // user-mode HANDLE, zero-extended
  
  // Pack (user mode).
@@ -1429,7 +2653,7 @@ index e2da5c4..9198566 100644
  {
      return (VIOGPU_UM_HANDLE)(ULONG_PTR)h;
  }
-@@ -60,7 +60,7 @@ static __inline VIOGPU_UM_HANDLE VioGpuUmHandle(HANDLE h)
+@@ -60,7 +60,7 @@
  // function would have to return.
  #define VIOGPU_UM_PTR_AS(type, v) ((type)(ULONG_PTR)(v))
  
@@ -1438,7 +2662,7 @@ index e2da5c4..9198566 100644
  {
      return (HANDLE)(ULONG_PTR)v;
  }
-@@ -154,6 +154,23 @@ typedef struct _VIOGPU_ADAPTERINFO
+@@ -154,6 +154,23 @@
  // wait for that frame.  No payload.
  #define VIOGPU_PRESENT_GATE_HINT     0x402
  
@@ -1462,7 +2686,7 @@ index e2da5c4..9198566 100644
  #pragma pack(1)
  typedef struct _VIOGPU_DISP_MODE
  {
-@@ -311,6 +328,35 @@ typedef struct _VIOGPU_GATE_ARM_REQ
+@@ -311,6 +328,35 @@
  #pragma pack()
  
  #pragma pack(1)
@@ -1498,7 +2722,7 @@ index e2da5c4..9198566 100644
  typedef struct _VIOGPU_ESCAPE
  {
      USHORT Type;
-@@ -334,6 +380,10 @@ typedef struct _VIOGPU_ESCAPE
+@@ -334,6 +380,10 @@
          VIOGPU_PRESENT_FENCE_REQ PresentFence;
  
          VIOGPU_GATE_ARM_REQ GateArm;
@@ -1509,7 +2733,7 @@ index e2da5c4..9198566 100644
      } DUMMYUNIONNAME;
  } VIOGPU_ESCAPE, *PVIOGPU_ESCAPE;
  #pragma pack()
-@@ -443,6 +493,14 @@ typedef struct _VIOGPU_RESOURCE_SHARED_TEXTURE_OPTIONS
+@@ -443,6 +493,14 @@
  } VIOGPU_RESOURCE_SHARED_TEXTURE_OPTIONS;
  #pragma pack()
  
@@ -1524,7 +2748,21 @@ index e2da5c4..9198566 100644
  #define VIOGPU_RESOURCE_TYPE_3D     0
  #define VIOGPU_RESOURCE_TYPE_BLOB   1
  #define VIOGPU_RESOURCE_TYPE_IMPORT 2
-@@ -482,7 +540,7 @@ typedef struct _VIOGPU_CREATE_ALLOCATION_EXCHANGE_EX
+@@ -475,6 +533,13 @@
+     VIOGPU_CREATE_ALLOCATION_EXCHANGE Base;
+     ULONGLONG LookupCookie; // nonzero => recorded in the adapter cookie map
+ } VIOGPU_CREATE_ALLOCATION_EXCHANGE_EX;
++
++/* The source allocation must already be open in the caller's process. */
++typedef struct _VIOGPU_CREATE_ALLOCATION_ALIAS
++{
++    VIOGPU_CREATE_ALLOCATION_EXCHANGE_EX Base;
++    ULONGLONG SourceCookie;
++} VIOGPU_CREATE_ALLOCATION_ALIAS;
+ #pragma pack()
+ 
+ // Cross-process lookup key for TYPE_SHARED allocations (KMD-internal): the
+@@ -482,7 +547,7 @@
  // blob_id) is unique among live shared textures -- the pending blob is
  // staged per transport context under a per-context-monotonic blob_id.
  // Bit 62 namespaces these away from KMD-minted EX cookies (bit 63).
@@ -1533,7 +2771,7 @@ index e2da5c4..9198566 100644
  {
      return (1ULL << 62) | ((ULONGLONG)create_ctx_id << 44) | (blob_id & ((1ULL << 44) - 1));
  }
-@@ -520,11 +578,26 @@ struct _VIOGPU_BLIT_PRESENT
+@@ -520,11 +585,26 @@
  #define VIOGPU_CMD_GATE               0x9 // Hold DMA completion until the VIOGPU_ARM_GATE
                                            // token (ULONGLONG body) fires -- KMD-internal,
                                            // never reaches virtio
@@ -3884,3 +5122,14 @@ index df41fd9..1b9d824 100644
  
     if (!wsi_device->sw) {
        wsi->dxgi.factory = dxgi_get_factory(WSI_DEBUG & WSI_DEBUG_DXGI);
+diff --git a/src/virtio/neptune/triton/tritonSharedBridge.h b/src/virtio/neptune/triton/tritonSharedBridge.h
+--- a/src/virtio/neptune/triton/tritonSharedBridge.h
++++ b/src/virtio/neptune/triton/tritonSharedBridge.h
+@@ -58,6 +58,7 @@
+ struct triton_shared_texture_desc {
+    /* Filled by tritonSharedBridgeExportBlob. */
+    uint64_t blob_id;
++   uint64_t backing_cookie;
+    uint32_t create_ctx_id;
+    uint32_t plane_count;
+    uint32_t texture_layout;

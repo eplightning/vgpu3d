@@ -377,31 +377,25 @@ class VioGpuAdapter final : public HandleBase<"VIOGADAP"_M, VioGpuAdapter>, IVio
         return m_PciResources.GetPciBar(0)->GetPA();
     }
 
-    volatile LONG m_LastCompletedFenceId;
-    volatile LONG m_LastSubmittedFenceId;
+    static const UINT VIOGPU_FENCE_WINDOW = 256;
 
-    // Fences dxgkrnl re-owned at a preempt ack or an engine reset: it
-    // resubmits (or aborts) those packets under NEWER ids, so a stray
-    // completion carrying an original id must NOT raise DMA_COMPLETED --
-    // reporting an id past the acknowledged watermark is an invalid fence
-    // report and bugchecks 0x119 arg1=1.
-    volatile LONG m_PreemptSkipThroughFenceId;
-
-    // Pending preempt request (interrupt-lock domain).  The engine cannot
-    // preempt a packet the commander has already started -- its body has
-    // been handed to the host and will execute -- so a preempt is acked only
-    // once the completion watermark reaches PreemptTargetFenceId, the last
-    // id dequeued for execution when the request arrived.  Packets behind
-    // it never start (the commander is held) and are the ones dxgkrnl
-    // resubmits.  Acking earlier declares executed packets preempted, and
-    // dxgkrnl then submits their bodies a second time (a CREATE_RING twice
-    // for one blob kills the host context; a MAP/UNMAP twice, a present
-    // twice, ...).
-    BOOLEAN m_PreemptPending;
-    UINT m_PreemptFenceId;
-    UINT m_PreemptNode;
-    UINT m_PreemptEngine;
-    UINT m_PreemptTargetFenceId;
+    // Dxgkrnl assigns independent submission fence IDs per engine node.
+    // The window bridges out-of-order completions while a packet is parked.
+    // The interrupt lock protects the window, deferred writes and preempt state.
+    struct FENCE_NODE_STATE
+    {
+        volatile LONG LastCompletedFenceId;
+        volatile LONG LastSubmittedFenceId;
+        LONG PreemptSkipThroughFenceId;
+        BOOLEAN PreemptPending;
+        UINT PreemptFenceId;
+        UINT PreemptEngine;
+        UINT PreemptTargetFenceId;
+        UINT WinBase;
+        UCHAR Win[VIOGPU_FENCE_WINDOW];
+        LIST_ENTRY MFenceDeferList;
+    };
+    FENCE_NODE_STATE m_FenceNodes[VIOGPU_MAX_ENGINE_NODES];
 
     // {advance m_LastCompletedFenceId + raise DMA_COMPLETED} and {read
     // watermark + set skip-window + raise DMA_PREEMPTED} must be mutually
@@ -432,7 +426,7 @@ class VioGpuAdapter final : public HandleBase<"VIOGADAP"_M, VioGpuAdapter>, IVio
     // m_LastSubmittedFenceId forever and the node never restarts.  Runs the
     // sync-up under the interrupt lock for the same atomicity reason as the
     // preempt ack above.  Returns the fence id everything was synced to.
-    UINT ResetFenceStateFromTimeout(void);
+    UINT ResetFenceStateFromTimeout(UINT node);
 
     // ---- present-fence tokens (render -> flip ordering) ------------------
     //
@@ -785,9 +779,8 @@ class VioGpuAdapter final : public HandleBase<"VIOGADAP"_M, VioGpuAdapter>, IVio
         ULONGLONG Phys;       // pin bookkeeping (MFenceMapUnpin)
         UINT64 Value;
     };
-    void MFenceDeferOrWrite(UINT fenceId, volatile UINT64 *kva, ULONGLONG phys, UINT64 value);
+    void MFenceDeferOrWrite(UINT node, UINT fenceId, volatile UINT64 *kva, ULONGLONG phys, UINT64 value);
     void MFenceWrite(ULONGLONG phys, UINT64 value);
-    LIST_ENTRY m_MFenceDeferList; // interrupt-lock domain (sync routines only)
 
     // Private-data area of the paging buffer currently carrying a deferred
     // monitored-fence command, NULL when none is outstanding.  VidMm batches
@@ -822,19 +815,6 @@ class VioGpuAdapter final : public HandleBase<"VIOGADAP"_M, VioGpuAdapter>, IVio
     // evicted, so the returned KVA stays valid until MFenceMapUnpin.
     volatile UINT64 *MFenceMapPin(ULONGLONG phys);
     void MFenceMapUnpin(ULONGLONG phys); // <= DISPATCH
-
-    // Completion-contiguity window.  DMA_COMPLETED is a watermark that
-    // acknowledges everything <= N, but gates make the node's completion
-    // sequence SPARSE: a parked gate packet withholds its report while later
-    // submissions keep completing.  Raising any later id would implicitly
-    // complete the gate early, releasing parked monitored-fence writes ahead
-    // of the work they cover.  So completions are recorded per-id and the
-    // watermark raised only to the highest CONTIGUOUSLY-completed one.  Byte i
-    // of m_Win means (m_WinBase + 1 + i) is completed but unraised.  Lives in
-    // the interrupt-lock domain (SynchronizeExecution routines only).
-    static const UINT VIOGPU_FENCE_WINDOW = 256;
-    UINT m_WinBase = 0; // == (UINT)m_LastCompletedFenceId, or skip-through after preempt
-    UCHAR m_Win[VIOGPU_FENCE_WINDOW] = {};
 
     LIST_ENTRY m_GateList;
     KSPIN_LOCK m_GateLock;

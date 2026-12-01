@@ -65,6 +65,8 @@ VioGpuDevice::VioGpuDevice(VioGpuAdapter *pAdapter) : m_Context(pAdapter), m_Vir
     DbgPrint(TRACE_LEVEL_VERBOSE, ("<--> %s\n", __FUNCTION__));
 
     m_pAdapter = pAdapter;
+    m_Process = PsGetCurrentProcess();
+    ObReferenceObject(m_Process);
 }
 
 VioGpuDevice::~VioGpuDevice()
@@ -75,6 +77,7 @@ VioGpuDevice::~VioGpuDevice()
     // The stamp table compares device pointers, so nothing may stay bound
     // to this one once its address can be reused.
     m_pAdapter->commander.FreeStamped(this);
+    ObDereferenceObject(m_Process);
 }
 
 NTSTATUS VioGpuDevice::GenerateBltPresent(DXGKARG_PRESENT *pPresent, VioGpuDeviceAllocation *srcDev, VioGpuDeviceAllocation *dstDev)

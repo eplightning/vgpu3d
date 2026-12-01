@@ -87,9 +87,11 @@ struct vgpu_blt_frame {
    LONG refs;
    D3DKMT_HANDLE allocation;
    ID3D12Resource *readback;
-   D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint;
+   D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprints[2];
    UINT64 capacity;
+   SIZE_T readSize;
    UINT rowBytes;
+   BOOL nv12;
    BOOL published;
 };
 
@@ -247,21 +249,35 @@ vgpuRecordBlt(PTRITON12_LIST list, PTRITON12_RESOURCE src, ULONGLONG cookie, D3D
 
    D3D12_RESOURCE_DESC tex;
    src->pResource->lpVtbl->GetDesc(src->pResource, &tex);
-   if (!tex.Width || tex.Width > UINT_MAX / 4 || !tex.Height)
+   const BOOL nv12 = tex.Format == DXGI_FORMAT_NV12;
+   if (!tex.Width || tex.Width > UINT_MAX / 4 || !tex.Height ||
+       (nv12 && ((tex.Width | tex.Height) & 1)))
       return E_INVALIDARG;
 
    struct vgpu_blt_frame *frame = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*frame));
    if (!frame)
       return E_OUTOFMEMORY;
    frame->refs = 1;
+   frame->nv12 = nv12;
    frame->rowBytes = (UINT)tex.Width * 4;
-   UINT rows;
-   UINT64 rowSize, size;
-   ID3D12Device_GetCopyableFootprints(dev->pDev, &tex, 0, 1, 0, &frame->footprint, &rows, &rowSize, &size);
+   const UINT planes = nv12 ? 2 : 1;
+   UINT rows[2];
+   UINT64 rowSizes[2], size;
+   ID3D12Device_GetCopyableFootprints(dev->pDev, &tex, 0, planes, 0,
+                                     frame->footprints, rows, rowSizes, &size);
    HRESULT hr = E_INVALIDARG;
-   if (rows != tex.Height || rowSize != frame->rowBytes || size == UINT64_MAX || size > SIZE_MAX ||
-       frame->footprint.Footprint.RowPitch < rowSize)
+   if (size == UINT64_MAX || size > SIZE_MAX || (UINT64)frame->rowBytes * tex.Height > SIZE_MAX)
       goto fail;
+   for (UINT plane = 0; plane < planes; ++plane) {
+      const D3D12_PLACED_SUBRESOURCE_FOOTPRINT *fp = &frame->footprints[plane];
+      const UINT height = tex.Height >> plane;
+      const UINT64 rowSize = nv12 ? tex.Width : frame->rowBytes;
+      if (rows[plane] != height || fp->Footprint.Height != height || rowSizes[plane] != rowSize ||
+          fp->Footprint.RowPitch < rowSize || fp->Offset > size ||
+          (UINT64)(height - 1) * fp->Footprint.RowPitch + rowSize > size - fp->Offset)
+         goto fail;
+   }
+   frame->readSize = (SIZE_T)size;
 
    D3D12_HEAP_PROPERTIES heap = {0};
    heap.Type = D3D12_HEAP_TYPE_READBACK;
@@ -288,9 +304,12 @@ vgpuRecordBlt(PTRITON12_LIST list, PTRITON12_RESOURCE src, ULONGLONG cookie, D3D
    from.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
    from.pResource = src->pResource;
    to.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-   to.PlacedFootprint = frame->footprint;
    to.pResource = frame->readback;
-   ID3D12GraphicsCommandList_CopyTextureRegion(list->pList, &to, 0, 0, 0, &from, NULL);
+   for (UINT plane = 0; plane < planes; ++plane) {
+      from.SubresourceIndex = plane;
+      to.PlacedFootprint = frame->footprints[plane];
+      ID3D12GraphicsCommandList_CopyTextureRegion(list->pList, &to, 0, 0, 0, &from, NULL);
+   }
    InterlockedIncrement(&frame->refs);
    EnterCriticalSection(&dev->QueueLock);
    frame->next = list->blts;
@@ -309,6 +328,43 @@ fail:
    return hr;
 }
 
+static BYTE
+vgpu_yuv_to_byte(int value)
+{
+   value += 128;
+   if (value <= 0)
+      return 0;
+   return value >= 255 * 256 ? 255 : (BYTE)(value >> 8);
+}
+
+static void
+vgpu_convert_nv12(BYTE *dst, UINT rowBytes, UINT height,
+                  const BYTE *luma, UINT lumaPitch, const BYTE *chroma, UINT chromaPitch)
+{
+   // The legacy present DDI supplies no color space. Use studio-range BT.601.
+   const UINT width = rowBytes / 4;
+   for (UINT y = 0; y < height; ++y) {
+      const BYTE *ys = luma + (SIZE_T)y * lumaPitch;
+      const BYTE *uv = chroma + (SIZE_T)(y / 2) * chromaPitch;
+      BYTE *rgb = dst + (SIZE_T)y * rowBytes;
+      for (UINT x = 0; x < width; x += 2) {
+         const int u = (int)uv[x] - 128;
+         const int v = (int)uv[x + 1] - 128;
+         const int blue = 516 * u;
+         const int green = -100 * u - 208 * v;
+         const int red = 409 * v;
+         for (UINT i = 0; i < 2; ++i) {
+            const int l = 298 * ((int)ys[x + i] - 16);
+            rgb[0] = vgpu_yuv_to_byte(l + blue);
+            rgb[1] = vgpu_yuv_to_byte(l + green);
+            rgb[2] = vgpu_yuv_to_byte(l + red);
+            rgb[3] = 255;
+            rgb += 4;
+         }
+      }
+   }
+}
+
 HRESULT
 vgpuFinishBlts(PTRITON12_DEVICE dev, struct vgpu_blt_frame *frames)
 {
@@ -316,24 +372,26 @@ vgpuFinishBlts(PTRITON12_DEVICE dev, struct vgpu_blt_frame *frames)
       if (f->published)
          continue;
       BYTE *mapped = NULL;
-      D3D12_RANGE read = {(SIZE_T)f->footprint.Offset,
-                          (SIZE_T)f->footprint.Offset +
-                              (SIZE_T)(f->footprint.Footprint.Height - 1) * f->footprint.Footprint.RowPitch +
-                              f->rowBytes};
+      D3D12_RANGE read = {0, f->readSize};
       HRESULT hr = ID3D12Resource_Map(f->readback, 0, &read, (void **)&mapped);
       if (FAILED(hr))
          return hr;
       D3DDDICB_LOCK2 lock = {0};
       lock.hAllocation = f->allocation;
+      const D3D12_PLACED_SUBRESOURCE_FOOTPRINT *fp = &f->footprints[0];
       hr = dev->KTCallbacks.pfnLock2Cb(dev->Km.hRTDevice, &lock);
       if (SUCCEEDED(hr)) {
          if (lock.pData && mapped) {
             BYTE *dst = lock.pData;
-            const BYTE *src = mapped + f->footprint.Offset;
-            for (UINT y = 0; y < f->footprint.Footprint.Height; y++) {
-               memcpy(dst + (SIZE_T)y * f->rowBytes, src + (SIZE_T)y * f->footprint.Footprint.RowPitch,
-                      f->rowBytes);
-            }
+            const BYTE *src = mapped + fp->Offset;
+            if (f->nv12)
+               vgpu_convert_nv12(dst, f->rowBytes, fp->Footprint.Height,
+                                 src, fp->Footprint.RowPitch, mapped + f->footprints[1].Offset,
+                                 f->footprints[1].Footprint.RowPitch);
+            else
+               for (UINT y = 0; y < fp->Footprint.Height; y++)
+                  memcpy(dst + (SIZE_T)y * f->rowBytes, src + (SIZE_T)y * fp->Footprint.RowPitch,
+                         f->rowBytes);
          } else {
             hr = E_FAIL;
          }
@@ -349,10 +407,11 @@ vgpuFinishBlts(PTRITON12_DEVICE dev, struct vgpu_blt_frame *frames)
          return hr;
       f->published = TRUE;
       static LONG count;
-      LONG n = InterlockedIncrement(&count);
+      static LONG nv12Count;
+      LONG n = InterlockedIncrement(f->nv12 ? &nv12Count : &count);
       if (n <= 4 || !(n & 255))
-         TR_LOG("12.Blt: readback #%ld %ux%u alloc=0x%x", n, f->rowBytes / 4, f->footprint.Footprint.Height,
-                f->allocation);
+         TR_LOG("12.Blt: %sreadback #%ld %ux%u alloc=0x%x", f->nv12 ? "NV12 " : "", n,
+                f->rowBytes / 4, fp->Footprint.Height, f->allocation);
    }
    return S_OK;
 }

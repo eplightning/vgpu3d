@@ -63,11 +63,14 @@ class VioGpuDevice final : public HandleBase<"VIOGDEVI"_M, VioGpuDevice>
 
     CtrlQueue *GetCtrlQueue();
 
+    PEPROCESS GetProcess() const { return m_Process; }
+
     VioGpuContext m_Context;
     VioGpuContext m_Virgl;
 
   protected:
     VioGpuAdapter *m_pAdapter;
+    PEPROCESS m_Process;
 };
 
 class VioGpuDeviceAllocation final : public HandleBase<"VIOGDEAL"_M, VioGpuDeviceAllocation>

@@ -90,6 +90,7 @@ struct FENCE_REPORT_CONTEXT
     // Set when this call acked a pending preempt: the caller releases the
     // commander, which discards queued packets with ids <= DropThrough.
     BOOLEAN PreemptAcked;
+    UINT AckedPreemptFenceId;
     UINT DropThrough;
     // Preempt request: the highest fence id the commander has started.
     UINT PreemptTarget;
@@ -102,22 +103,22 @@ struct FENCE_REPORT_CONTEXT
     LIST_ENTRY Ready;
 };
 
-static void MFenceDeferWriteReadyLocked(VioGpuAdapter *a, LIST_ENTRY *done);
-static void PreemptAckLocked(VioGpuAdapter *a, FENCE_REPORT_CONTEXT *ctx);
+static void MFenceDeferWriteReadyLocked(VioGpuAdapter::FENCE_NODE_STATE &state, LIST_ENTRY *done);
+static void PreemptAckLocked(VioGpuAdapter::FENCE_NODE_STATE &state, FENCE_REPORT_CONTEXT *ctx);
 
 static BOOLEAN ReportCompletedSyncRoutine(PVOID ctx_void)
 {
     FENCE_REPORT_CONTEXT *ctx = (FENCE_REPORT_CONTEXT *)ctx_void;
-    VioGpuAdapter *a = ctx->pAdapter;
+    auto &state = ctx->pAdapter->m_FenceNodes[ctx->Node];
     DXGKRNL_INTERFACE *dxgk = ctx->pDxgk;
 
-    const LONG last = a->m_LastCompletedFenceId;
+    const LONG last = state.LastCompletedFenceId;
     if ((LONG)(ctx->FenceId - (UINT)last) <= 0)
     {
         ctx->Raised = FALSE; // duplicate/regressing
         return TRUE;
     }
-    const LONG skipThrough = a->m_PreemptSkipThroughFenceId;
+    const LONG skipThrough = state.PreemptSkipThroughFenceId;
     if ((LONG)(ctx->FenceId - (UINT)skipThrough) <= 0)
     {
         ctx->Raised = FALSE; // dxgkrnl re-owned this packet at preempt ack
@@ -127,7 +128,7 @@ static BOOLEAN ReportCompletedSyncRoutine(PVOID ctx_void)
     // contiguously-completed one.  Node fence ids are dense (dxgkrnl
     // increments per submission), so byte i of m_Win marks
     // (m_WinBase + 1 + i) complete.
-    UINT off = ctx->FenceId - a->m_WinBase;
+    UINT off = ctx->FenceId - state.WinBase;
     if ((LONG)off <= 0)
     {
         ctx->Raised = FALSE; // at/behind the window base: duplicate
@@ -138,15 +139,15 @@ static BOOLEAN ReportCompletedSyncRoutine(PVOID ctx_void)
         // Window overflow (>256 in-flight submissions): degrade to the
         // pre-window watermark jump rather than wedge.  Loud -- a jump can
         // falsely complete a parked gate.
-        RtlZeroMemory(a->m_Win, sizeof(a->m_Win));
-        a->m_WinBase = ctx->FenceId;
-        a->m_LastCompletedFenceId = (LONG)ctx->FenceId;
+        RtlZeroMemory(state.Win, sizeof(state.Win));
+        state.WinBase = ctx->FenceId;
+        state.LastCompletedFenceId = (LONG)ctx->FenceId;
     }
     else
     {
-        a->m_Win[off - 1] = 1;
+        state.Win[off - 1] = 1;
         UINT adv = 0;
-        while (adv < VioGpuAdapter::VIOGPU_FENCE_WINDOW && a->m_Win[adv])
+        while (adv < VioGpuAdapter::VIOGPU_FENCE_WINDOW && state.Win[adv])
         {
             adv++;
         }
@@ -155,25 +156,25 @@ static BOOLEAN ReportCompletedSyncRoutine(PVOID ctx_void)
             ctx->Raised = FALSE; // recorded; an earlier id is still pending
             return TRUE;
         }
-        RtlMoveMemory(a->m_Win, a->m_Win + adv, VioGpuAdapter::VIOGPU_FENCE_WINDOW - adv);
-        RtlZeroMemory(a->m_Win + (VioGpuAdapter::VIOGPU_FENCE_WINDOW - adv), adv);
-        a->m_WinBase += adv;
-        if ((LONG)(a->m_WinBase - (UINT)a->m_LastCompletedFenceId) <= 0)
+        RtlMoveMemory(state.Win, state.Win + adv, VioGpuAdapter::VIOGPU_FENCE_WINDOW - adv);
+        RtlZeroMemory(state.Win + (VioGpuAdapter::VIOGPU_FENCE_WINDOW - adv), adv);
+        state.WinBase += adv;
+        if ((LONG)(state.WinBase - (UINT)state.LastCompletedFenceId) <= 0)
         {
             ctx->Raised = FALSE;
             return TRUE;
         }
-        a->m_LastCompletedFenceId = (LONG)a->m_WinBase;
+        state.LastCompletedFenceId = (LONG)state.WinBase;
     }
 
     // Publish every fence value the new watermark covers BEFORE telling
     // dxgkrnl the packet completed: the DPC the interrupt queues can wake
     // a waiter that reads the fence memory immediately.
-    MFenceDeferWriteReadyLocked(a, &ctx->Ready);
+    MFenceDeferWriteReadyLocked(state, &ctx->Ready);
 
     DXGKARGCB_NOTIFY_INTERRUPT_DATA interrupt = {};
     interrupt.InterruptType = DXGK_INTERRUPT_DMA_COMPLETED;
-    interrupt.DmaCompleted.SubmissionFenceId = (UINT)a->m_LastCompletedFenceId;
+    interrupt.DmaCompleted.SubmissionFenceId = (UINT)state.LastCompletedFenceId;
     interrupt.DmaCompleted.NodeOrdinal = ctx->Node;
     interrupt.DmaCompleted.EngineOrdinal = ctx->Engine;
     dxgk->DxgkCbNotifyInterrupt(dxgk->DeviceHandle, &interrupt);
@@ -182,10 +183,10 @@ static BOOLEAN ReportCompletedSyncRoutine(PVOID ctx_void)
 
     // The last packet the commander started has now completed: everything
     // still queued is preemptible.
-    if (a->m_PreemptPending &&
-        (LONG)((UINT)a->m_LastCompletedFenceId - a->m_PreemptTargetFenceId) >= 0)
+    if (state.PreemptPending &&
+        (LONG)((UINT)state.LastCompletedFenceId - state.PreemptTargetFenceId) >= 0)
     {
-        PreemptAckLocked(a, ctx);
+        PreemptAckLocked(state, ctx);
     }
     return TRUE;
 }
@@ -197,54 +198,54 @@ static BOOLEAN ReportCompletedSyncRoutine(PVOID ctx_void)
 // contiguity window past everything submitted so the re-owned ids (which
 // never complete under their original numbers) cannot pin it, and squash
 // any stray original-id completion.
-static void PreemptAckLocked(VioGpuAdapter *a, FENCE_REPORT_CONTEXT *ctx)
+static void PreemptAckLocked(VioGpuAdapter::FENCE_NODE_STATE &state, FENCE_REPORT_CONTEXT *ctx)
 {
     DXGKRNL_INTERFACE *dxgk = ctx->pDxgk;
-    const UINT lastCompleted = (UINT)a->m_LastCompletedFenceId;
-    const UINT lastSubmitted = (UINT)a->m_LastSubmittedFenceId;
+    const UINT lastCompleted = (UINT)state.LastCompletedFenceId;
+    const UINT lastSubmitted = (UINT)state.LastSubmittedFenceId;
 
-    a->m_PreemptPending = FALSE;
-    a->m_PreemptSkipThroughFenceId = (LONG)lastSubmitted;
-    RtlZeroMemory(a->m_Win, sizeof(a->m_Win));
-    if ((LONG)(lastSubmitted - a->m_WinBase) > 0)
+    state.PreemptPending = FALSE;
+    state.PreemptSkipThroughFenceId = (LONG)lastSubmitted;
+    RtlZeroMemory(state.Win, sizeof(state.Win));
+    if ((LONG)(lastSubmitted - state.WinBase) > 0)
     {
-        a->m_WinBase = lastSubmitted;
+        state.WinBase = lastSubmitted;
     }
-    if ((LONG)(a->m_WinBase - (UINT)a->m_LastCompletedFenceId) > 0)
+    if ((LONG)(state.WinBase - (UINT)state.LastCompletedFenceId) > 0)
     {
-        a->m_LastCompletedFenceId = (LONG)a->m_WinBase;
+        state.LastCompletedFenceId = (LONG)state.WinBase;
     }
     // Nothing above the target ever ran, so no deferred write is newer than
     // the watermark; this only publishes leftovers of the completed set.
-    MFenceDeferWriteReadyLocked(a, &ctx->Ready);
+    MFenceDeferWriteReadyLocked(state, &ctx->Ready);
 
     DXGKARGCB_NOTIFY_INTERRUPT_DATA interrupt = {};
     interrupt.InterruptType = DXGK_INTERRUPT_DMA_PREEMPTED;
-    interrupt.DmaPreempted.PreemptionFenceId = a->m_PreemptFenceId;
+    interrupt.DmaPreempted.PreemptionFenceId = state.PreemptFenceId;
     interrupt.DmaPreempted.LastCompletedFenceId = lastCompleted;
-    interrupt.DmaPreempted.NodeOrdinal = a->m_PreemptNode;
-    interrupt.DmaPreempted.EngineOrdinal = a->m_PreemptEngine;
+    interrupt.DmaPreempted.NodeOrdinal = ctx->Node;
+    interrupt.DmaPreempted.EngineOrdinal = state.PreemptEngine;
     dxgk->DxgkCbNotifyInterrupt(dxgk->DeviceHandle, &interrupt);
     dxgk->DxgkCbQueueDpc(dxgk->DeviceHandle);
     ctx->PreemptAcked = TRUE;
+    ctx->AckedPreemptFenceId = state.PreemptFenceId;
     ctx->DropThrough = lastSubmitted;
 }
 
 static BOOLEAN ReportPreemptedSyncRoutine(PVOID ctx_void)
 {
     FENCE_REPORT_CONTEXT *ctx = (FENCE_REPORT_CONTEXT *)ctx_void;
-    VioGpuAdapter *a = ctx->pAdapter;
+    auto &state = ctx->pAdapter->m_FenceNodes[ctx->Node];
 
-    a->m_PreemptPending = TRUE;
-    a->m_PreemptFenceId = ctx->FenceId;
-    a->m_PreemptNode = ctx->Node;
-    a->m_PreemptEngine = ctx->Engine;
-    a->m_PreemptTargetFenceId = ctx->PreemptTarget;
+    state.PreemptPending = TRUE;
+    state.PreemptFenceId = ctx->FenceId;
+    state.PreemptEngine = ctx->Engine;
+    state.PreemptTargetFenceId = ctx->PreemptTarget;
 
-    if ((LONG)((UINT)a->m_LastCompletedFenceId - a->m_PreemptTargetFenceId) >= 0)
+    if ((LONG)((UINT)state.LastCompletedFenceId - state.PreemptTargetFenceId) >= 0)
     {
         // Nothing executing: ack now.
-        PreemptAckLocked(a, ctx);
+        PreemptAckLocked(state, ctx);
     }
     ctx->Raised = ctx->PreemptAcked;
     return TRUE;
@@ -253,23 +254,23 @@ static BOOLEAN ReportPreemptedSyncRoutine(PVOID ctx_void)
 static BOOLEAN ResetFenceStateSyncRoutine(PVOID ctx_void)
 {
     FENCE_REPORT_CONTEXT *ctx = (FENCE_REPORT_CONTEXT *)ctx_void;
-    VioGpuAdapter *a = ctx->pAdapter;
+    auto &state = ctx->pAdapter->m_FenceNodes[ctx->Node];
 
     // Same shape as the preempt ack, minus the interrupt: after a reset
     // dxgkrnl owns every packet it submitted, so declare them all complete,
     // squash their in-flight original-id completions (the host can still
     // answer for work we can no longer match), and re-base the contiguity
     // window on the new watermark.
-    a->m_PreemptSkipThroughFenceId = a->m_LastSubmittedFenceId;
-    RtlZeroMemory(a->m_Win, sizeof(a->m_Win));
-    a->m_WinBase = (UINT)a->m_LastSubmittedFenceId;
-    a->m_LastCompletedFenceId = a->m_LastSubmittedFenceId;
+    state.PreemptSkipThroughFenceId = state.LastSubmittedFenceId;
+    RtlZeroMemory(state.Win, sizeof(state.Win));
+    state.WinBase = (UINT)state.LastSubmittedFenceId;
+    state.LastCompletedFenceId = state.LastSubmittedFenceId;
     // A preempt still pending is moot: dxgkrnl reset the engine instead of
     // waiting for the ack.  Nothing is dropped -- everything queued reads as
     // aborted-and-complete to dxgkrnl and executes as before.
-    if (a->m_PreemptPending)
+    if (state.PreemptPending)
     {
-        a->m_PreemptPending = FALSE;
+        state.PreemptPending = FALSE;
         ctx->PreemptAcked = TRUE;
         ctx->DropThrough = 0;
     }
@@ -277,21 +278,22 @@ static BOOLEAN ResetFenceStateSyncRoutine(PVOID ctx_void)
     // Deferred monitored-fence writes belong to packets dxgkrnl re-owns:
     // drop them without writing, exactly as the preempt path does.  The
     // caller completes their packets so the commander can drain.
-    while (!IsListEmpty(&a->m_MFenceDeferList))
+    while (!IsListEmpty(&state.MFenceDeferList))
     {
-        InsertTailList(&ctx->Dropped, RemoveHeadList(&a->m_MFenceDeferList));
+        InsertTailList(&ctx->Dropped, RemoveHeadList(&state.MFenceDeferList));
     }
 
-    ctx->FenceId = (UINT)a->m_LastCompletedFenceId;
+    ctx->FenceId = (UINT)state.LastCompletedFenceId;
     ctx->Raised = TRUE;
     return TRUE;
 }
 
-UINT VioGpuAdapter::ResetFenceStateFromTimeout(void)
+UINT VioGpuAdapter::ResetFenceStateFromTimeout(UINT node)
 {
     FENCE_REPORT_CONTEXT ctx = {};
     ctx.pAdapter = this;
     ctx.pDxgk = &m_DxgkInterface;
+    ctx.Node = node;
     InitializeListHead(&ctx.Dropped);
     InitializeListHead(&ctx.Ready);
     BOOLEAN bRet;
@@ -301,7 +303,7 @@ UINT VioGpuAdapter::ResetFenceStateFromTimeout(void)
     {
         // Resume the held commander; DropThrough 0 discards nothing (id 0
         // is never a submission).
-        commander.PreemptRelease(0);
+        commander.PreemptRelease(node, 0);
     }
     while (!IsListEmpty(&ctx.Dropped))
     {
@@ -337,8 +339,8 @@ BOOLEAN VioGpuAdapter::ReportDmaCompleted(UINT fenceId, UINT node, UINT engine)
     {
         DbgPrint(TRACE_LEVEL_ERROR,
                  ("<---> %s preempt fence %u ACKED at completed=%u (re-owned through %u)\n",
-                  __FUNCTION__, m_PreemptFenceId, fenceId, ctx.DropThrough));
-        commander.PreemptRelease(ctx.DropThrough);
+                  __FUNCTION__, ctx.AckedPreemptFenceId, fenceId, ctx.DropThrough));
+        commander.PreemptRelease(node, ctx.DropThrough);
     }
     return ctx.Raised;
 }
@@ -348,7 +350,7 @@ void VioGpuAdapter::ReportDmaPreempted(UINT preemptFenceId, UINT node, UINT engi
     // Hold the commander first, so no further packet starts executing
     // after the target is read.
     UINT target = 0;
-    commander.PreemptHold(&target);
+    commander.PreemptHold(node, &target);
 
     FENCE_REPORT_CONTEXT ctx = {};
     ctx.pAdapter = this;
@@ -373,7 +375,7 @@ void VioGpuAdapter::ReportDmaPreempted(UINT preemptFenceId, UINT node, UINT engi
         DbgPrint(TRACE_LEVEL_ERROR,
                  ("<---> %s preempt fence %u ACKED immediately (idle; re-owned through %u)\n",
                   __FUNCTION__, preemptFenceId, ctx.DropThrough));
-        commander.PreemptRelease(ctx.DropThrough);
+        commander.PreemptRelease(node, ctx.DropThrough);
     }
     else
     {
@@ -385,7 +387,7 @@ void VioGpuAdapter::ReportDmaPreempted(UINT preemptFenceId, UINT node, UINT engi
 
 void VioGpuAdapter::CompleteFenceWithoutWork(UINT fenceId, UINT node, UINT engine)
 {
-    InterlockedExchange(&m_LastSubmittedFenceId, (LONG)fenceId);
+    InterlockedExchange(&m_FenceNodes[node].LastSubmittedFenceId, (LONG)fenceId);
     ReportDmaCompleted(fenceId, node, engine);
 }
 
@@ -451,16 +453,11 @@ VioGpuAdapter::VioGpuAdapter(_In_ DEVICE_OBJECT *pPhysicalDeviceObject)
     KeInitializeSpinLock(&m_MFenceMapLock);
     m_Id = g_InstanceId++;
     m_PendingWorks = 0;
-    // Pool memory is NOT zeroed, and the vsync fence echo reports these
-    // as completed ids from the first tick.
-    m_LastCompletedFenceId = 0;
-    m_PreemptSkipThroughFenceId = 0;
-    m_LastSubmittedFenceId = 0;
-    m_PreemptPending = FALSE;
-    m_PreemptFenceId = 0;
-    m_PreemptNode = 0;
-    m_PreemptEngine = 0;
-    m_PreemptTargetFenceId = 0;
+    RtlZeroMemory(m_FenceNodes, sizeof(m_FenceNodes));
+    for (auto &state : m_FenceNodes)
+    {
+        InitializeListHead(&state.MFenceDeferList);
+    }
     KeInitializeEvent(&m_ConfigUpdateEvent, SynchronizationEvent, FALSE);
     m_bStopWorkThread = FALSE;
     m_pWorkThread = NULL;
@@ -487,7 +484,6 @@ VioGpuAdapter::VioGpuAdapter(_In_ DEVICE_OBJECT *pPhysicalDeviceObject)
     KeInitializeSpinLock(&m_GateLock);
     InitializeListHead(&m_GateList);
     InitializeListHead(&m_PresentWaitList);
-    InitializeListHead(&m_MFenceDeferList);
     // Parked-gate deadline scan.  Started here and cancelled in the
     // destructor; an empty-list pass is a spinlock acquire + list-head check
     // every period, which is noise.
@@ -539,15 +535,18 @@ VioGpuAdapter::~VioGpuAdapter(void)
         w->Cb(w->Ctx, NULL, NULL);
         delete w;
     }
-    while (!IsListEmpty(&m_MFenceDeferList))
+    for (auto &state : m_FenceNodes)
     {
-        MFENCE_DEFER *d = CONTAINING_RECORD(RemoveHeadList(&m_MFenceDeferList), MFENCE_DEFER, Entry);
-        // Teardown: no further completions are coming, so write now
-        // (waiters get their values) before the mappings go away.
-        *d->Kva = d->Value;
-        KeMemoryBarrier();
-        MFenceMapUnpin(d->Phys);
-        delete d;
+        while (!IsListEmpty(&state.MFenceDeferList))
+        {
+            MFENCE_DEFER *d = CONTAINING_RECORD(RemoveHeadList(&state.MFenceDeferList), MFENCE_DEFER, Entry);
+            // Teardown: no further completions are coming, so write now
+            // (waiters get their values) before the mappings go away.
+            *d->Kva = d->Value;
+            KeMemoryBarrier();
+            MFenceMapUnpin(d->Phys);
+            delete d;
+        }
     }
     MFenceMapRelease();
     m_Id = 0;
@@ -1102,7 +1101,7 @@ NTSTATUS VioGpuAdapter::QueryAdapterInfo(_In_ CONST DXGKARG_QUERYADAPTERINFO *pQ
                 pDriverCaps->SchedulingCaps.MultiEngineAware = 1;
                 pDriverCaps->SchedulingCaps.PreemptionAware = 1;
 
-                pDriverCaps->GpuEngineTopology.NbAsymetricProcessingNodes = 1;
+                pDriverCaps->GpuEngineTopology.NbAsymetricProcessingNodes = VioGpuEngineNodeCount();
 
                 pDriverCaps->SupportSmoothRotation = FALSE;
                 // The cap means "implements DxgkDdiStopDeviceAndReleasePost-
@@ -1290,16 +1289,15 @@ NTSTATUS VioGpuAdapter::QueryAdapterInfo(_In_ CONST DXGKARG_QUERYADAPTERINFO *pQ
                     (DXGK_PHYSICALADAPTERCAPS *)pQueryAdapterInfo->pOutputData;
                 RtlZeroMemory(pCaps, pQueryAdapterInfo->OutputDataSize);
 
-                // Single physical adapter, single execution node; node 0 is
-                // also the paging node (matches GpuEngineTopology above).
+                // Use the same execution node count as GpuEngineTopology.
                 // DxgkPhysicalAdapterHandle is dxgkrnl's OWN handle for this
                 // adapter -- MSDN: "Handle, which is passed to the kernel
                 // mode driver as DXGKRNL_INTERFACE::DeviceHandle in
                 // DxgkDdiStartDevice".  Anything else (a driver pointer, or
                 // NULL) crashes dxgkrnl where it dereferences the handle
                 // during node-name setup and VidMm adapter initialization.
-                pCaps->NumExecutionNodes = 1;
-                pCaps->PagingNodeIndex = 0;
+                pCaps->NumExecutionNodes = VioGpuEngineNodeCount();
+                pCaps->PagingNodeIndex = VIOGPU_GRAPHICS_NODE;
                 pCaps->DxgkPhysicalAdapterHandle = m_DxgkInterface.DeviceHandle;
                 pCaps->Flags.GpuMmuSupported = 1;
 
@@ -2321,9 +2319,9 @@ void VioGpuAdapter::GateConsume(ULONGLONG token, void (*cb)(void *, void *, void
 // incomplete id, so every earlier node submission (gates included) has
 // truly completed by then -- which is exactly when dxgkrnl learns this
 // packet completed, the moment the contract requires the value.
-static BOOLEAN MFenceDeferReadyLocked(VioGpuAdapter *a, UINT fenceId)
+static BOOLEAN MFenceDeferReadyLocked(const VioGpuAdapter::FENCE_NODE_STATE &state, UINT fenceId)
 {
-    return (LONG)((UINT)a->m_LastCompletedFenceId - fenceId) >= 0;
+    return (LONG)((UINT)state.LastCompletedFenceId - fenceId) >= 0;
 }
 
 // Publish every MFENCE_DEFER value the current watermark covers.  Runs
@@ -2331,13 +2329,13 @@ static BOOLEAN MFenceDeferReadyLocked(VioGpuAdapter *a, UINT fenceId)
 // through KVAs pinned at build time -- no lock, no mapping call, no
 // allocation.  Written entries move to `done` for the caller to unpin
 // and free outside the lock.
-static void MFenceDeferWriteReadyLocked(VioGpuAdapter *a, LIST_ENTRY *done)
+static void MFenceDeferWriteReadyLocked(VioGpuAdapter::FENCE_NODE_STATE &state, LIST_ENTRY *done)
 {
-    for (LIST_ENTRY *e = a->m_MFenceDeferList.Flink; e != &a->m_MFenceDeferList;)
+    for (LIST_ENTRY *e = state.MFenceDeferList.Flink; e != &state.MFenceDeferList;)
     {
         VioGpuAdapter::MFENCE_DEFER *d = CONTAINING_RECORD(e, VioGpuAdapter::MFENCE_DEFER, Entry);
         e = e->Flink;
-        if (MFenceDeferReadyLocked(a, d->FenceId))
+        if (MFenceDeferReadyLocked(state, d->FenceId))
         {
             *d->Kva = d->Value;
             KeMemoryBarrier();
@@ -2636,7 +2634,7 @@ void VioGpuAdapter::MFenceMapUnpin(ULONGLONG phys)
 
 struct MFENCE_INSERT_CONTEXT
 {
-    VioGpuAdapter *pAdapter;
+    VioGpuAdapter::FENCE_NODE_STATE *pState;
     VioGpuAdapter::MFENCE_DEFER *pDefer;
     BOOLEAN Inserted;
 };
@@ -2644,8 +2642,8 @@ struct MFENCE_INSERT_CONTEXT
 static BOOLEAN MFenceDeferInsertRoutine(PVOID ctx_void)
 {
     MFENCE_INSERT_CONTEXT *ctx = (MFENCE_INSERT_CONTEXT *)ctx_void;
-    VioGpuAdapter *a = ctx->pAdapter;
-    if (MFenceDeferReadyLocked(a, ctx->pDefer->FenceId))
+    auto &state = *ctx->pState;
+    if (MFenceDeferReadyLocked(state, ctx->pDefer->FenceId))
     {
         // Already covered (preempt skip-through ran the watermark past
         // this id): no later completion is guaranteed to pop the entry,
@@ -2653,12 +2651,12 @@ static BOOLEAN MFenceDeferInsertRoutine(PVOID ctx_void)
         ctx->Inserted = FALSE;
         return TRUE;
     }
-    InsertTailList(&a->m_MFenceDeferList, &ctx->pDefer->Entry);
+    InsertTailList(&state.MFenceDeferList, &ctx->pDefer->Entry);
     ctx->Inserted = TRUE;
     return TRUE;
 }
 
-void VioGpuAdapter::MFenceDeferOrWrite(UINT fenceId, volatile UINT64 *kva, ULONGLONG phys, UINT64 value)
+void VioGpuAdapter::MFenceDeferOrWrite(UINT node, UINT fenceId, volatile UINT64 *kva, ULONGLONG phys, UINT64 value)
 {
     MFENCE_DEFER *d = new (NonPagedPoolNx) MFENCE_DEFER;
     if (d == NULL)
@@ -2675,7 +2673,7 @@ void VioGpuAdapter::MFenceDeferOrWrite(UINT fenceId, volatile UINT64 *kva, ULONG
     d->Value = value;
 
     MFENCE_INSERT_CONTEXT sctx = {};
-    sctx.pAdapter = this;
+    sctx.pState = &m_FenceNodes[node];
     sctx.pDefer = d;
     BOOLEAN bRet;
     m_DxgkInterface.DxgkCbSynchronizeExecution(m_DxgkInterface.DeviceHandle,
@@ -4469,6 +4467,9 @@ VioGpuAllocation *VioGpuAdapter::EscapeAllocationRef(ULONGLONG cookie, D3DKMT_HA
             return found;
         }
     }
+
+    if (handle == 0)
+        return NULL;
 
     DXGKARGCB_GETHANDLEDATA getHandleData;
     getHandleData.hObject = handle;

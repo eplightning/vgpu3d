@@ -1,0 +1,2196 @@
+--- a/include/meson.build
++++ b/include/meson.build
+@@ -1,5 +1,6 @@
+ vkd3d_idl = [
+   'vkd3d_d3d12.idl',
++  'vkd3d_d3d12video.idl',
+   'vkd3d_d3d12sdklayers.idl',
+   'vkd3d_d3dcommon.idl',
+   'vkd3d_dxcapi.idl',
+--- /dev/null
++++ b/include/vkd3d_d3d12video.idl
+@@ -0,0 +1,928 @@
++/*-------------------------------------------------------------------------------------
++ *
++ * Copyright (c) Microsoft Corporation
++ * Licensed under the MIT license
++ *
++ *-------------------------------------------------------------------------------------*/
++
++import "vkd3d_dxgitype.idl";
++import "vkd3d_d3d12.idl";
++typedef struct VKD3D_VIDEO_RATIONAL
++{
++    UINT Numerator;
++    UINT Denominator;
++} VKD3D_VIDEO_RATIONAL;
++
++
++
++typedef enum D3D12_VIDEO_FIELD_TYPE
++{
++    D3D12_VIDEO_FIELD_TYPE_NONE = 0,
++    D3D12_VIDEO_FIELD_TYPE_INTERLACED_TOP_FIELD_FIRST = 1,
++    D3D12_VIDEO_FIELD_TYPE_INTERLACED_BOTTOM_FIELD_FIRST = 2,
++} D3D12_VIDEO_FIELD_TYPE;
++
++typedef enum D3D12_VIDEO_FRAME_STEREO_FORMAT
++{
++    D3D12_VIDEO_FRAME_STEREO_FORMAT_NONE = 0,
++    D3D12_VIDEO_FRAME_STEREO_FORMAT_MONO = 1,
++    D3D12_VIDEO_FRAME_STEREO_FORMAT_HORIZONTAL = 2,
++    D3D12_VIDEO_FRAME_STEREO_FORMAT_VERTICAL = 3,
++    D3D12_VIDEO_FRAME_STEREO_FORMAT_SEPARATE = 4,
++} D3D12_VIDEO_FRAME_STEREO_FORMAT;
++
++typedef struct D3D12_VIDEO_FORMAT
++{
++    DXGI_FORMAT Format;
++    DXGI_COLOR_SPACE_TYPE ColorSpace;
++} D3D12_VIDEO_FORMAT;
++
++typedef struct D3D12_VIDEO_SAMPLE
++{
++    UINT Width;
++    UINT Height;
++    D3D12_VIDEO_FORMAT Format;
++} D3D12_VIDEO_SAMPLE;
++
++typedef enum D3D12_VIDEO_FRAME_CODED_INTERLACE_TYPE
++{
++    D3D12_VIDEO_FRAME_CODED_INTERLACE_TYPE_NONE = 0,
++    D3D12_VIDEO_FRAME_CODED_INTERLACE_TYPE_FIELD_BASED = 1,
++} D3D12_VIDEO_FRAME_CODED_INTERLACE_TYPE;
++
++typedef enum D3D12_FEATURE_VIDEO
++{
++    D3D12_FEATURE_VIDEO_DECODE_SUPPORT = 0,
++    D3D12_FEATURE_VIDEO_DECODE_PROFILES = 1,
++    D3D12_FEATURE_VIDEO_DECODE_FORMATS = 2,
++    D3D12_FEATURE_VIDEO_DECODE_CONVERSION_SUPPORT = 3,
++    D3D12_FEATURE_VIDEO_PROCESS_SUPPORT = 5,
++    D3D12_FEATURE_VIDEO_PROCESS_MAX_INPUT_STREAMS = 6,
++    D3D12_FEATURE_VIDEO_PROCESS_REFERENCE_INFO = 7,
++    D3D12_FEATURE_VIDEO_DECODER_HEAP_SIZE = 8,
++    D3D12_FEATURE_VIDEO_PROCESSOR_SIZE = 9,
++    D3D12_FEATURE_VIDEO_DECODE_PROFILE_COUNT = 10,
++    D3D12_FEATURE_VIDEO_DECODE_FORMAT_COUNT = 11,
++    D3D12_FEATURE_VIDEO_ARCHITECTURE = 17,
++    D3D12_FEATURE_VIDEO_DECODE_HISTOGRAM = 18,
++    D3D12_FEATURE_VIDEO_FEATURE_AREA_SUPPORT = 19,
++    D3D12_FEATURE_VIDEO_MOTION_ESTIMATOR = 20,
++    D3D12_FEATURE_VIDEO_MOTION_ESTIMATOR_SIZE = 21,
++    D3D12_FEATURE_VIDEO_EXTENSION_COMMAND_COUNT = 22,
++    D3D12_FEATURE_VIDEO_EXTENSION_COMMANDS = 23,
++    D3D12_FEATURE_VIDEO_EXTENSION_COMMAND_PARAMETER_COUNT = 24,
++    D3D12_FEATURE_VIDEO_EXTENSION_COMMAND_PARAMETERS = 25,
++    D3D12_FEATURE_VIDEO_EXTENSION_COMMAND_SUPPORT = 26,
++    D3D12_FEATURE_VIDEO_EXTENSION_COMMAND_SIZE = 27,
++    D3D12_FEATURE_VIDEO_DECODE_PROTECTED_RESOURCES = 28,
++    D3D12_FEATURE_VIDEO_PROCESS_PROTECTED_RESOURCES = 29,
++    D3D12_FEATURE_VIDEO_MOTION_ESTIMATOR_PROTECTED_RESOURCES = 30,
++    D3D12_FEATURE_VIDEO_DECODER_HEAP_SIZE1 = 31,
++    D3D12_FEATURE_VIDEO_PROCESSOR_SIZE1 = 32,
++    D3D12_FEATURE_VIDEO_ENCODER_CODEC = 33,
++    D3D12_FEATURE_VIDEO_ENCODER_PROFILE_LEVEL = 34,
++    D3D12_FEATURE_VIDEO_ENCODER_OUTPUT_RESOLUTION_RATIOS_COUNT = 35,
++    D3D12_FEATURE_VIDEO_ENCODER_OUTPUT_RESOLUTION = 36,
++    D3D12_FEATURE_VIDEO_ENCODER_INPUT_FORMAT = 37,
++    D3D12_FEATURE_VIDEO_ENCODER_RATE_CONTROL_MODE = 38,
++    D3D12_FEATURE_VIDEO_ENCODER_INTRA_REFRESH_MODE = 39,
++    D3D12_FEATURE_VIDEO_ENCODER_FRAME_SUBREGION_LAYOUT_MODE = 40,
++    D3D12_FEATURE_VIDEO_ENCODER_HEAP_SIZE = 41,
++    D3D12_FEATURE_VIDEO_ENCODER_CODEC_CONFIGURATION_SUPPORT = 42,
++    D3D12_FEATURE_VIDEO_ENCODER_SUPPORT = 43,
++    D3D12_FEATURE_VIDEO_ENCODER_CODEC_PICTURE_CONTROL_SUPPORT = 44,
++    D3D12_FEATURE_VIDEO_ENCODER_RESOURCE_REQUIREMENTS = 45,
++    D3D12_FEATURE_VIDEO_ENCODER_FRAME_SUBREGION_LAYOUT_CONFIG = 46,
++    D3D12_FEATURE_VIDEO_ENCODER_SUPPORT1 = 47,
++    D3D12_FEATURE_VIDEO_ENCODER_RESOURCE_REQUIREMENTS1 = 48,
++    D3D12_FEATURE_VIDEO_ENCODER_RESOLVE_INPUT_PARAM_LAYOUT = 49,
++    D3D12_FEATURE_VIDEO_ENCODER_QPMAP_INPUT = 50,
++    D3D12_FEATURE_VIDEO_ENCODER_DIRTY_REGIONS = 51,
++    D3D12_FEATURE_VIDEO_ENCODER_MOTION_SEARCH = 52,
++    D3D12_FEATURE_VIDEO_PROCESS_SUPPORT1 = 53,
++    D3D12_FEATURE_VIDEO_PROCESSOR_SIZE2 = 54,
++    D3D12_FEATURE_VIDEO_ENCODER_SUPPORT2 = 55,
++    D3D12_FEATURE_VIDEO_ENCODER_HEAP_SIZE1 = 56,
++    D3D12_FEATURE_VIDEO_ENCODER_RATE_CONTROL_FRAME_ANALYSIS = 57,
++
++
++    D3D12_FEATURE_VIDEO_ENCODER_CPU_RESOLVE = 60,
++
++} D3D12_FEATURE_VIDEO;
++
++typedef enum D3D12_BITSTREAM_ENCRYPTION_TYPE
++{
++    D3D12_BITSTREAM_ENCRYPTION_TYPE_NONE = 0,
++} D3D12_BITSTREAM_ENCRYPTION_TYPE;
++
++typedef struct D3D12_VIDEO_DECODE_CONFIGURATION
++{
++    GUID DecodeProfile;
++    D3D12_BITSTREAM_ENCRYPTION_TYPE BitstreamEncryption;
++    D3D12_VIDEO_FRAME_CODED_INTERLACE_TYPE InterlaceType;
++} D3D12_VIDEO_DECODE_CONFIGURATION;
++
++typedef struct D3D12_VIDEO_DECODER_DESC
++{
++    UINT NodeMask;
++    D3D12_VIDEO_DECODE_CONFIGURATION Configuration;
++} D3D12_VIDEO_DECODER_DESC;
++
++typedef struct D3D12_VIDEO_DECODER_HEAP_DESC
++{
++    UINT NodeMask;
++    D3D12_VIDEO_DECODE_CONFIGURATION Configuration;
++    UINT DecodeWidth;
++    UINT DecodeHeight;
++    DXGI_FORMAT Format;
++    VKD3D_VIDEO_RATIONAL FrameRate;
++    UINT BitRate;
++    UINT MaxDecodePictureBufferCount;
++} D3D12_VIDEO_DECODER_HEAP_DESC;
++
++typedef struct D3D12_VIDEO_SIZE_RANGE
++{
++    UINT MaxWidth;
++    UINT MaxHeight;
++    UINT MinWidth;
++    UINT MinHeight;
++} D3D12_VIDEO_SIZE_RANGE;
++
++typedef enum  D3D12_VIDEO_PROCESS_FILTER
++{
++    D3D12_VIDEO_PROCESS_FILTER_BRIGHTNESS = 0,
++    D3D12_VIDEO_PROCESS_FILTER_CONTRAST = 1,
++    D3D12_VIDEO_PROCESS_FILTER_HUE = 2,
++    D3D12_VIDEO_PROCESS_FILTER_SATURATION = 3,
++    D3D12_VIDEO_PROCESS_FILTER_NOISE_REDUCTION = 4,
++    D3D12_VIDEO_PROCESS_FILTER_EDGE_ENHANCEMENT = 5,
++    D3D12_VIDEO_PROCESS_FILTER_ANAMORPHIC_SCALING = 6,
++    D3D12_VIDEO_PROCESS_FILTER_STEREO_ADJUSTMENT = 7,
++} D3D12_VIDEO_PROCESS_FILTER;
++
++typedef enum  D3D12_VIDEO_PROCESS_FILTER_FLAGS
++{
++    D3D12_VIDEO_PROCESS_FILTER_FLAG_NONE = 0x0,
++    D3D12_VIDEO_PROCESS_FILTER_FLAG_BRIGHTNESS = (1 << D3D12_VIDEO_PROCESS_FILTER_BRIGHTNESS),
++    D3D12_VIDEO_PROCESS_FILTER_FLAG_CONTRAST = (1 << D3D12_VIDEO_PROCESS_FILTER_CONTRAST),
++    D3D12_VIDEO_PROCESS_FILTER_FLAG_HUE = (1 << D3D12_VIDEO_PROCESS_FILTER_HUE),
++    D3D12_VIDEO_PROCESS_FILTER_FLAG_SATURATION = (1 << D3D12_VIDEO_PROCESS_FILTER_SATURATION),
++    D3D12_VIDEO_PROCESS_FILTER_FLAG_NOISE_REDUCTION = (1 << D3D12_VIDEO_PROCESS_FILTER_NOISE_REDUCTION),
++    D3D12_VIDEO_PROCESS_FILTER_FLAG_EDGE_ENHANCEMENT = (1 << D3D12_VIDEO_PROCESS_FILTER_EDGE_ENHANCEMENT),
++    D3D12_VIDEO_PROCESS_FILTER_FLAG_ANAMORPHIC_SCALING = (1 << D3D12_VIDEO_PROCESS_FILTER_ANAMORPHIC_SCALING),
++    D3D12_VIDEO_PROCESS_FILTER_FLAG_STEREO_ADJUSTMENT = (1 << D3D12_VIDEO_PROCESS_FILTER_STEREO_ADJUSTMENT),
++
++} D3D12_VIDEO_PROCESS_FILTER_FLAGS;
++
++typedef enum D3D12_VIDEO_PROCESS_DEINTERLACE_FLAGS
++{
++    D3D12_VIDEO_PROCESS_DEINTERLACE_FLAG_NONE = 0x0,
++    D3D12_VIDEO_PROCESS_DEINTERLACE_FLAG_BOB = 0x1,
++    D3D12_VIDEO_PROCESS_DEINTERLACE_FLAG_CUSTOM = 0x80000000,
++
++} D3D12_VIDEO_PROCESS_DEINTERLACE_FLAGS;
++
++typedef struct D3D12_VIDEO_PROCESS_ALPHA_BLENDING
++{
++    BOOL Enable;
++    FLOAT Alpha;
++} D3D12_VIDEO_PROCESS_ALPHA_BLENDING;
++
++typedef struct D3D12_VIDEO_PROCESS_LUMA_KEY
++{
++    BOOL Enable;
++    FLOAT Lower;
++    FLOAT Upper;
++} D3D12_VIDEO_PROCESS_LUMA_KEY;
++
++typedef struct D3D12_VIDEO_PROCESS_INPUT_STREAM_DESC
++{
++    DXGI_FORMAT Format;
++    DXGI_COLOR_SPACE_TYPE ColorSpace;
++    VKD3D_VIDEO_RATIONAL SourceAspectRatio;
++    VKD3D_VIDEO_RATIONAL DestinationAspectRatio;
++    VKD3D_VIDEO_RATIONAL FrameRate;
++    D3D12_VIDEO_SIZE_RANGE SourceSizeRange;
++    D3D12_VIDEO_SIZE_RANGE DestinationSizeRange;
++    BOOL EnableOrientation;
++    D3D12_VIDEO_PROCESS_FILTER_FLAGS FilterFlags;
++    D3D12_VIDEO_FRAME_STEREO_FORMAT StereoFormat;
++    D3D12_VIDEO_FIELD_TYPE FieldType;
++    D3D12_VIDEO_PROCESS_DEINTERLACE_FLAGS DeinterlaceMode;
++    BOOL EnableAlphaBlending;
++    D3D12_VIDEO_PROCESS_LUMA_KEY LumaKey;
++    UINT NumPastFrames;
++    UINT NumFutureFrames;
++    BOOL EnableAutoProcessing;
++} D3D12_VIDEO_PROCESS_INPUT_STREAM_DESC;
++
++typedef enum D3D12_VIDEO_PROCESS_ALPHA_FILL_MODE
++{
++    D3D12_VIDEO_PROCESS_ALPHA_FILL_MODE_OPAQUE = 0,
++    D3D12_VIDEO_PROCESS_ALPHA_FILL_MODE_BACKGROUND = 1,
++    D3D12_VIDEO_PROCESS_ALPHA_FILL_MODE_DESTINATION = 2,
++    D3D12_VIDEO_PROCESS_ALPHA_FILL_MODE_SOURCE_STREAM = 3,
++} D3D12_VIDEO_PROCESS_ALPHA_FILL_MODE;
++
++typedef struct D3D12_VIDEO_PROCESS_OUTPUT_STREAM_DESC
++{
++    DXGI_FORMAT Format;
++    DXGI_COLOR_SPACE_TYPE ColorSpace;
++    D3D12_VIDEO_PROCESS_ALPHA_FILL_MODE AlphaFillMode;
++    UINT AlphaFillModeSourceStreamIndex;
++    FLOAT BackgroundColor[4];
++    VKD3D_VIDEO_RATIONAL FrameRate;
++    BOOL EnableStereo;
++} D3D12_VIDEO_PROCESS_OUTPUT_STREAM_DESC;
++
++[uuid(0946B7C9-EBF6-4047-BB73-8683E27DBB1F), object, local, pointer_default(unique)]
++interface ID3D12VideoDecoderHeap
++    : ID3D12Pageable
++{
++    D3D12_VIDEO_DECODER_HEAP_DESC GetDesc();
++}
++
++[uuid(1F052807-0B46-4ACC-8A89-364F793718A4), object, local, pointer_default(unique)]
++interface ID3D12VideoDevice
++    : IUnknown
++{
++    HRESULT CheckFeatureSupport(
++        D3D12_FEATURE_VIDEO FeatureVideo,
++         void* pFeatureSupportData,
++        UINT FeatureSupportDataSize
++        );
++
++    HRESULT CreateVideoDecoder(
++         const D3D12_VIDEO_DECODER_DESC* pDesc,
++         REFIID riid, // Expected: IID_ID3D12VideoDecoder,
++        [out, iid_is(riid)] void** ppVideoDecoder
++        );
++
++    HRESULT CreateVideoDecoderHeap(
++        const D3D12_VIDEO_DECODER_HEAP_DESC* pVideoDecoderHeapDesc,
++         REFIID riid, // Expected: IID_ID3D12VideoDecoderHeap,
++        [out, iid_is(riid)] void** ppVideoDecoderHeap
++        );
++
++    HRESULT CreateVideoProcessor(
++        UINT NodeMask,
++         const D3D12_VIDEO_PROCESS_OUTPUT_STREAM_DESC* pOutputStreamDesc,
++        UINT NumInputStreamDescs,
++        const D3D12_VIDEO_PROCESS_INPUT_STREAM_DESC *pInputStreamDescs,
++         REFIID riid, // Expected: IID_ID3D12VideoProcessor,
++        [out, iid_is(riid)] void **ppVideoProcessor
++        );
++}
++
++[uuid(C59B6BDC-7720-4074-A136-17A156037470), object, local, pointer_default(unique)]
++interface ID3D12VideoDecoder
++    : ID3D12Pageable
++{
++    D3D12_VIDEO_DECODER_DESC GetDesc();
++}
++
++typedef enum D3D12_VIDEO_DECODE_TIER
++{
++    D3D12_VIDEO_DECODE_TIER_NOT_SUPPORTED = 0,
++    D3D12_VIDEO_DECODE_TIER_1 = 1,
++    D3D12_VIDEO_DECODE_TIER_2 = 2,
++    D3D12_VIDEO_DECODE_TIER_3 = 3,
++} D3D12_VIDEO_DECODE_TIER;
++
++typedef enum D3D12_VIDEO_DECODE_SUPPORT_FLAGS
++{
++    D3D12_VIDEO_DECODE_SUPPORT_FLAG_NONE = 0x0,
++    D3D12_VIDEO_DECODE_SUPPORT_FLAG_SUPPORTED = 0x1,
++
++} D3D12_VIDEO_DECODE_SUPPORT_FLAGS;
++
++typedef enum D3D12_VIDEO_DECODE_CONFIGURATION_FLAGS
++{
++    D3D12_VIDEO_DECODE_CONFIGURATION_FLAG_NONE                                      = 0x0,
++    D3D12_VIDEO_DECODE_CONFIGURATION_FLAG_HEIGHT_ALIGNMENT_MULTIPLE_32_REQUIRED     = 0x1,
++    D3D12_VIDEO_DECODE_CONFIGURATION_FLAG_POST_PROCESSING_SUPPORTED                 = 0x2,
++    D3D12_VIDEO_DECODE_CONFIGURATION_FLAG_REFERENCE_ONLY_ALLOCATIONS_REQUIRED       = 0x4,
++    D3D12_VIDEO_DECODE_CONFIGURATION_FLAG_ALLOW_RESOLUTION_CHANGE_ON_NON_KEY_FRAME  = 0x8,
++
++} D3D12_VIDEO_DECODE_CONFIGURATION_FLAGS;
++
++typedef enum D3D12_VIDEO_DECODE_STATUS
++{
++    D3D12_VIDEO_DECODE_STATUS_OK = 0,
++    D3D12_VIDEO_DECODE_STATUS_CONTINUE = 1,
++    D3D12_VIDEO_DECODE_STATUS_CONTINUE_SKIP_DISPLAY = 2,
++    D3D12_VIDEO_DECODE_STATUS_RESTART = 3,
++    D3D12_VIDEO_DECODE_STATUS_RATE_EXCEEDED = 4,
++} D3D12_VIDEO_DECODE_STATUS;
++
++typedef enum D3D12_VIDEO_DECODE_ARGUMENT_TYPE
++{
++    D3D12_VIDEO_DECODE_ARGUMENT_TYPE_PICTURE_PARAMETERS = 0,
++    D3D12_VIDEO_DECODE_ARGUMENT_TYPE_INVERSE_QUANTIZATION_MATRIX = 1,
++    D3D12_VIDEO_DECODE_ARGUMENT_TYPE_SLICE_CONTROL = 2,
++    D3D12_VIDEO_DECODE_ARGUMENT_TYPE_HUFFMAN_TABLE = 3,
++} D3D12_VIDEO_DECODE_ARGUMENT_TYPE;
++
++typedef struct D3D12_FEATURE_DATA_VIDEO_DECODE_SUPPORT
++{
++    UINT NodeIndex;                                            // input
++    D3D12_VIDEO_DECODE_CONFIGURATION Configuration;            // input
++    UINT Width;                                                // input
++    UINT Height;                                               // input
++    DXGI_FORMAT DecodeFormat;                                  // input
++    VKD3D_VIDEO_RATIONAL FrameRate;                                   // input
++    UINT BitRate;                                              // input
++    D3D12_VIDEO_DECODE_SUPPORT_FLAGS SupportFlags;             // output
++    D3D12_VIDEO_DECODE_CONFIGURATION_FLAGS ConfigurationFlags; // output
++    D3D12_VIDEO_DECODE_TIER DecodeTier;                        // output
++} D3D12_FEATURE_DATA_VIDEO_DECODE_SUPPORT;
++
++typedef struct D3D12_FEATURE_DATA_VIDEO_DECODE_PROFILE_COUNT
++{
++    UINT NodeIndex;                                             // input
++    UINT ProfileCount;                                          // output
++} D3D12_FEATURE_DATA_VIDEO_DECODE_PROFILE_COUNT;
++
++typedef struct D3D12_FEATURE_DATA_VIDEO_DECODE_PROFILES
++{
++    UINT NodeIndex;                                                   // input
++    UINT ProfileCount;                                                // input
++     GUID *pProfiles;  // output. The list of supported profiles. The caller allocates storage for the profile list before calling CheckFeatureSupport.
++} D3D12_FEATURE_DATA_VIDEO_DECODE_PROFILES;
++
++typedef struct D3D12_FEATURE_DATA_VIDEO_DECODE_FORMAT_COUNT
++{
++    UINT NodeIndex;                                                             // input
++    D3D12_VIDEO_DECODE_CONFIGURATION Configuration;                             // input
++    UINT FormatCount;                                                           // output
++} D3D12_FEATURE_DATA_VIDEO_DECODE_FORMAT_COUNT;
++
++typedef struct D3D12_FEATURE_DATA_VIDEO_DECODE_FORMATS
++{
++    UINT NodeIndex;                                                              // input
++    D3D12_VIDEO_DECODE_CONFIGURATION Configuration;                              // input
++    UINT FormatCount;                                                            // input
++     DXGI_FORMAT *pOutputFormats;  // output. The list of supported video formats. The caller allocates storage for the format list before calling CheckFeatureSupport.
++} D3D12_FEATURE_DATA_VIDEO_DECODE_FORMATS;
++
++typedef struct D3D12_FEATURE_DATA_VIDEO_ARCHITECTURE
++{
++    BOOL IOCoherent;
++} D3D12_FEATURE_DATA_VIDEO_ARCHITECTURE;
++
++typedef enum D3D12_VIDEO_DECODE_HISTOGRAM_COMPONENT
++{
++    D3D12_VIDEO_DECODE_HISTOGRAM_COMPONENT_Y = 0,
++    D3D12_VIDEO_DECODE_HISTOGRAM_COMPONENT_U = 1,
++    D3D12_VIDEO_DECODE_HISTOGRAM_COMPONENT_V = 2,
++
++    D3D12_VIDEO_DECODE_HISTOGRAM_COMPONENT_R = 0,
++    D3D12_VIDEO_DECODE_HISTOGRAM_COMPONENT_G = 1,
++    D3D12_VIDEO_DECODE_HISTOGRAM_COMPONENT_B = 2,
++
++    D3D12_VIDEO_DECODE_HISTOGRAM_COMPONENT_A = 3,
++} D3D12_VIDEO_DECODE_HISTOGRAM_COMPONENT;
++
++typedef enum D3D12_VIDEO_DECODE_HISTOGRAM_COMPONENT_FLAGS
++{
++    D3D12_VIDEO_DECODE_HISTOGRAM_COMPONENT_FLAG_NONE = 0x0,
++
++    D3D12_VIDEO_DECODE_HISTOGRAM_COMPONENT_FLAG_Y = (1 << D3D12_VIDEO_DECODE_HISTOGRAM_COMPONENT_Y),
++    D3D12_VIDEO_DECODE_HISTOGRAM_COMPONENT_FLAG_U = (1 << D3D12_VIDEO_DECODE_HISTOGRAM_COMPONENT_U),
++    D3D12_VIDEO_DECODE_HISTOGRAM_COMPONENT_FLAG_V = (1 << D3D12_VIDEO_DECODE_HISTOGRAM_COMPONENT_V),
++
++    D3D12_VIDEO_DECODE_HISTOGRAM_COMPONENT_FLAG_R = (1 << D3D12_VIDEO_DECODE_HISTOGRAM_COMPONENT_R),
++    D3D12_VIDEO_DECODE_HISTOGRAM_COMPONENT_FLAG_G = (1 << D3D12_VIDEO_DECODE_HISTOGRAM_COMPONENT_G),
++    D3D12_VIDEO_DECODE_HISTOGRAM_COMPONENT_FLAG_B = (1 << D3D12_VIDEO_DECODE_HISTOGRAM_COMPONENT_B),
++
++    D3D12_VIDEO_DECODE_HISTOGRAM_COMPONENT_FLAG_A = (1 << D3D12_VIDEO_DECODE_HISTOGRAM_COMPONENT_A),
++} D3D12_VIDEO_DECODE_HISTOGRAM_COMPONENT_FLAGS;
++
++typedef struct D3D12_FEATURE_DATA_VIDEO_DECODE_HISTOGRAM
++{
++    UINT NodeIndex;                                                       // in
++    GUID DecodeProfile;                                                   // in
++    UINT Width;                                                           // in
++    UINT Height;                                                          // in
++    DXGI_FORMAT DecodeFormat;                                             // in
++    D3D12_VIDEO_DECODE_HISTOGRAM_COMPONENT_FLAGS Components;              // out
++    UINT BinCount;                                                        // out
++    UINT CounterBitDepth;                                                 // out
++} D3D12_FEATURE_DATA_VIDEO_DECODE_HISTOGRAM;
++
++typedef enum D3D12_VIDEO_DECODE_CONVERSION_SUPPORT_FLAGS
++{
++    D3D12_VIDEO_DECODE_CONVERSION_SUPPORT_FLAG_NONE = 0x0,
++    D3D12_VIDEO_DECODE_CONVERSION_SUPPORT_FLAG_SUPPORTED = 0x1,
++
++} D3D12_VIDEO_DECODE_CONVERSION_SUPPORT_FLAGS;
++
++typedef enum D3D12_VIDEO_SCALE_SUPPORT_FLAGS
++{
++    D3D12_VIDEO_SCALE_SUPPORT_FLAG_NONE = 0x0,
++    D3D12_VIDEO_SCALE_SUPPORT_FLAG_POW2_ONLY = 0x1,
++    D3D12_VIDEO_SCALE_SUPPORT_FLAG_EVEN_DIMENSIONS_ONLY = 0x2,
++    D3D12_VIDEO_SCALE_SUPPORT_FLAG_DPB_ENCODER_RESOURCES = 0x4,
++
++} D3D12_VIDEO_SCALE_SUPPORT_FLAGS;
++
++typedef struct D3D12_VIDEO_SCALE_SUPPORT
++{
++    D3D12_VIDEO_SIZE_RANGE OutputSizeRange;
++    D3D12_VIDEO_SCALE_SUPPORT_FLAGS Flags;
++} D3D12_VIDEO_SCALE_SUPPORT;
++
++typedef struct D3D12_FEATURE_DATA_VIDEO_DECODE_CONVERSION_SUPPORT
++{
++    UINT NodeIndex;                                             // input
++    D3D12_VIDEO_DECODE_CONFIGURATION Configuration;             // input
++    D3D12_VIDEO_SAMPLE DecodeSample;                            // input
++    D3D12_VIDEO_FORMAT OutputFormat;                            // input
++    VKD3D_VIDEO_RATIONAL FrameRate;                                    // input
++    UINT BitRate;                                               // input
++    D3D12_VIDEO_DECODE_CONVERSION_SUPPORT_FLAGS SupportFlags;   // output
++    D3D12_VIDEO_SCALE_SUPPORT ScaleSupport;                     // output
++} D3D12_FEATURE_DATA_VIDEO_DECODE_CONVERSION_SUPPORT;
++
++typedef struct D3D12_FEATURE_DATA_VIDEO_DECODER_HEAP_SIZE
++{
++    D3D12_VIDEO_DECODER_HEAP_DESC VideoDecoderHeapDesc;         // input
++    UINT64 MemoryPoolL0Size;                                    // output
++    UINT64 MemoryPoolL1Size;                                    // output
++} D3D12_FEATURE_DATA_VIDEO_DECODER_HEAP_SIZE;
++
++typedef struct D3D12_FEATURE_DATA_VIDEO_PROCESSOR_SIZE
++{
++    UINT NodeMask;
++    const D3D12_VIDEO_PROCESS_OUTPUT_STREAM_DESC* pOutputStreamDesc;    // input
++    UINT NumInputStreamDescs;                                           // input
++     const D3D12_VIDEO_PROCESS_INPUT_STREAM_DESC *pInputStreamDescs;     // input
++    UINT64 MemoryPoolL0Size;                                            // output
++    UINT64 MemoryPoolL1Size;                                            // output
++} D3D12_FEATURE_DATA_VIDEO_PROCESSOR_SIZE;
++
++typedef struct D3D12_QUERY_DATA_VIDEO_DECODE_STATISTICS
++{
++    UINT64 Status;                      // see D3D12_VIDEO_DECODE_STATUS
++    UINT64 NumMacroblocksAffected;
++    VKD3D_VIDEO_RATIONAL FrameRate;
++    UINT BitRate;
++} D3D12_QUERY_DATA_VIDEO_DECODE_STATISTICS;
++
++typedef struct D3D12_VIDEO_DECODE_FRAME_ARGUMENT
++{
++    D3D12_VIDEO_DECODE_ARGUMENT_TYPE Type;
++    UINT Size;
++     void *pData;
++} D3D12_VIDEO_DECODE_FRAME_ARGUMENT;
++
++typedef struct D3D12_VIDEO_DECODE_REFERENCE_FRAMES
++{
++    UINT NumTexture2Ds;
++     ID3D12Resource** ppTexture2Ds;
++     UINT* pSubresources;
++     ID3D12VideoDecoderHeap** ppHeaps; // If null, assume single decoder heap from input args.
++} D3D12_VIDEO_DECODE_REFERENCE_FRAMES;
++
++typedef struct D3D12_VIDEO_DECODE_COMPRESSED_BITSTREAM
++{
++    ID3D12Resource* pBuffer;
++    UINT64 Offset;
++    UINT64 Size;
++} D3D12_VIDEO_DECODE_COMPRESSED_BITSTREAM;
++
++typedef struct D3D12_VIDEO_DECODE_CONVERSION_ARGUMENTS
++{
++    BOOL Enable;
++    ID3D12Resource* pReferenceTexture2D;
++    UINT ReferenceSubresource;
++    DXGI_COLOR_SPACE_TYPE OutputColorSpace;
++    DXGI_COLOR_SPACE_TYPE DecodeColorSpace;
++} D3D12_VIDEO_DECODE_CONVERSION_ARGUMENTS;
++
++typedef struct D3D12_VIDEO_DECODE_INPUT_STREAM_ARGUMENTS
++{
++    UINT NumFrameArguments;
++    D3D12_VIDEO_DECODE_FRAME_ARGUMENT FrameArguments[D3D12_VIDEO_DECODE_MAX_ARGUMENTS];
++    D3D12_VIDEO_DECODE_REFERENCE_FRAMES ReferenceFrames;
++    D3D12_VIDEO_DECODE_COMPRESSED_BITSTREAM CompressedBitstream;
++    ID3D12VideoDecoderHeap *pHeap;
++} D3D12_VIDEO_DECODE_INPUT_STREAM_ARGUMENTS;
++
++typedef struct D3D12_VIDEO_DECODE_OUTPUT_STREAM_ARGUMENTS
++{
++    ID3D12Resource* pOutputTexture2D;
++    UINT OutputSubresource;
++    D3D12_VIDEO_DECODE_CONVERSION_ARGUMENTS ConversionArguments;
++} D3D12_VIDEO_DECODE_OUTPUT_STREAM_ARGUMENTS;
++
++[uuid(304FDB32-BEDE-410A-8545-943AC6A46138), object, local, pointer_default(unique)]
++interface ID3D12VideoProcessor
++    : ID3D12Pageable
++{
++    UINT GetNodeMask();
++    UINT GetNumInputStreamDescs();
++    HRESULT GetInputStreamDescs(UINT NumInputStreamDescs,  D3D12_VIDEO_PROCESS_INPUT_STREAM_DESC *pInputStreamDescs);
++    D3D12_VIDEO_PROCESS_OUTPUT_STREAM_DESC GetOutputStreamDesc();
++}
++
++typedef enum D3D12_VIDEO_PROCESS_FEATURE_FLAGS
++{
++    D3D12_VIDEO_PROCESS_FEATURE_FLAG_NONE = 0x0,
++    D3D12_VIDEO_PROCESS_FEATURE_FLAG_ALPHA_FILL = 0x1,
++    D3D12_VIDEO_PROCESS_FEATURE_FLAG_LUMA_KEY = 0x2,
++    D3D12_VIDEO_PROCESS_FEATURE_FLAG_STEREO = 0x4,
++    D3D12_VIDEO_PROCESS_FEATURE_FLAG_ROTATION = 0x8,
++    D3D12_VIDEO_PROCESS_FEATURE_FLAG_FLIP = 0x10,
++    D3D12_VIDEO_PROCESS_FEATURE_FLAG_ALPHA_BLENDING = 0x20,
++    D3D12_VIDEO_PROCESS_FEATURE_FLAG_PIXEL_ASPECT_RATIO = 0x40,
++
++} D3D12_VIDEO_PROCESS_FEATURE_FLAGS;
++
++typedef enum D3D12_VIDEO_PROCESS_AUTO_PROCESSING_FLAGS
++{
++    D3D12_VIDEO_PROCESS_AUTO_PROCESSING_FLAG_NONE = 0x0,
++    D3D12_VIDEO_PROCESS_AUTO_PROCESSING_FLAG_DENOISE = 0x01,
++    D3D12_VIDEO_PROCESS_AUTO_PROCESSING_FLAG_DERINGING = 0x02,
++    D3D12_VIDEO_PROCESS_AUTO_PROCESSING_FLAG_EDGE_ENHANCEMENT = 0x04,
++    D3D12_VIDEO_PROCESS_AUTO_PROCESSING_FLAG_COLOR_CORRECTION = 0x08,
++    D3D12_VIDEO_PROCESS_AUTO_PROCESSING_FLAG_FLESH_TONE_MAPPING = 0x10,
++    D3D12_VIDEO_PROCESS_AUTO_PROCESSING_FLAG_IMAGE_STABILIZATION = 0x20,
++    D3D12_VIDEO_PROCESS_AUTO_PROCESSING_FLAG_SUPER_RESOLUTION = 0x40,
++    D3D12_VIDEO_PROCESS_AUTO_PROCESSING_FLAG_ANAMORPHIC_SCALING = 0x80,
++    D3D12_VIDEO_PROCESS_AUTO_PROCESSING_FLAG_CUSTOM = 0x80000000,
++
++} D3D12_VIDEO_PROCESS_AUTO_PROCESSING_FLAGS;
++
++typedef enum D3D12_VIDEO_PROCESS_ORIENTATION
++{
++    D3D12_VIDEO_PROCESS_ORIENTATION_DEFAULT = 0,
++    D3D12_VIDEO_PROCESS_ORIENTATION_FLIP_HORIZONTAL = 1,
++    D3D12_VIDEO_PROCESS_ORIENTATION_CLOCKWISE_90 = 2,
++    D3D12_VIDEO_PROCESS_ORIENTATION_CLOCKWISE_90_FLIP_HORIZONTAL = 3,
++    D3D12_VIDEO_PROCESS_ORIENTATION_CLOCKWISE_180 = 4,
++    D3D12_VIDEO_PROCESS_ORIENTATION_FLIP_VERTICAL = 5,
++    D3D12_VIDEO_PROCESS_ORIENTATION_CLOCKWISE_270 = 6,
++    D3D12_VIDEO_PROCESS_ORIENTATION_CLOCKWISE_270_FLIP_HORIZONTAL = 7,
++} D3D12_VIDEO_PROCESS_ORIENTATION;
++
++typedef enum D3D12_VIDEO_PROCESS_INPUT_STREAM_FLAGS
++{
++    D3D12_VIDEO_PROCESS_INPUT_STREAM_FLAG_NONE = 0x0,
++    D3D12_VIDEO_PROCESS_INPUT_STREAM_FLAG_FRAME_DISCONTINUITY = 0x1,
++    D3D12_VIDEO_PROCESS_INPUT_STREAM_FLAG_FRAME_REPEAT = 0x2,
++
++} D3D12_VIDEO_PROCESS_INPUT_STREAM_FLAGS;
++
++typedef struct D3D12_VIDEO_PROCESS_FILTER_RANGE
++{
++    INT   Minimum;
++    INT   Maximum;
++    INT   Default;
++    FLOAT Multiplier;
++} D3D12_VIDEO_PROCESS_FILTER_RANGE;
++
++typedef enum D3D12_VIDEO_PROCESS_SUPPORT_FLAGS
++{
++    D3D12_VIDEO_PROCESS_SUPPORT_FLAG_NONE = 0x0,
++    D3D12_VIDEO_PROCESS_SUPPORT_FLAG_SUPPORTED = 0x1,
++
++} D3D12_VIDEO_PROCESS_SUPPORT_FLAGS;
++
++typedef struct D3D12_FEATURE_DATA_VIDEO_PROCESS_SUPPORT
++{
++    UINT NodeIndex;                                                                         // input
++    D3D12_VIDEO_SAMPLE InputSample;                                                         // input
++    D3D12_VIDEO_FIELD_TYPE InputFieldType;                                                  // input
++    D3D12_VIDEO_FRAME_STEREO_FORMAT InputStereoFormat;                                      // input
++    VKD3D_VIDEO_RATIONAL InputFrameRate;                                                           // input
++    D3D12_VIDEO_FORMAT OutputFormat;                                                        // input
++    D3D12_VIDEO_FRAME_STEREO_FORMAT OutputStereoFormat;                                     // input
++    VKD3D_VIDEO_RATIONAL OutputFrameRate;                                                          // input
++    D3D12_VIDEO_PROCESS_SUPPORT_FLAGS SupportFlags;                                         // output
++    D3D12_VIDEO_SCALE_SUPPORT ScaleSupport;                                                 // output
++    D3D12_VIDEO_PROCESS_FEATURE_FLAGS FeatureSupport;                                       // output
++    D3D12_VIDEO_PROCESS_DEINTERLACE_FLAGS DeinterlaceSupport;                               // output
++    D3D12_VIDEO_PROCESS_AUTO_PROCESSING_FLAGS AutoProcessingSupport;                        // output
++    D3D12_VIDEO_PROCESS_FILTER_FLAGS FilterSupport;                                         // output
++    D3D12_VIDEO_PROCESS_FILTER_RANGE FilterRangeSupport[D3D12_VIDEO_PROCESS_MAX_FILTERS];   // output
++} D3D12_FEATURE_DATA_VIDEO_PROCESS_SUPPORT;
++
++typedef struct D3D12_FEATURE_DATA_VIDEO_PROCESS_MAX_INPUT_STREAMS
++{
++    UINT NodeIndex;                                             // input
++    UINT MaxInputStreams;                                       // output
++} D3D12_FEATURE_DATA_VIDEO_PROCESS_MAX_INPUT_STREAMS;
++
++typedef struct D3D12_FEATURE_DATA_VIDEO_PROCESS_REFERENCE_INFO
++{
++    UINT NodeIndex;                                             // input
++    D3D12_VIDEO_PROCESS_DEINTERLACE_FLAGS DeinterlaceMode;      // input
++    D3D12_VIDEO_PROCESS_FILTER_FLAGS Filters;                   // input
++    D3D12_VIDEO_PROCESS_FEATURE_FLAGS FeatureSupport;           // input
++    VKD3D_VIDEO_RATIONAL InputFrameRate;                               // input
++    VKD3D_VIDEO_RATIONAL OutputFrameRate;                              // input
++    BOOL EnableAutoProcessing;                                  // input
++    UINT PastFrames;                                            // output
++    UINT FutureFrames;                                          // output
++} D3D12_FEATURE_DATA_VIDEO_PROCESS_REFERENCE_INFO;
++
++typedef struct D3D12_VIDEO_PROCESS_REFERENCE_SET
++{
++    UINT NumPastFrames;
++     ID3D12Resource **ppPastFrames;
++     UINT *pPastSubresources;
++    UINT NumFutureFrames;
++     ID3D12Resource **ppFutureFrames;
++     UINT *pFutureSubresources;
++} D3D12_VIDEO_PROCESS_REFERENCE_SET;
++
++typedef struct D3D12_VIDEO_PROCESS_TRANSFORM
++{
++    D3D12_RECT SourceRectangle;
++    D3D12_RECT DestinationRectangle;
++    D3D12_VIDEO_PROCESS_ORIENTATION Orientation;
++} D3D12_VIDEO_PROCESS_TRANSFORM;
++
++typedef struct D3D12_VIDEO_PROCESS_INPUT_STREAM_RATE
++{
++    UINT OutputIndex;
++    UINT InputFrameOrField;
++} D3D12_VIDEO_PROCESS_INPUT_STREAM_RATE;
++
++typedef struct D3D12_VIDEO_PROCESS_INPUT_STREAM
++{
++    ID3D12Resource *pTexture2D;
++    UINT Subresource;
++    D3D12_VIDEO_PROCESS_REFERENCE_SET ReferenceSet;
++} D3D12_VIDEO_PROCESS_INPUT_STREAM;
++
++typedef struct D3D12_VIDEO_PROCESS_INPUT_STREAM_ARGUMENTS
++{
++    D3D12_VIDEO_PROCESS_INPUT_STREAM InputStream[D3D12_VIDEO_PROCESS_STEREO_VIEWS];
++    D3D12_VIDEO_PROCESS_TRANSFORM Transform;
++    D3D12_VIDEO_PROCESS_INPUT_STREAM_FLAGS Flags;
++    D3D12_VIDEO_PROCESS_INPUT_STREAM_RATE RateInfo;
++    INT FilterLevels[D3D12_VIDEO_PROCESS_MAX_FILTERS];
++    D3D12_VIDEO_PROCESS_ALPHA_BLENDING AlphaBlending;
++} D3D12_VIDEO_PROCESS_INPUT_STREAM_ARGUMENTS;
++
++typedef struct D3D12_VIDEO_PROCESS_OUTPUT_STREAM
++{
++    ID3D12Resource* pTexture2D;
++    UINT Subresource;
++} D3D12_VIDEO_PROCESS_OUTPUT_STREAM;
++
++typedef struct D3D12_VIDEO_PROCESS_OUTPUT_STREAM_ARGUMENTS
++{
++    D3D12_VIDEO_PROCESS_OUTPUT_STREAM OutputStream[D3D12_VIDEO_PROCESS_STEREO_VIEWS];
++    D3D12_RECT TargetRectangle;
++} D3D12_VIDEO_PROCESS_OUTPUT_STREAM_ARGUMENTS;
++
++[uuid(3B60536E-AD29-4E64-A269-F853837E5E53), object, local, pointer_default(unique)]
++interface ID3D12VideoDecodeCommandList
++    : ID3D12CommandList
++{
++    HRESULT Close();
++
++    HRESULT Reset(
++         ID3D12CommandAllocator* pAllocator
++        );
++
++    void ClearState();
++
++    void ResourceBarrier(
++         UINT NumBarriers,
++         const D3D12_RESOURCE_BARRIER* pBarriers
++        );
++
++    void DiscardResource(
++         ID3D12Resource* pResource,
++         const D3D12_DISCARD_REGION* pRegion
++        );
++
++    void BeginQuery(
++         ID3D12QueryHeap* pQueryHeap,
++         D3D12_QUERY_TYPE Type,
++         UINT Index
++        );
++
++    void EndQuery(
++         ID3D12QueryHeap* pQueryHeap,
++         D3D12_QUERY_TYPE Type,
++         UINT Index
++        );
++
++    void ResolveQueryData(
++         ID3D12QueryHeap* pQueryHeap,
++         D3D12_QUERY_TYPE Type,
++         UINT StartIndex,
++         UINT NumQueries,
++         ID3D12Resource* pDestinationBuffer,
++         UINT64 AlignedDestinationBufferOffset
++        );
++
++    void SetPredication(
++         ID3D12Resource* pBuffer,
++         UINT64 AlignedBufferOffset,
++         D3D12_PREDICATION_OP Operation
++        );
++
++    void SetMarker(
++        UINT Metadata,
++         const void* pData,
++        UINT Size);
++
++    void BeginEvent(
++        UINT Metadata,
++         const void* pData,
++        UINT Size);
++
++    void EndEvent();
++
++    void DecodeFrame(
++         ID3D12VideoDecoder* pDecoder,
++         const D3D12_VIDEO_DECODE_OUTPUT_STREAM_ARGUMENTS *pOutputArguments,
++         const D3D12_VIDEO_DECODE_INPUT_STREAM_ARGUMENTS *pInputArguments
++        );
++
++    void WriteBufferImmediate(
++        UINT Count,
++         const D3D12_WRITEBUFFERIMMEDIATE_PARAMETER *pParams,
++         const D3D12_WRITEBUFFERIMMEDIATE_MODE *pModes
++        );
++}
++
++[uuid(AEB2543A-167F-4682-ACC8-D159ED4A6209), object, local, pointer_default(unique)]
++interface ID3D12VideoProcessCommandList
++    : ID3D12CommandList
++{
++    HRESULT Close();
++
++    HRESULT Reset(
++         ID3D12CommandAllocator* pAllocator
++        );
++
++    void ClearState();
++
++    void ResourceBarrier(
++         UINT NumBarriers,
++         const D3D12_RESOURCE_BARRIER* pBarriers
++        );
++
++    void DiscardResource(
++         ID3D12Resource* pResource,
++         const D3D12_DISCARD_REGION* pRegion
++        );
++
++    void BeginQuery(
++         ID3D12QueryHeap* pQueryHeap,
++         D3D12_QUERY_TYPE Type,
++         UINT Index
++        );
++
++    void EndQuery(
++         ID3D12QueryHeap* pQueryHeap,
++         D3D12_QUERY_TYPE Type,
++         UINT Index
++        );
++
++    void ResolveQueryData(
++         ID3D12QueryHeap* pQueryHeap,
++         D3D12_QUERY_TYPE Type,
++         UINT StartIndex,
++         UINT NumQueries,
++         ID3D12Resource* pDestinationBuffer,
++         UINT64 AlignedDestinationBufferOffset
++        );
++
++    void SetPredication(
++         ID3D12Resource* pBuffer,
++         UINT64 AlignedBufferOffset,
++         D3D12_PREDICATION_OP Operation
++        );
++
++    void SetMarker(
++        UINT Metadata,
++         const void* pData,
++        UINT Size);
++
++    void BeginEvent(
++        UINT Metadata,
++         const void* pData,
++        UINT Size);
++
++    void EndEvent();
++
++    void ProcessFrames(
++         ID3D12VideoProcessor* pVideoProcessor,
++         const D3D12_VIDEO_PROCESS_OUTPUT_STREAM_ARGUMENTS *pOutputArguments,
++        UINT NumInputStreams,
++         const D3D12_VIDEO_PROCESS_INPUT_STREAM_ARGUMENTS *pInputArguments
++        );
++
++    void WriteBufferImmediate(
++        UINT Count,
++         const D3D12_WRITEBUFFERIMMEDIATE_PARAMETER *pParams,
++         const D3D12_WRITEBUFFERIMMEDIATE_MODE *pModes
++        );
++}
++
++typedef struct D3D12_VIDEO_DECODE_OUTPUT_HISTOGRAM
++{
++    UINT64 Offset;
++    ID3D12Resource* pBuffer;
++} D3D12_VIDEO_DECODE_OUTPUT_HISTOGRAM;
++
++typedef struct D3D12_VIDEO_DECODE_CONVERSION_ARGUMENTS1
++{
++    BOOL Enable;
++    ID3D12Resource* pReferenceTexture2D;
++    UINT ReferenceSubresource;
++    DXGI_COLOR_SPACE_TYPE OutputColorSpace;
++    DXGI_COLOR_SPACE_TYPE DecodeColorSpace;
++    UINT OutputWidth;
++    UINT OutputHeight;
++} D3D12_VIDEO_DECODE_CONVERSION_ARGUMENTS1;
++
++typedef struct D3D12_VIDEO_DECODE_OUTPUT_STREAM_ARGUMENTS1
++{
++    ID3D12Resource* pOutputTexture2D;
++    UINT OutputSubresource;
++    D3D12_VIDEO_DECODE_CONVERSION_ARGUMENTS1 ConversionArguments;
++    D3D12_VIDEO_DECODE_OUTPUT_HISTOGRAM Histograms[D3D12_VIDEO_DECODE_MAX_HISTOGRAM_COMPONENTS];
++} D3D12_VIDEO_DECODE_OUTPUT_STREAM_ARGUMENTS1;
++
++[uuid(D52F011B-B56E-453C-A05A-A7F311C8F472), object, local, pointer_default(unique)]
++interface ID3D12VideoDecodeCommandList1
++    : ID3D12VideoDecodeCommandList
++{
++    void DecodeFrame1(
++         ID3D12VideoDecoder* pDecoder,
++         const D3D12_VIDEO_DECODE_OUTPUT_STREAM_ARGUMENTS1 *pOutputArguments,
++         const D3D12_VIDEO_DECODE_INPUT_STREAM_ARGUMENTS *pInputArguments
++        );
++}
++
++typedef struct D3D12_VIDEO_PROCESS_INPUT_STREAM_ARGUMENTS1
++{
++    D3D12_VIDEO_PROCESS_INPUT_STREAM InputStream[D3D12_VIDEO_PROCESS_STEREO_VIEWS];
++    D3D12_VIDEO_PROCESS_TRANSFORM Transform;
++    D3D12_VIDEO_PROCESS_INPUT_STREAM_FLAGS Flags;
++    D3D12_VIDEO_PROCESS_INPUT_STREAM_RATE RateInfo;
++    INT FilterLevels[D3D12_VIDEO_PROCESS_MAX_FILTERS];
++    D3D12_VIDEO_PROCESS_ALPHA_BLENDING AlphaBlending;
++    D3D12_VIDEO_FIELD_TYPE FieldType;
++} D3D12_VIDEO_PROCESS_INPUT_STREAM_ARGUMENTS1;
++
++[uuid(542C5C4D-7596-434F-8C93-4EFA6766F267), object, local, pointer_default(unique)]
++interface ID3D12VideoProcessCommandList1 : ID3D12VideoProcessCommandList
++{
++    void ProcessFrames1(
++         ID3D12VideoProcessor* pVideoProcessor,
++         const D3D12_VIDEO_PROCESS_OUTPUT_STREAM_ARGUMENTS *pOutputArguments,
++        UINT NumInputStreams,
++         const D3D12_VIDEO_PROCESS_INPUT_STREAM_ARGUMENTS1 *pInputArguments
++        );
++}
++
++
++interface ID3D12VideoExtensionCommand;
++
++[uuid(6e120880-c114-4153-8036-d247051e1729), object, local, pointer_default(unique)]
++interface ID3D12VideoDecodeCommandList2
++    : ID3D12VideoDecodeCommandList1
++{
++    void SetProtectedResourceSession(
++        ID3D12ProtectedResourceSession *pProtectedResourceSession
++        );
++
++    void InitializeExtensionCommand(
++         ID3D12VideoExtensionCommand* pExtensionCommand,
++         const void *pInitializationParameters,
++        SIZE_T InitializationParametersSizeInBytes);
++
++    void ExecuteExtensionCommand(
++         ID3D12VideoExtensionCommand* pExtensionCommand,
++         const void *pExecutionParameters,
++        SIZE_T ExecutionParametersSizeInBytes);
++}
++[uuid(db525ae4-6ad6-473c-baa7-59b2e37082e4), object, local, pointer_default(unique)]
++interface ID3D12VideoProcessCommandList2
++    : ID3D12VideoProcessCommandList1
++{
++
++    void SetProtectedResourceSession(
++        ID3D12ProtectedResourceSession *pProtectedResourceSession
++        );
++
++    void InitializeExtensionCommand(
++         ID3D12VideoExtensionCommand* pExtensionCommand,
++         const void *pInitializationParameters,
++        SIZE_T InitializationParametersSizeInBytes);
++
++    void ExecuteExtensionCommand(
++         ID3D12VideoExtensionCommand* pExtensionCommand,
++         const void *pExecutionParameters,
++        SIZE_T ExecutionParametersSizeInBytes);
++}
+--- a/libs/vkd3d/command.c
++++ b/libs/vkd3d/command.c
+@@ -20,6 +20,7 @@
+ #define VKD3D_DBG_CHANNEL VKD3D_DBG_CHANNEL_API
+
+ #include "vkd3d_private.h"
++#include "vkd3d_d3d12video.h"
+ #include "vkd3d_d3dkmt.h"
+ #include "vkd3d_swapchain_factory.h"
+ #include "vkd3d_descriptor_debug.h"
+@@ -3028,6 +3029,8 @@
+         switch (type)
+         {
+             case D3D12_COMMAND_LIST_TYPE_DIRECT:
++            case D3D12_COMMAND_LIST_TYPE_VIDEO_PROCESS:
++            case D3D12_COMMAND_LIST_TYPE_VIDEO_DECODE:
+                 return device->queue_families[VKD3D_QUEUE_FAMILY_GRAPHICS];
+             case D3D12_COMMAND_LIST_TYPE_COMPUTE:
+                 return device->queue_families[VKD3D_QUEUE_FAMILY_COMPUTE];
+@@ -3213,7 +3216,8 @@
+     struct d3d12_command_allocator *object;
+     HRESULT hr;
+
+-    if (!(D3D12_COMMAND_LIST_TYPE_DIRECT <= type && type <= D3D12_COMMAND_LIST_TYPE_COPY))
++    if (!(D3D12_COMMAND_LIST_TYPE_DIRECT <= type && type <= D3D12_COMMAND_LIST_TYPE_COPY)
++            && !(d3d12_is_video_command_list_type(type) && device->video_device_vtbl))
+     {
+         WARN("Invalid type %#x.\n", type);
+         return E_INVALIDARG;
+@@ -6394,6 +6398,16 @@
+                 *access |= VK_ACCESS_2_SHADER_READ_BIT;
+                 break;
+
++            case D3D12_RESOURCE_STATE_VIDEO_PROCESS_READ:
++                *stages |= VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
++                *access |= VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
++                break;
++
++            case D3D12_RESOURCE_STATE_VIDEO_PROCESS_WRITE:
++                *stages |= VK_PIPELINE_STAGE_2_COPY_BIT;
++                *access |= VK_ACCESS_2_TRANSFER_WRITE_BIT;
++                break;
++
+             case D3D12_RESOURCE_STATE_COPY_DEST:
+                 *stages |= VK_PIPELINE_STAGE_2_COPY_BIT;
+                 /* When we have unified layouts we don't need to transition layouts to do copies,
+@@ -7184,7 +7198,9 @@
+     list->cbv_srv_uav_descriptors_view = NULL;
+     list->vrs_image = NULL;
+
+-    ID3D12GraphicsCommandList10_SetPipelineState(iface, initial_pipeline_state);
++    /* Video command lists use a different vtable and have no pipeline state. */
++    if (list->type < D3D12_COMMAND_LIST_TYPE_VIDEO_DECODE)
++        ID3D12GraphicsCommandList10_SetPipelineState(iface, initial_pipeline_state);
+ }
+
+ static void d3d12_command_list_reset_internal_state(struct d3d12_command_list *list)
+@@ -23180,6 +23196,514 @@
+     return S_OK;
+ }
+
++
++bool vkd3d_video_transport_enabled(void)
++{
++    char setting[8];
++    return !vkd3d_get_env_var("VKD3D_VGPU_VIDEO_PROCESS", setting, sizeof(setting))
++            || strcmp(setting, "0");
++}
++
++static HRESULT d3d12_video_list_query_interface(d3d12_command_list_iface *iface,
++        REFIID iid, void **object)
++{
++    struct d3d12_command_list *list = impl_from_ID3D12GraphicsCommandList(iface);
++    bool process = list->type == D3D12_COMMAND_LIST_TYPE_VIDEO_PROCESS;
++
++    if (!object)
++        return E_POINTER;
++
++    *object = NULL;
++    if (IsEqualGUID(iid, &IID_IUnknown) || IsEqualGUID(iid, &IID_ID3D12Object)
++            || IsEqualGUID(iid, &IID_ID3D12DeviceChild) || IsEqualGUID(iid, &IID_ID3D12CommandList)
++            || (process && (IsEqualGUID(iid, &IID_ID3D12VideoProcessCommandList)
++                || IsEqualGUID(iid, &IID_ID3D12VideoProcessCommandList1)
++                || IsEqualGUID(iid, &IID_ID3D12VideoProcessCommandList2)))
++            || (!process && (IsEqualGUID(iid, &IID_ID3D12VideoDecodeCommandList)
++                || IsEqualGUID(iid, &IID_ID3D12VideoDecodeCommandList1)
++                || IsEqualGUID(iid, &IID_ID3D12VideoDecodeCommandList2))))
++    {
++        d3d12_command_list_AddRef(iface);
++        *object = iface;
++        return S_OK;
++    }
++
++    return E_NOINTERFACE;
++}
++
++static void d3d12_video_list_unsupported(d3d12_command_list_iface *iface, const char *operation)
++{
++    struct d3d12_command_list *list = impl_from_ID3D12GraphicsCommandList(iface);
++    d3d12_command_list_mark_as_invalid(list, "%s is unavailable on the video transport prototype.", operation);
++}
++
++#define VKD3D_VIDEO_LIST_COMMON(prefix, type) \
++    static HRESULT STDMETHODCALLTYPE prefix##_QueryInterface(type *iface, REFIID iid, void **object) \
++    { \
++        return d3d12_video_list_query_interface((d3d12_command_list_iface *)iface, iid, object); \
++    } \
++    static ULONG STDMETHODCALLTYPE prefix##_AddRef(type *iface) \
++    { \
++        return d3d12_command_list_AddRef((d3d12_command_list_iface *)iface); \
++    } \
++    static ULONG STDMETHODCALLTYPE prefix##_Release(type *iface) \
++    { \
++        return d3d12_command_list_Release((d3d12_command_list_iface *)iface); \
++    } \
++    static HRESULT STDMETHODCALLTYPE prefix##_GetPrivateData(type *iface, REFGUID guid, UINT *size, void *data) \
++    { \
++        return d3d12_command_list_GetPrivateData((d3d12_command_list_iface *)iface, guid, size, data); \
++    } \
++    static HRESULT STDMETHODCALLTYPE prefix##_SetPrivateData(type *iface, REFGUID guid, UINT size, const void *data) \
++    { \
++        return d3d12_command_list_SetPrivateData((d3d12_command_list_iface *)iface, guid, size, data); \
++    } \
++    static HRESULT STDMETHODCALLTYPE prefix##_SetPrivateDataInterface(type *iface, REFGUID guid, const IUnknown *data) \
++    { \
++        return d3d12_command_list_SetPrivateDataInterface((d3d12_command_list_iface *)iface, guid, data); \
++    } \
++    static HRESULT STDMETHODCALLTYPE prefix##_SetName(type *iface, LPCWSTR name) \
++    { \
++        return d3d12_object_SetName((ID3D12Object *)iface, name); \
++    } \
++    static HRESULT STDMETHODCALLTYPE prefix##_GetDevice(type *iface, REFIID iid, void **device) \
++    { \
++        return d3d12_command_list_GetDevice((d3d12_command_list_iface *)iface, iid, device); \
++    } \
++    static D3D12_COMMAND_LIST_TYPE STDMETHODCALLTYPE prefix##_GetType(type *iface) \
++    { \
++        return d3d12_command_list_GetType((d3d12_command_list_iface *)iface); \
++    } \
++    static HRESULT STDMETHODCALLTYPE prefix##_Close(type *iface) \
++    { \
++        return d3d12_command_list_Close((d3d12_command_list_iface *)iface); \
++    } \
++    static HRESULT STDMETHODCALLTYPE prefix##_Reset(type *iface, ID3D12CommandAllocator *allocator) \
++    { \
++        return d3d12_command_list_Reset((d3d12_command_list_iface *)iface, allocator, NULL); \
++    } \
++    static void STDMETHODCALLTYPE prefix##_ClearState(type *iface) \
++    { \
++        d3d12_command_list_ClearState((d3d12_command_list_iface *)iface, NULL); \
++    } \
++    static void STDMETHODCALLTYPE prefix##_ResourceBarrier(type *iface, UINT count, const D3D12_RESOURCE_BARRIER *barriers) \
++    { \
++        d3d12_command_list_ResourceBarrier((d3d12_command_list_iface *)iface, count, barriers); \
++    } \
++    static void STDMETHODCALLTYPE prefix##_DiscardResource(type *iface, ID3D12Resource *resource, const D3D12_DISCARD_REGION *region) \
++    { \
++        d3d12_command_list_DiscardResource((d3d12_command_list_iface *)iface, resource, region); \
++    } \
++    static void STDMETHODCALLTYPE prefix##_BeginQuery(type *iface, ID3D12QueryHeap *heap, D3D12_QUERY_TYPE type, UINT index) \
++    { \
++        d3d12_command_list_BeginQuery((d3d12_command_list_iface *)iface, heap, type, index); \
++    } \
++    static void STDMETHODCALLTYPE prefix##_EndQuery(type *iface, ID3D12QueryHeap *heap, D3D12_QUERY_TYPE type, UINT index) \
++    { \
++        d3d12_command_list_EndQuery((d3d12_command_list_iface *)iface, heap, type, index); \
++    } \
++    static void STDMETHODCALLTYPE prefix##_ResolveQueryData(type *iface, ID3D12QueryHeap *heap, D3D12_QUERY_TYPE type, UINT start, UINT count, ID3D12Resource *buffer, UINT64 offset) \
++    { \
++        d3d12_command_list_ResolveQueryData((d3d12_command_list_iface *)iface, heap, type, start, count, buffer, offset); \
++    } \
++    static void STDMETHODCALLTYPE prefix##_SetPredication(type *iface, ID3D12Resource *buffer, UINT64 offset, D3D12_PREDICATION_OP op) \
++    { \
++        d3d12_command_list_SetPredication((d3d12_command_list_iface *)iface, buffer, offset, op); \
++    } \
++    static void STDMETHODCALLTYPE prefix##_SetMarker(type *iface, UINT metadata, const void *data, UINT size) \
++    { \
++        d3d12_command_list_SetMarker((d3d12_command_list_iface *)iface, metadata, data, size); \
++    } \
++    static void STDMETHODCALLTYPE prefix##_BeginEvent(type *iface, UINT metadata, const void *data, UINT size) \
++    { \
++        d3d12_command_list_BeginEvent((d3d12_command_list_iface *)iface, metadata, data, size); \
++    } \
++    static void STDMETHODCALLTYPE prefix##_EndEvent(type *iface) \
++    { \
++        d3d12_command_list_EndEvent((d3d12_command_list_iface *)iface); \
++    } \
++    static void STDMETHODCALLTYPE prefix##_WriteBufferImmediate(type *iface, UINT count, const D3D12_WRITEBUFFERIMMEDIATE_PARAMETER *params, const D3D12_WRITEBUFFERIMMEDIATE_MODE *modes) \
++    { \
++        d3d12_command_list_WriteBufferImmediate((d3d12_command_list_iface *)iface, count, params, modes); \
++    }
++
++VKD3D_VIDEO_LIST_COMMON(d3d12_video_process, ID3D12VideoProcessCommandList2)
++
++static bool d3d12_video_rectangle_valid(const D3D12_RECT *rect, const struct d3d12_resource *resource)
++{
++    return rect->left >= 0 && rect->top >= 0 && rect->right > rect->left && rect->bottom > rect->top
++            && (UINT64)rect->right <= resource->desc.Width && (UINT)rect->bottom <= resource->desc.Height
++            && rect->right - rect->left <= 4096 && rect->bottom - rect->top <= 4096;
++}
++
++static bool d3d12_video_create_view(struct d3d12_command_list *list, struct d3d12_resource *resource,
++        UINT layer, DXGI_FORMAT format, VkImageAspectFlags aspect, VkImageView *out)
++{
++    struct vkd3d_texture_view_desc desc = {0};
++    struct vkd3d_view *view;
++    bool retained;
++
++    desc.image = resource->res.vk_image;
++    desc.view_type = VK_IMAGE_VIEW_TYPE_2D;
++    desc.format = vkd3d_get_format(list->device, format, false);
++    desc.miplevel_count = 1;
++    desc.layer_idx = layer;
++    desc.layer_count = 1;
++    desc.aspect_mask = aspect;
++    desc.image_usage = VK_IMAGE_USAGE_SAMPLED_BIT;
++    if (!desc.format || !vkd3d_create_texture_view(list->device, &desc, &view))
++        return false;
++
++    retained = d3d12_command_allocator_add_view(list->allocator, view);
++    if (retained)
++        *out = view->vk_image_view;
++    vkd3d_view_decref(view, list->device);
++    return retained;
++}
++
++static void d3d12_video_process_frames(struct d3d12_command_list *list, ID3D12VideoProcessor *processor,
++        const D3D12_VIDEO_PROCESS_OUTPUT_STREAM_ARGUMENTS *output, UINT input_count,
++        const D3D12_VIDEO_PROCESS_INPUT_STREAM *input, const D3D12_VIDEO_PROCESS_TRANSFORM *transform,
++        const INT *filter_levels)
++{
++    const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
++    const struct vkd3d_video_process_ops *ops = &list->device->meta_ops.video_process;
++    const VkPhysicalDeviceLimits *limits = &list->device->device_info.properties2.properties.limits;
++    VkWriteDescriptorSet writes[3] = {{0}};
++    VkDescriptorImageInfo image_info[2] = {{0}};
++    VkDescriptorBufferInfo buffer_info = {0};
++    VkBufferMemoryBarrier2 buffer_barrier = {VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2};
++    VkImageMemoryBarrier2 image_barrier = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
++    VkDependencyInfo dependency = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
++    VkBufferImageCopy2 region = {VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2};
++    VkCopyBufferToImageInfo2 copy = {VK_STRUCTURE_TYPE_COPY_BUFFER_TO_IMAGE_INFO_2};
++    struct vkd3d_video_process_args args = {0};
++    struct vkd3d_scratch_allocation scratch;
++    struct d3d12_resource *src, *dst;
++    VkImageLayout dst_layout;
++    VkCommandBuffer cmd;
++    VkDeviceSize size;
++    UINT i;
++
++    if (!list->is_recording || !list->allocator || !ops->pipeline || input_count != 1
++            || !input || !output || !transform || !input->pTexture2D || !output->OutputStream[0].pTexture2D
++            || output->OutputStream[1].pTexture2D || input->ReferenceSet.NumPastFrames
++            || input->ReferenceSet.NumFutureFrames || transform->Orientation != D3D12_VIDEO_PROCESS_ORIENTATION_DEFAULT)
++        goto unsupported;
++
++    src = impl_from_ID3D12Resource(input->pTexture2D);
++    dst = impl_from_ID3D12Resource(output->OutputStream[0].pTexture2D);
++    if (!src || !dst || src == dst || src->device != list->device || dst->device != list->device
++            || src->desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
++            || dst->desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
++            || src->desc.MipLevels != 1 || dst->desc.MipLevels != 1
++            || src->desc.SampleDesc.Count != 1 || dst->desc.SampleDesc.Count != 1
++            || (src->desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)
++            || input->Subresource >= src->desc.DepthOrArraySize
++            || output->OutputStream[0].Subresource >= dst->desc.DepthOrArraySize
++            || !d3d12_video_rectangle_valid(&transform->SourceRectangle, src)
++            || !d3d12_video_rectangle_valid(&transform->DestinationRectangle, dst)
++            || !vkd3d_video_processor_get_conversion(processor, list->device,
++                src->desc.Format, dst->desc.Format, filter_levels, &args))
++        goto unsupported;
++
++    if (output->TargetRectangle.right > output->TargetRectangle.left
++            && output->TargetRectangle.bottom > output->TargetRectangle.top
++            && (output->TargetRectangle.left != transform->DestinationRectangle.left
++                || output->TargetRectangle.top != transform->DestinationRectangle.top
++                || output->TargetRectangle.right != transform->DestinationRectangle.right
++                || output->TargetRectangle.bottom != transform->DestinationRectangle.bottom))
++        goto unsupported;
++
++    args.source_offset[0] = transform->SourceRectangle.left;
++    args.source_offset[1] = transform->SourceRectangle.top;
++    args.source_size[0] = transform->SourceRectangle.right - transform->SourceRectangle.left;
++    args.source_size[1] = transform->SourceRectangle.bottom - transform->SourceRectangle.top;
++    args.destination_size[0] = transform->DestinationRectangle.right - transform->DestinationRectangle.left;
++    args.destination_size[1] = transform->DestinationRectangle.bottom - transform->DestinationRectangle.top;
++    size = (VkDeviceSize)args.destination_size[0] * args.destination_size[1] * sizeof(uint32_t);
++
++    if (size > limits->maxStorageBufferRange
++            || !d3d12_command_allocator_allocate_scratch_memory(list->allocator,
++                VKD3D_SCRATCH_POOL_KIND_DEVICE_STORAGE, size, max(4, limits->minStorageBufferOffsetAlignment),
++                ~0u, &scratch)
++            || !d3d12_video_create_view(list, src, input->Subresource,
++                args.conversion ? DXGI_FORMAT_R8_UNORM : src->desc.Format,
++                args.conversion ? VK_IMAGE_ASPECT_PLANE_0_BIT : VK_IMAGE_ASPECT_COLOR_BIT,
++                &image_info[0].imageView))
++        goto allocation_failed;
++    if (args.conversion)
++    {
++        if (!d3d12_video_create_view(list, src, input->Subresource,
++                DXGI_FORMAT_R8G8_UNORM, VK_IMAGE_ASPECT_PLANE_1_BIT, &image_info[1].imageView))
++            goto allocation_failed;
++    }
++    else
++        image_info[1].imageView = image_info[0].imageView;
++
++    d3d12_command_list_track_resource_usage(list, src, true);
++    d3d12_command_list_track_resource_usage(list, dst, true);
++    d3d12_command_list_end_current_render_pass(list, false);
++    d3d12_command_list_invalidate_current_pipeline(list, true);
++    cmd = list->cmd.vk_command_buffer;
++
++    buffer_info.buffer = scratch.buffer;
++    buffer_info.offset = scratch.offset;
++    buffer_info.range = size;
++    for (i = 0; i < ARRAY_SIZE(writes); ++i)
++    {
++        writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
++        writes[i].dstBinding = i;
++        writes[i].descriptorCount = 1;
++        if (i < ARRAY_SIZE(image_info))
++        {
++            image_info[i].imageLayout = src->common_layout;
++            writes[i].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
++            writes[i].pImageInfo = &image_info[i];
++        }
++        else
++        {
++            writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
++            writes[i].pBufferInfo = &buffer_info;
++        }
++    }
++
++    VK_CALL(vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ops->pipeline));
++    VK_CALL(vkCmdPushDescriptorSetKHR(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
++            ops->pipeline_layout, 0, ARRAY_SIZE(writes), writes));
++    VK_CALL(vkCmdPushConstants(cmd, ops->pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(args), &args));
++    VK_CALL(vkCmdDispatch(cmd, (args.destination_size[0] + 7) / 8, (args.destination_size[1] + 7) / 8, 1));
++
++    dst_layout = d3d12_resource_pick_layout(dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
++    buffer_barrier.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
++    buffer_barrier.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
++    buffer_barrier.dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
++    buffer_barrier.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
++    buffer_barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++    buffer_barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++    buffer_barrier.buffer = scratch.buffer;
++    buffer_barrier.offset = scratch.offset;
++    buffer_barrier.size = size;
++
++    region.bufferOffset = scratch.offset;
++    region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
++    region.imageSubresource.baseArrayLayer = output->OutputStream[0].Subresource;
++    region.imageSubresource.layerCount = 1;
++    region.imageOffset.x = transform->DestinationRectangle.left;
++    region.imageOffset.y = transform->DestinationRectangle.top;
++    region.imageExtent = (VkExtent3D){args.destination_size[0], args.destination_size[1], 1};
++
++    image_barrier.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
++    image_barrier.srcAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
++    image_barrier.dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
++    image_barrier.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
++    image_barrier.oldLayout = dst->common_layout;
++    image_barrier.newLayout = dst_layout;
++    image_barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++    image_barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++    image_barrier.image = dst->res.vk_image;
++    image_barrier.subresourceRange = (VkImageSubresourceRange){VK_IMAGE_ASPECT_COLOR_BIT, 0, 1,
++        output->OutputStream[0].Subresource, 1};
++
++    dependency.bufferMemoryBarrierCount = 1;
++    dependency.pBufferMemoryBarriers = &buffer_barrier;
++    dependency.imageMemoryBarrierCount = 1;
++    dependency.pImageMemoryBarriers = &image_barrier;
++    VK_CALL(vkCmdPipelineBarrier2(cmd, &dependency));
++
++    copy.srcBuffer = scratch.buffer;
++    copy.dstImage = dst->res.vk_image;
++    copy.dstImageLayout = dst_layout;
++    copy.regionCount = 1;
++    copy.pRegions = &region;
++    VK_CALL(vkCmdCopyBufferToImage2(cmd, &copy));
++
++    dependency.bufferMemoryBarrierCount = 0;
++    dependency.pBufferMemoryBarriers = NULL;
++    image_barrier.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
++    image_barrier.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
++    image_barrier.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
++    image_barrier.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
++    image_barrier.oldLayout = dst_layout;
++    image_barrier.newLayout = dst->common_layout;
++    VK_CALL(vkCmdPipelineBarrier2(cmd, &dependency));
++    return;
++
++unsupported:
++    d3d12_command_list_mark_as_invalid(list, "Unsupported video processor frame or destination rectangle.\n");
++    return;
++allocation_failed:
++    d3d12_command_list_mark_as_invalid(list, "Could not allocate video processor scratch storage or views.\n");
++}
++
++static void STDMETHODCALLTYPE d3d12_video_process_ProcessFrames(ID3D12VideoProcessCommandList2 *iface,
++        ID3D12VideoProcessor *processor, const D3D12_VIDEO_PROCESS_OUTPUT_STREAM_ARGUMENTS *output, UINT input_count, const D3D12_VIDEO_PROCESS_INPUT_STREAM_ARGUMENTS *input)
++{
++    struct d3d12_command_list *list = impl_from_ID3D12GraphicsCommandList((d3d12_command_list_iface *)iface);
++
++    if (input_count != 1 || !input || input->Flags || input->AlphaBlending.Enable)
++    {
++        d3d12_command_list_mark_as_invalid(list, "Unsupported video processor input options.\n");
++        return;
++    }
++    d3d12_video_process_frames(list, processor, output, input_count, &input->InputStream[0],
++            &input->Transform, input->FilterLevels);
++}
++
++static void STDMETHODCALLTYPE d3d12_video_process_ProcessFrames1(ID3D12VideoProcessCommandList2 *iface,
++        ID3D12VideoProcessor *processor, const D3D12_VIDEO_PROCESS_OUTPUT_STREAM_ARGUMENTS *output, UINT input_count, const D3D12_VIDEO_PROCESS_INPUT_STREAM_ARGUMENTS1 *input)
++{
++    struct d3d12_command_list *list = impl_from_ID3D12GraphicsCommandList((d3d12_command_list_iface *)iface);
++
++    if (input_count != 1 || !input || input->Flags || input->AlphaBlending.Enable || input->FieldType != D3D12_VIDEO_FIELD_TYPE_NONE)
++    {
++        d3d12_command_list_mark_as_invalid(list, "Unsupported video processor input options.\n");
++        return;
++    }
++    d3d12_video_process_frames(list, processor, output, input_count, &input->InputStream[0],
++            &input->Transform, input->FilterLevels);
++}
++
++static void STDMETHODCALLTYPE d3d12_video_process_SetProtectedResourceSession(ID3D12VideoProcessCommandList2 *iface,
++        ID3D12ProtectedResourceSession *session)
++{
++    if (session)
++        d3d12_video_list_unsupported((d3d12_command_list_iface *)iface, "SetProtectedResourceSession");
++}
++
++static void STDMETHODCALLTYPE d3d12_video_process_InitializeExtensionCommand(ID3D12VideoProcessCommandList2 *iface,
++        ID3D12VideoExtensionCommand *command, const void *data, SIZE_T size)
++{
++    d3d12_video_list_unsupported((d3d12_command_list_iface *)iface, "InitializeExtensionCommand");
++}
++
++static void STDMETHODCALLTYPE d3d12_video_process_ExecuteExtensionCommand(ID3D12VideoProcessCommandList2 *iface,
++        ID3D12VideoExtensionCommand *command, const void *data, SIZE_T size)
++{
++    d3d12_video_list_unsupported((d3d12_command_list_iface *)iface, "ExecuteExtensionCommand");
++}
++
++static CONST_VTBL ID3D12VideoProcessCommandList2Vtbl d3d12_video_process_vtbl =
++{
++    .QueryInterface = d3d12_video_process_QueryInterface,
++    .AddRef = d3d12_video_process_AddRef,
++    .Release = d3d12_video_process_Release,
++    .GetPrivateData = d3d12_video_process_GetPrivateData,
++    .SetPrivateData = d3d12_video_process_SetPrivateData,
++    .SetPrivateDataInterface = d3d12_video_process_SetPrivateDataInterface,
++    .SetName = d3d12_video_process_SetName,
++    .GetDevice = d3d12_video_process_GetDevice,
++    .GetType = d3d12_video_process_GetType,
++    .Close = d3d12_video_process_Close,
++    .Reset = d3d12_video_process_Reset,
++    .ClearState = d3d12_video_process_ClearState,
++    .ResourceBarrier = d3d12_video_process_ResourceBarrier,
++    .DiscardResource = d3d12_video_process_DiscardResource,
++    .BeginQuery = d3d12_video_process_BeginQuery,
++    .EndQuery = d3d12_video_process_EndQuery,
++    .ResolveQueryData = d3d12_video_process_ResolveQueryData,
++    .SetPredication = d3d12_video_process_SetPredication,
++    .SetMarker = d3d12_video_process_SetMarker,
++    .BeginEvent = d3d12_video_process_BeginEvent,
++    .EndEvent = d3d12_video_process_EndEvent,
++    .WriteBufferImmediate = d3d12_video_process_WriteBufferImmediate,
++    .ProcessFrames = d3d12_video_process_ProcessFrames,
++    .ProcessFrames1 = d3d12_video_process_ProcessFrames1,
++    .SetProtectedResourceSession = d3d12_video_process_SetProtectedResourceSession,
++    .InitializeExtensionCommand = d3d12_video_process_InitializeExtensionCommand,
++    .ExecuteExtensionCommand = d3d12_video_process_ExecuteExtensionCommand,
++};
++VKD3D_VIDEO_LIST_COMMON(d3d12_video_decode, ID3D12VideoDecodeCommandList2)
++
++static void STDMETHODCALLTYPE d3d12_video_decode_DecodeFrame(ID3D12VideoDecodeCommandList2 *iface,
++        ID3D12VideoDecoder *decoder, const D3D12_VIDEO_DECODE_OUTPUT_STREAM_ARGUMENTS *output, const D3D12_VIDEO_DECODE_INPUT_STREAM_ARGUMENTS *input)
++{
++    d3d12_video_list_unsupported((d3d12_command_list_iface *)iface, "DecodeFrame");
++}
++
++static void STDMETHODCALLTYPE d3d12_video_decode_DecodeFrame1(ID3D12VideoDecodeCommandList2 *iface,
++        ID3D12VideoDecoder *decoder, const D3D12_VIDEO_DECODE_OUTPUT_STREAM_ARGUMENTS1 *output, const D3D12_VIDEO_DECODE_INPUT_STREAM_ARGUMENTS *input)
++{
++    d3d12_video_list_unsupported((d3d12_command_list_iface *)iface, "DecodeFrame1");
++}
++
++static void STDMETHODCALLTYPE d3d12_video_decode_SetProtectedResourceSession(ID3D12VideoDecodeCommandList2 *iface,
++        ID3D12ProtectedResourceSession *session)
++{
++    if (session)
++        d3d12_video_list_unsupported((d3d12_command_list_iface *)iface, "SetProtectedResourceSession");
++}
++
++static void STDMETHODCALLTYPE d3d12_video_decode_InitializeExtensionCommand(ID3D12VideoDecodeCommandList2 *iface,
++        ID3D12VideoExtensionCommand *command, const void *data, SIZE_T size)
++{
++    d3d12_video_list_unsupported((d3d12_command_list_iface *)iface, "InitializeExtensionCommand");
++}
++
++static void STDMETHODCALLTYPE d3d12_video_decode_ExecuteExtensionCommand(ID3D12VideoDecodeCommandList2 *iface,
++        ID3D12VideoExtensionCommand *command, const void *data, SIZE_T size)
++{
++    d3d12_video_list_unsupported((d3d12_command_list_iface *)iface, "ExecuteExtensionCommand");
++}
++
++static CONST_VTBL ID3D12VideoDecodeCommandList2Vtbl d3d12_video_decode_vtbl =
++{
++    .QueryInterface = d3d12_video_decode_QueryInterface,
++    .AddRef = d3d12_video_decode_AddRef,
++    .Release = d3d12_video_decode_Release,
++    .GetPrivateData = d3d12_video_decode_GetPrivateData,
++    .SetPrivateData = d3d12_video_decode_SetPrivateData,
++    .SetPrivateDataInterface = d3d12_video_decode_SetPrivateDataInterface,
++    .SetName = d3d12_video_decode_SetName,
++    .GetDevice = d3d12_video_decode_GetDevice,
++    .GetType = d3d12_video_decode_GetType,
++    .Close = d3d12_video_decode_Close,
++    .Reset = d3d12_video_decode_Reset,
++    .ClearState = d3d12_video_decode_ClearState,
++    .ResourceBarrier = d3d12_video_decode_ResourceBarrier,
++    .DiscardResource = d3d12_video_decode_DiscardResource,
++    .BeginQuery = d3d12_video_decode_BeginQuery,
++    .EndQuery = d3d12_video_decode_EndQuery,
++    .ResolveQueryData = d3d12_video_decode_ResolveQueryData,
++    .SetPredication = d3d12_video_decode_SetPredication,
++    .SetMarker = d3d12_video_decode_SetMarker,
++    .BeginEvent = d3d12_video_decode_BeginEvent,
++    .EndEvent = d3d12_video_decode_EndEvent,
++    .WriteBufferImmediate = d3d12_video_decode_WriteBufferImmediate,
++    .DecodeFrame = d3d12_video_decode_DecodeFrame,
++    .DecodeFrame1 = d3d12_video_decode_DecodeFrame1,
++    .SetProtectedResourceSession = d3d12_video_decode_SetProtectedResourceSession,
++    .InitializeExtensionCommand = d3d12_video_decode_InitializeExtensionCommand,
++    .ExecuteExtensionCommand = d3d12_video_decode_ExecuteExtensionCommand,
++};
++
++HRESULT d3d12_video_command_list_create(struct d3d12_device *device, UINT node_mask,
++        D3D12_COMMAND_LIST_TYPE type, ID3D12CommandAllocator *allocator, REFIID iid, void **command_list)
++{
++    struct d3d12_command_list *list;
++    d3d12_command_list_iface *iface;
++    HRESULT hr;
++
++    if (!command_list)
++        return E_POINTER;
++    *command_list = NULL;
++    if (!device->video_device_vtbl)
++        return E_NOTIMPL;
++    if (FAILED(hr = d3d12_command_list_create(device, node_mask, type, &list)))
++        return hr;
++
++    iface = &list->ID3D12GraphicsCommandList_iface;
++    if (type == D3D12_COMMAND_LIST_TYPE_VIDEO_PROCESS)
++        iface->lpVtbl = (void *)&d3d12_video_process_vtbl;
++    else
++        iface->lpVtbl = (void *)&d3d12_video_decode_vtbl;
++
++    if (!allocator || SUCCEEDED(hr = d3d12_command_list_Reset(iface, allocator, NULL)))
++        hr = d3d12_video_list_query_interface(iface, iid, command_list);
++    d3d12_command_list_Release(iface);
++    return hr;
++}
++
+ struct d3d12_command_list *d3d12_command_list_from_iface(ID3D12CommandList *iface)
+ {
+     bool is_valid = false;
+@@ -23193,6 +23717,8 @@
+     /* A little annoying, but we only have to validate this on submission,
+      * so the overhead is irrelevant. */
+     is_valid |=
++            iface->lpVtbl == (const struct ID3D12CommandListVtbl *)&d3d12_video_process_vtbl ||
++            iface->lpVtbl == (const struct ID3D12CommandListVtbl *)&d3d12_video_decode_vtbl ||
+             iface->lpVtbl == (struct ID3D12CommandListVtbl *)&d3d12_command_list_vtbl_default ||
+             iface->lpVtbl == (struct ID3D12CommandListVtbl *)&d3d12_command_list_vtbl_embedded_64_16 ||
+             iface->lpVtbl == (struct ID3D12CommandListVtbl *)&d3d12_command_list_vtbl_embedded_32_32 ||
+--- a/libs/vkd3d/device.c
++++ b/libs/vkd3d/device.c
+@@ -3707,6 +3707,9 @@
+ {
+     struct d3d12_device *device = impl_from_ID3D12Device(iface);
+ 
++    if (device->video_device_vtbl && SUCCEEDED(vkd3d_video_device_query_interface(device, riid, object)))
++        return S_OK;
++
+     TRACE("iface %p, riid %s, object %p.\n", iface, debugstr_guid(riid), object);
+ 
+     if (!object)
+@@ -4029,6 +4032,9 @@
+     TRACE("iface %p, desc %p, riid %s, command_queue %p.\n",
+             iface, desc, debugstr_guid(riid), command_queue);
+ 
++    if (d3d12_is_video_command_list_type(desc->Type) && !device->video_device_vtbl)
++        return E_NOTIMPL;
++
+     if (FAILED(hr = d3d12_command_queue_create(device, desc, VK_QUEUE_FAMILY_IGNORED, &object)))
+         return hr;
+ 
+@@ -4124,6 +4130,14 @@
+             iface, node_mask, type, command_allocator,
+             initial_pipeline_state, debugstr_guid(riid), command_list);
+ 
++    if (d3d12_is_video_command_list_type(type))
++    {
++        if (!command_allocator || initial_pipeline_state)
++            return E_INVALIDARG;
++        return d3d12_video_command_list_create(impl_from_ID3D12Device(iface), node_mask,
++                type, command_allocator, riid, command_list);
++    }
++
+     if (FAILED(hr = d3d12_device_CreateCommandList1(iface, node_mask, type,
+             D3D12_COMMAND_LIST_FLAG_NONE, &IID_ID3D12GraphicsCommandList, (void **)&object)))
+         return hr;
+@@ -7663,6 +7677,9 @@
+     TRACE("iface %p, node_mask 0x%08x, type %#x, flags %#x, riid %s, command_list %p.\n",
+             iface, node_mask, type, flags, debugstr_guid(riid), command_list);
+ 
++    if (d3d12_is_video_command_list_type(type))
++        return d3d12_video_command_list_create(device, node_mask, type, NULL, riid, command_list);
++
+     if (type == D3D12_COMMAND_LIST_TYPE_BUNDLE)
+     {
+         struct d3d12_bundle *object;
+--- a/libs/vkd3d/meson.build
++++ b/libs/vkd3d/meson.build
+@@ -23,6 +23,7 @@
+ 
+   'shaders/cs_copy_buffer_to_emulated_d24.comp',
+   'shaders/cs_copy_emulated_d24_to_buffer.comp',
++  'shaders/cs_video_process.comp',
+ 
+   'shaders/fs_copy_image_float.frag',
+   'shaders/fs_copy_image_uint.frag',
+@@ -93,7 +94,8 @@
+   'swapchain.c',
+   'queue_timeline.c',
+   'address_binding_tracker.c',
+-  'workgraphs.c'
++  'workgraphs.c',
++  'video.c'
+ ]
+ 
+ if enable_renderdoc
+--- a/libs/vkd3d/meta.c
++++ b/libs/vkd3d/meta.c
+@@ -2460,6 +2460,44 @@
+     info->vk_pipeline = meta_ops->workgraph.vk_complete_compaction_pipeline;
+ }
+ 
++static void vkd3d_video_process_ops_cleanup(struct vkd3d_video_process_ops *ops, struct d3d12_device *device)
++{
++    const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
++
++    VK_CALL(vkDestroyPipeline(device->vk_device, ops->pipeline, NULL));
++    VK_CALL(vkDestroyPipelineLayout(device->vk_device, ops->pipeline_layout, NULL));
++    VK_CALL(vkDestroyDescriptorSetLayout(device->vk_device, ops->set_layout, NULL));
++    memset(ops, 0, sizeof(*ops));
++}
++
++static void vkd3d_video_process_ops_init(struct vkd3d_video_process_ops *ops, struct d3d12_device *device)
++{
++    static const VkDescriptorSetLayoutBinding bindings[] =
++    {
++        {0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
++        {1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
++        {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
++    };
++    static const VkPushConstantRange range = {VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(struct vkd3d_video_process_args)};
++    VkResult vr;
++
++    if (!vkd3d_video_transport_enabled() || !device->vk_info.KHR_push_descriptor)
++        return;
++
++    if ((vr = vkd3d_meta_create_descriptor_set_layout(device, ARRAY_SIZE(bindings), bindings,
++            false, &ops->set_layout)) < 0
++            || (vr = vkd3d_meta_create_pipeline_layout(device, 1, &ops->set_layout, &range, &ops->pipeline_layout)) < 0
++            || (vr = vkd3d_meta_create_compute_pipeline(device, sizeof(cs_video_process), cs_video_process,
++                    ops->pipeline_layout, NULL, false, NULL, &ops->pipeline)) < 0)
++    {
++        WARN("Could not initialize the video processor, vr %d.\n", vr);
++        vkd3d_video_process_ops_cleanup(ops, device);
++        return;
++    }
++
++    vkd3d_video_device_init(device);
++}
++
+ HRESULT vkd3d_meta_ops_init(struct vkd3d_meta_ops *meta_ops, struct d3d12_device *device)
+ {
+     HRESULT hr;
+@@ -2526,6 +2564,7 @@
+     if (FAILED(hr = vkd3d_workgraph_ops_init(&meta_ops->workgraph, device)))
+         goto fail_workgraphs;
+ 
++    vkd3d_video_process_ops_init(&meta_ops->video_process, device);
+     return S_OK;
+ 
+ fail_workgraphs:
+@@ -2568,6 +2607,7 @@
+ 
+ HRESULT vkd3d_meta_ops_cleanup(struct vkd3d_meta_ops *meta_ops, struct d3d12_device *device)
+ {
++    vkd3d_video_process_ops_cleanup(&meta_ops->video_process, device);
+     vkd3d_workgraph_ops_cleanup(&meta_ops->workgraph, device);
+     vkd3d_sampler_feedback_ops_cleanup(&meta_ops->sampler_feedback_heap, device);
+     vkd3d_sampler_feedback_ops_cleanup(&meta_ops->sampler_feedback_legacy, device);
+--- /dev/null
++++ b/libs/vkd3d/shaders/cs_video_process.comp
+@@ -0,0 +1,46 @@
++#version 450
++#extension GL_EXT_samplerless_texture_functions : require
++
++layout(local_size_x = 8, local_size_y = 8) in;
++layout(set = 0, binding = 0) uniform texture2D luma_or_rgb;
++layout(set = 0, binding = 1) uniform texture2D chroma;
++layout(set = 0, binding = 2, std430) writeonly buffer Output
++{
++    uint pixels[];
++};
++layout(push_constant) uniform Parameters
++{
++    ivec2 source_offset;
++    uvec2 source_size;
++    uvec2 destination_size;
++    uint conversion;
++    uint bgra;
++} args;
++
++void main()
++{
++    uvec2 p = gl_GlobalInvocationID.xy;
++    if (any(greaterThanEqual(p, args.destination_size)))
++        return;
++
++    ivec2 s = args.source_offset + ivec2(min(args.source_size - 1u,
++        ((2u * p + 1u) * args.source_size) / (2u * args.destination_size)));
++    vec3 rgb = texelFetch(luma_or_rgb, s, 0).rgb;
++    if (args.conversion != 0u)
++    {
++        float y = rgb.r;
++        vec2 uv = texelFetch(chroma, s / 2, 0).rg - vec2(128.0 / 255.0);
++        if ((args.conversion & 1u) != 0u)
++        {
++            y = (y - 16.0 / 255.0) * (255.0 / 219.0);
++            uv *= 255.0 / 224.0;
++        }
++        if ((args.conversion & 2u) != 0u)
++            rgb = y + vec3(1.5748 * uv.y, -0.187324 * uv.x - 0.468124 * uv.y, 1.8556 * uv.x);
++        else
++            rgb = y + vec3(1.402 * uv.y, -0.344136 * uv.x - 0.714136 * uv.y, 1.772 * uv.x);
++    }
++    if (args.bgra != 0u)
++        rgb = rgb.bgr;
++    pixels[p.y * args.destination_size.x + p.x] = packUnorm4x8(vec4(rgb, 1.0));
++}
+--- a/libs/vkd3d/utils.c
++++ b/libs/vkd3d/utils.c
+@@ -1116,7 +1116,8 @@
+             | D3D12_RESOURCE_STATE_DEPTH_WRITE
+             | D3D12_RESOURCE_STATE_STREAM_OUT
+             | D3D12_RESOURCE_STATE_COPY_DEST
+-            | D3D12_RESOURCE_STATE_RESOLVE_DEST);
++            | D3D12_RESOURCE_STATE_RESOLVE_DEST
++            | D3D12_RESOURCE_STATE_VIDEO_PROCESS_WRITE);
+ }
+ 
+ bool is_valid_resource_state(D3D12_RESOURCE_STATES state)
+@@ -1141,7 +1142,9 @@
+             D3D12_RESOURCE_STATE_PRESENT |
+             D3D12_RESOURCE_STATE_PREDICATION |
+             D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE |
+-            D3D12_RESOURCE_STATE_SHADING_RATE_SOURCE;
++            D3D12_RESOURCE_STATE_SHADING_RATE_SOURCE |
++            D3D12_RESOURCE_STATE_VIDEO_PROCESS_READ |
++            D3D12_RESOURCE_STATE_VIDEO_PROCESS_WRITE;
+ 
+     if (state & ~valid_states)
+     {
+--- /dev/null
++++ b/libs/vkd3d/video.c
+@@ -0,0 +1,380 @@
++#define VKD3D_DBG_CHANNEL VKD3D_DBG_CHANNEL_API
++
++#include "vkd3d_private.h"
++#include "vkd3d_d3d12video.h"
++
++#define VKD3D_VIDEO_MAX_DIMENSION 4096
++
++struct d3d12_video_processor
++{
++    ID3D12VideoProcessor ID3D12VideoProcessor_iface;
++    LONG refcount;
++    struct d3d12_device *device;
++    struct vkd3d_private_store private_store;
++    UINT node_mask;
++    D3D12_VIDEO_PROCESS_INPUT_STREAM_DESC input;
++    D3D12_VIDEO_PROCESS_OUTPUT_STREAM_DESC output;
++};
++
++static struct d3d12_video_processor *impl_from_ID3D12VideoProcessor(ID3D12VideoProcessor *iface)
++{
++    return CONTAINING_RECORD(iface, struct d3d12_video_processor, ID3D12VideoProcessor_iface);
++}
++
++static ULONG STDMETHODCALLTYPE d3d12_video_processor_AddRef(ID3D12VideoProcessor *iface)
++{
++    return InterlockedIncrement(&impl_from_ID3D12VideoProcessor(iface)->refcount);
++}
++
++static ULONG STDMETHODCALLTYPE d3d12_video_processor_Release(ID3D12VideoProcessor *iface)
++{
++    struct d3d12_video_processor *processor = impl_from_ID3D12VideoProcessor(iface);
++    ULONG refcount = InterlockedDecrement(&processor->refcount);
++
++    if (!refcount)
++    {
++        vkd3d_private_store_destroy(&processor->private_store);
++        d3d12_device_release(processor->device);
++        vkd3d_free(processor);
++    }
++    return refcount;
++}
++
++static HRESULT STDMETHODCALLTYPE d3d12_video_processor_QueryInterface(ID3D12VideoProcessor *iface,
++        REFIID iid, void **out)
++{
++    if (!out)
++        return E_POINTER;
++    *out = NULL;
++    if (!IsEqualGUID(iid, &IID_IUnknown) && !IsEqualGUID(iid, &IID_ID3D12Object)
++            && !IsEqualGUID(iid, &IID_ID3D12DeviceChild) && !IsEqualGUID(iid, &IID_ID3D12Pageable)
++            && !IsEqualGUID(iid, &IID_ID3D12VideoProcessor))
++        return E_NOINTERFACE;
++    d3d12_video_processor_AddRef(iface);
++    *out = iface;
++    return S_OK;
++}
++
++static HRESULT STDMETHODCALLTYPE d3d12_video_processor_GetPrivateData(ID3D12VideoProcessor *iface,
++        REFGUID guid, UINT *size, void *data)
++{
++    return vkd3d_get_private_data(&impl_from_ID3D12VideoProcessor(iface)->private_store, guid, size, data);
++}
++
++static HRESULT STDMETHODCALLTYPE d3d12_video_processor_SetPrivateData(ID3D12VideoProcessor *iface,
++        REFGUID guid, UINT size, const void *data)
++{
++    return vkd3d_set_private_data(&impl_from_ID3D12VideoProcessor(iface)->private_store,
++            guid, size, data, NULL, NULL);
++}
++
++static HRESULT STDMETHODCALLTYPE d3d12_video_processor_SetPrivateDataInterface(ID3D12VideoProcessor *iface,
++        REFGUID guid, const IUnknown *data)
++{
++    return vkd3d_set_private_data_interface(&impl_from_ID3D12VideoProcessor(iface)->private_store,
++            guid, data, NULL, NULL);
++}
++
++static HRESULT STDMETHODCALLTYPE d3d12_video_processor_SetName(ID3D12VideoProcessor *iface, const WCHAR *name)
++{
++    return d3d12_object_SetName((ID3D12Object *)iface, name);
++}
++
++static HRESULT STDMETHODCALLTYPE d3d12_video_processor_GetDevice(ID3D12VideoProcessor *iface, REFIID iid, void **out)
++{
++    return d3d12_device_query_interface(impl_from_ID3D12VideoProcessor(iface)->device, iid, out);
++}
++
++static UINT STDMETHODCALLTYPE d3d12_video_processor_GetNodeMask(ID3D12VideoProcessor *iface)
++{
++    return impl_from_ID3D12VideoProcessor(iface)->node_mask;
++}
++
++static UINT STDMETHODCALLTYPE d3d12_video_processor_GetNumInputStreamDescs(ID3D12VideoProcessor *iface)
++{
++    return 1;
++}
++
++static HRESULT STDMETHODCALLTYPE d3d12_video_processor_GetInputStreamDescs(ID3D12VideoProcessor *iface,
++        UINT count, D3D12_VIDEO_PROCESS_INPUT_STREAM_DESC *descs)
++{
++    if (count != 1 || !descs)
++        return E_INVALIDARG;
++    *descs = impl_from_ID3D12VideoProcessor(iface)->input;
++    return S_OK;
++}
++
++static D3D12_VIDEO_PROCESS_OUTPUT_STREAM_DESC * STDMETHODCALLTYPE d3d12_video_processor_GetOutputStreamDesc(
++        ID3D12VideoProcessor *iface, D3D12_VIDEO_PROCESS_OUTPUT_STREAM_DESC *desc)
++{
++    *desc = impl_from_ID3D12VideoProcessor(iface)->output;
++    return desc;
++}
++
++static CONST_VTBL ID3D12VideoProcessorVtbl d3d12_video_processor_vtbl =
++{
++    .QueryInterface = d3d12_video_processor_QueryInterface,
++    .AddRef = d3d12_video_processor_AddRef,
++    .Release = d3d12_video_processor_Release,
++    .GetPrivateData = d3d12_video_processor_GetPrivateData,
++    .SetPrivateData = d3d12_video_processor_SetPrivateData,
++    .SetPrivateDataInterface = d3d12_video_processor_SetPrivateDataInterface,
++    .SetName = d3d12_video_processor_SetName,
++    .GetDevice = d3d12_video_processor_GetDevice,
++    .GetNodeMask = d3d12_video_processor_GetNodeMask,
++    .GetNumInputStreamDescs = d3d12_video_processor_GetNumInputStreamDescs,
++    .GetInputStreamDescs = d3d12_video_processor_GetInputStreamDescs,
++    .GetOutputStreamDesc = d3d12_video_processor_GetOutputStreamDesc,
++};
++
++/* DXVA2 supplies all four ProcAmp controls even for an unadjusted frame. */
++static const INT video_procamp_defaults[] =
++{
++    [D3D12_VIDEO_PROCESS_FILTER_BRIGHTNESS] = 0,
++    [D3D12_VIDEO_PROCESS_FILTER_CONTRAST] = 1,
++    [D3D12_VIDEO_PROCESS_FILTER_HUE] = 0,
++    [D3D12_VIDEO_PROCESS_FILTER_SATURATION] = 1,
++};
++
++#define VIDEO_PROCAMP_FILTERS (D3D12_VIDEO_PROCESS_FILTER_FLAG_BRIGHTNESS \
++        | D3D12_VIDEO_PROCESS_FILTER_FLAG_CONTRAST | D3D12_VIDEO_PROCESS_FILTER_FLAG_HUE \
++        | D3D12_VIDEO_PROCESS_FILTER_FLAG_SATURATION)
++
++static bool video_format_is_rgb(DXGI_FORMAT format)
++{
++    return format == DXGI_FORMAT_B8G8R8A8_UNORM || format == DXGI_FORMAT_B8G8R8X8_UNORM
++            || format == DXGI_FORMAT_R8G8B8A8_UNORM;
++}
++
++static int video_conversion(DXGI_FORMAT format, DXGI_COLOR_SPACE_TYPE space)
++{
++    if (video_format_is_rgb(format))
++        return space == DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709 ? 0 : -1;
++
++    if (format != DXGI_FORMAT_NV12)
++        return -1;
++
++    switch (space)
++    {
++        case DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P601: return 1;
++        case DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709: return 3;
++        case DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P601: return 4;
++        case DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709: return 6;
++        default: return -1;
++    }
++}
++
++bool vkd3d_video_processor_get_conversion(void *iface, struct d3d12_device *device,
++        DXGI_FORMAT src, DXGI_FORMAT dst, const INT *filter_levels, struct vkd3d_video_process_args *args)
++{
++    ID3D12VideoProcessor *processor_iface = iface;
++    struct d3d12_video_processor *processor;
++    unsigned int i;
++
++    if (!processor_iface || processor_iface->lpVtbl != &d3d12_video_processor_vtbl)
++        return false;
++    processor = impl_from_ID3D12VideoProcessor(processor_iface);
++    if (processor->device != device || src != processor->input.Format || dst != processor->output.Format)
++        return false;
++    for (i = 0; i < ARRAY_SIZE(video_procamp_defaults); ++i)
++    {
++        if ((processor->input.FilterFlags & (1u << i)) && filter_levels[i] != video_procamp_defaults[i])
++        {
++            WARN("Unsupported video filter %u level %d.\n", i, filter_levels[i]);
++            return false;
++        }
++    }
++
++    args->conversion = video_conversion(src, processor->input.ColorSpace);
++    args->bgra = dst != DXGI_FORMAT_R8G8B8A8_UNORM;
++    return true;
++}
++
++static struct d3d12_device *device_from_video_iface(ID3D12VideoDevice *iface)
++{
++    return CONTAINING_RECORD(iface, struct d3d12_device, video_device_vtbl);
++}
++
++static ULONG STDMETHODCALLTYPE d3d12_video_device_AddRef(ID3D12VideoDevice *iface)
++{
++    return d3d12_device_add_ref(device_from_video_iface(iface));
++}
++
++static ULONG STDMETHODCALLTYPE d3d12_video_device_Release(ID3D12VideoDevice *iface)
++{
++    return d3d12_device_release(device_from_video_iface(iface));
++}
++
++static HRESULT STDMETHODCALLTYPE d3d12_video_device_QueryInterface(ID3D12VideoDevice *iface,
++        REFIID iid, void **out)
++{
++    return d3d12_device_query_interface(device_from_video_iface(iface), iid, out);
++}
++
++static HRESULT STDMETHODCALLTYPE d3d12_video_device_CheckFeatureSupport(ID3D12VideoDevice *iface,
++        D3D12_FEATURE_VIDEO feature, void *data, UINT size)
++{
++    if (!data || size < sizeof(UINT) || *(const UINT *)data)
++        return E_INVALIDARG;
++
++    switch (feature)
++    {
++        case D3D12_FEATURE_VIDEO_DECODE_PROFILE_COUNT:
++        {
++            D3D12_FEATURE_DATA_VIDEO_DECODE_PROFILE_COUNT *profiles = data;
++            if (size != sizeof(*profiles))
++                return E_INVALIDARG;
++            profiles->ProfileCount = 0;
++            return S_OK;
++        }
++        case D3D12_FEATURE_VIDEO_DECODE_PROFILES:
++        {
++            D3D12_FEATURE_DATA_VIDEO_DECODE_PROFILES *profiles = data;
++            return size == sizeof(*profiles) && !profiles->ProfileCount ? S_OK : E_INVALIDARG;
++        }
++        case D3D12_FEATURE_VIDEO_PROCESS_MAX_INPUT_STREAMS:
++        {
++            D3D12_FEATURE_DATA_VIDEO_PROCESS_MAX_INPUT_STREAMS *streams = data;
++            if (size != sizeof(*streams))
++                return E_INVALIDARG;
++            streams->MaxInputStreams = 1;
++            return S_OK;
++        }
++        case D3D12_FEATURE_VIDEO_PROCESS_REFERENCE_INFO:
++        {
++            D3D12_FEATURE_DATA_VIDEO_PROCESS_REFERENCE_INFO *reference = data;
++            if (size != sizeof(*reference))
++                return E_INVALIDARG;
++            reference->PastFrames = 0;
++            reference->FutureFrames = 0;
++            return S_OK;
++        }
++        case D3D12_FEATURE_VIDEO_PROCESS_SUPPORT:
++        {
++            D3D12_FEATURE_DATA_VIDEO_PROCESS_SUPPORT *support = data;
++            unsigned int i;
++
++            if (size != sizeof(*support))
++                return E_INVALIDARG;
++            memset(&support->SupportFlags, 0, sizeof(*support) -
++                    offsetof(D3D12_FEATURE_DATA_VIDEO_PROCESS_SUPPORT, SupportFlags));
++
++            if (support->InputFieldType != D3D12_VIDEO_FIELD_TYPE_NONE
++                    || support->InputStereoFormat != D3D12_VIDEO_FRAME_STEREO_FORMAT_NONE
++                    || support->OutputStereoFormat != D3D12_VIDEO_FRAME_STEREO_FORMAT_NONE
++                    || !support->InputSample.Width || !support->InputSample.Height
++                    || support->InputSample.Width > VKD3D_VIDEO_MAX_DIMENSION
++                    || support->InputSample.Height > VKD3D_VIDEO_MAX_DIMENSION
++                    || video_conversion(support->InputSample.Format.Format,
++                        support->InputSample.Format.ColorSpace) < 0
++                    || !video_format_is_rgb(support->OutputFormat.Format)
++                    || support->OutputFormat.ColorSpace != DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709)
++                return S_OK;
++
++            support->SupportFlags = D3D12_VIDEO_PROCESS_SUPPORT_FLAG_SUPPORTED;
++            support->FilterSupport = VIDEO_PROCAMP_FILTERS;
++            for (i = 0; i < ARRAY_SIZE(video_procamp_defaults); ++i)
++            {
++                INT level = video_procamp_defaults[i];
++                support->FilterRangeSupport[i] = (D3D12_VIDEO_PROCESS_FILTER_RANGE){level, level, level, 1.0f};
++            }
++            support->ScaleSupport.OutputSizeRange.MinWidth = 1;
++            support->ScaleSupport.OutputSizeRange.MinHeight = 1;
++            support->ScaleSupport.OutputSizeRange.MaxWidth = VKD3D_VIDEO_MAX_DIMENSION;
++            support->ScaleSupport.OutputSizeRange.MaxHeight = VKD3D_VIDEO_MAX_DIMENSION;
++            return S_OK;
++        }
++        default:
++            TRACE("Unsupported video feature %u.\n", feature);
++            return E_INVALIDARG;
++    }
++}
++
++static HRESULT STDMETHODCALLTYPE d3d12_video_device_CreateVideoDecoder(ID3D12VideoDevice *iface,
++        const D3D12_VIDEO_DECODER_DESC *desc, REFIID iid, void **out)
++{
++    if (out)
++        *out = NULL;
++    return E_NOTIMPL;
++}
++
++static HRESULT STDMETHODCALLTYPE d3d12_video_device_CreateVideoDecoderHeap(ID3D12VideoDevice *iface,
++        const D3D12_VIDEO_DECODER_HEAP_DESC *desc, REFIID iid, void **out)
++{
++    if (out)
++        *out = NULL;
++    return E_NOTIMPL;
++}
++
++static HRESULT STDMETHODCALLTYPE d3d12_video_device_CreateVideoProcessor(ID3D12VideoDevice *iface,
++        UINT node_mask, const D3D12_VIDEO_PROCESS_OUTPUT_STREAM_DESC *output, UINT count,
++        const D3D12_VIDEO_PROCESS_INPUT_STREAM_DESC *input, REFIID iid, void **out)
++{
++    struct d3d12_video_processor *processor;
++    HRESULT hr;
++
++    if (!out)
++        return E_POINTER;
++    *out = NULL;
++
++    if (!input || !output || node_mask > 1 || count != 1)
++        return E_INVALIDARG;
++
++    if (video_conversion(input->Format, input->ColorSpace) < 0
++            || !video_format_is_rgb(output->Format)
++            || output->ColorSpace != DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
++            || input->FieldType != D3D12_VIDEO_FIELD_TYPE_NONE || input->DeinterlaceMode
++            || input->StereoFormat != D3D12_VIDEO_FRAME_STEREO_FORMAT_NONE || output->EnableStereo
++            || (input->FilterFlags & ~VIDEO_PROCAMP_FILTERS) || input->LumaKey.Enable || input->EnableOrientation
++            || input->EnableAlphaBlending || input->NumPastFrames || input->NumFutureFrames)
++    {
++        WARN("Unsupported video processor input format %#x/colorspace %u and output %#x/colorspace %u, "
++                "filters %#x, field %u, deinterlace %#x, past %u, future %u.\n",
++                input->Format, input->ColorSpace, output->Format, output->ColorSpace,
++                input->FilterFlags, input->FieldType, input->DeinterlaceMode,
++                input->NumPastFrames, input->NumFutureFrames);
++        return E_INVALIDARG;
++    }
++
++    if (!(processor = vkd3d_calloc(1, sizeof(*processor))))
++        return E_OUTOFMEMORY;
++    if (FAILED(hr = vkd3d_private_store_init(&processor->private_store)))
++    {
++        vkd3d_free(processor);
++        return hr;
++    }
++
++    processor->ID3D12VideoProcessor_iface.lpVtbl = &d3d12_video_processor_vtbl;
++    processor->device = device_from_video_iface(iface);
++    d3d12_device_add_ref(processor->device);
++    processor->refcount = 1;
++    processor->input = *input;
++    processor->output = *output;
++    processor->node_mask = node_mask;
++    return return_interface(&processor->ID3D12VideoProcessor_iface, &IID_ID3D12VideoProcessor, iid, out);
++}
++
++static CONST_VTBL ID3D12VideoDeviceVtbl d3d12_video_device_vtbl =
++{
++    .QueryInterface = d3d12_video_device_QueryInterface,
++    .AddRef = d3d12_video_device_AddRef,
++    .Release = d3d12_video_device_Release,
++    .CheckFeatureSupport = d3d12_video_device_CheckFeatureSupport,
++    .CreateVideoDecoder = d3d12_video_device_CreateVideoDecoder,
++    .CreateVideoDecoderHeap = d3d12_video_device_CreateVideoDecoderHeap,
++    .CreateVideoProcessor = d3d12_video_device_CreateVideoProcessor,
++};
++
++void vkd3d_video_device_init(struct d3d12_device *device)
++{
++    device->video_device_vtbl = &d3d12_video_device_vtbl;
++}
++
++HRESULT vkd3d_video_device_query_interface(struct d3d12_device *device, REFIID iid, void **out)
++{
++    if (!out || !IsEqualGUID(iid, &IID_ID3D12VideoDevice))
++        return E_NOINTERFACE;
++    d3d12_device_add_ref(device);
++    *out = &device->video_device_vtbl;
++    return S_OK;
++}
+--- a/libs/vkd3d/vkd3d_main.c
++++ b/libs/vkd3d/vkd3d_main.c
+@@ -20,6 +20,7 @@
+ 
+ #define INITGUID
+ #include "vkd3d_private.h"
++#include "vkd3d_d3d12video.h"
+ 
+ HRESULT vkd3d_create_device(const struct vkd3d_device_create_info *create_info,
+         REFIID iid, void **device)
+--- a/libs/vkd3d/vkd3d_private.h
++++ b/libs/vkd3d/vkd3d_private.h
+@@ -83,6 +83,7 @@
+
+ struct d3d12_command_list;
+ struct d3d12_command_allocator;
++struct vkd3d_video_process_args;
+ struct d3d12_device;
+ struct d3d12_resource;
+
+@@ -3565,6 +3566,20 @@
+ #endif
+ };
+
++static inline bool d3d12_is_video_command_list_type(D3D12_COMMAND_LIST_TYPE type)
++{
++    return type == D3D12_COMMAND_LIST_TYPE_VIDEO_PROCESS || type == D3D12_COMMAND_LIST_TYPE_VIDEO_DECODE;
++}
++
++bool vkd3d_video_processor_get_conversion(void *iface, struct d3d12_device *device,
++        DXGI_FORMAT src, DXGI_FORMAT dst, const INT *filter_levels, struct vkd3d_video_process_args *args);
++void vkd3d_video_device_init(struct d3d12_device *device);
++HRESULT vkd3d_video_device_query_interface(struct d3d12_device *device, REFIID iid, void **out);
++
++bool vkd3d_video_transport_enabled(void);
++HRESULT d3d12_video_command_list_create(struct d3d12_device *device, UINT node_mask,
++        D3D12_COMMAND_LIST_TYPE type, ID3D12CommandAllocator *allocator, REFIID iid, void **command_list);
++
+ HRESULT d3d12_command_list_create(struct d3d12_device *device,
+         UINT node_mask, D3D12_COMMAND_LIST_TYPE type, struct d3d12_command_list **list);
+ bool d3d12_command_list_reset_query(struct d3d12_command_list *list,
+@@ -5187,6 +5202,22 @@
+     VkPipeline vk_complete_compaction_pipeline;
+ };
+
++struct vkd3d_video_process_args
++{
++    int32_t source_offset[2];
++    uint32_t source_size[2];
++    uint32_t destination_size[2];
++    uint32_t conversion;
++    uint32_t bgra;
++};
++
++struct vkd3d_video_process_ops
++{
++    VkDescriptorSetLayout set_layout;
++    VkPipelineLayout pipeline_layout;
++    VkPipeline pipeline;
++};
++
+ struct vkd3d_meta_ops
+ {
+     struct d3d12_device *device;
+@@ -5208,6 +5239,7 @@
+     struct vkd3d_sampler_feedback_resolve_ops sampler_feedback_heap;
+     struct vkd3d_sampler_feedback_resolve_ops sampler_feedback_legacy;
+     struct vkd3d_workgraph_indirect_ops workgraph;
++    struct vkd3d_video_process_ops video_process;
+ };
+
+ HRESULT vkd3d_meta_ops_init(struct vkd3d_meta_ops *meta_ops, struct d3d12_device *device);
+@@ -5828,6 +5860,7 @@
+
+ struct d3d12_device
+ {
++    const void *video_device_vtbl;
+     d3d12_device_iface ID3D12Device_iface;
+     d3d12_device_vkd3d_ext_iface ID3D12DeviceExt_iface;
+     d3d12_dxvk_interop_device_iface ID3D12DXVKInteropDevice_iface;
+--- a/libs/vkd3d/vkd3d_shaders.h
++++ b/libs/vkd3d/vkd3d_shaders.h
+@@ -52,6 +52,7 @@
+ #include <cs_execute_indirect_multi_dispatch.h>
+ #include <cs_copy_buffer_to_emulated_d24.h>
+ #include <cs_copy_emulated_d24_to_buffer.h>
++#include <cs_video_process.h>
+ #include <vs_fullscreen_layer.h>
+ #include <vs_fullscreen.h>
+ #include <gs_fullscreen.h>

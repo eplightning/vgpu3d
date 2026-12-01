@@ -15,6 +15,11 @@
 #include <stdint.h>
 #include <string.h>
 
+#define WIN32_NO_STATUS
+#include <windows.h>
+#undef WIN32_NO_STATUS
+#include <ntstatus.h>
+
 #include "triton.h" /* windows, winternl, d3dkmthk, d3d10umddi, d3d11_3/4, dxgiddi */
 #include "triton_log.h"
 #include "tritonSharedBridge.h"
@@ -249,13 +254,8 @@ tritonSharedBridgeAdapterProbe(struct triton_adapter_probe *out)
 
 /* ---- cross-process sharing --------------------------------------------- */
 
-/* Shared textures are DXVK MISC_SHARED textures: DXVK allocates exportable
- * memory and Venus backs it with a shareable blob allocation (its own D3DKMT
- * device), whose global D3DKMT handle IDXGIResource::GetSharedHandle returns.
- * The runtime-side KM allocation Triton creates (pfnAllocateCb) adopts that
- * blob's res_id (VIOGPU_SHARED_IMPORT_CTX) and carries the global handle in
- * the opaque modifier field; an opening process (DWM) re-creates the texture
- * from the handle with DXVK's own import path. */
+/* The runtime allocation retains the Venus blob. Consumers open the
+ * original exporter's KMT share stored in the opaque modifier field. */
 
 static const GUID vgpu_IID_IDXGIResource =
    { 0x035f3ab4, 0x482e, 0x4e50, { 0xb4, 0x1f, 0x8a, 0x7f, 0x8b, 0xd8, 0x96, 0x0b } };
@@ -347,6 +347,7 @@ static struct {
    D3DKMT_HANDLE adapter, device;
    PFND3DKMT_QUERYRESOURCEINFO queryResourceInfo;
    PFND3DKMT_OPENRESOURCE openResource;
+   PFND3DKMT_CREATEALLOCATION createAllocation;
    PFND3DKMT_DESTROYALLOCATION destroyAllocation;
    PFND3DKMT_ESCAPE escape;
 } vgpu_kmt = { INIT_ONCE_STATIC_INIT };
@@ -366,6 +367,7 @@ vgpu_kmt_init(PINIT_ONCE once, PVOID param, PVOID *ctx)
    PFND3DKMT_CLOSEADAPTER closeAdapter = (void *)GetProcAddress(gdi, "D3DKMTCloseAdapter");
    vgpu_kmt.queryResourceInfo = (void *)GetProcAddress(gdi, "D3DKMTQueryResourceInfo");
    vgpu_kmt.openResource = (void *)GetProcAddress(gdi, "D3DKMTOpenResource");
+   vgpu_kmt.createAllocation = (void *)GetProcAddress(gdi, "D3DKMTCreateAllocation");
    vgpu_kmt.destroyAllocation = (void *)GetProcAddress(gdi, "D3DKMTDestroyAllocation");
    vgpu_kmt.escape = (void *)GetProcAddress(gdi, "D3DKMTEscape");
    if (!enumAdapters2 || !queryAdapterInfo || !createDevice || !vgpu_kmt.queryResourceInfo ||
@@ -403,7 +405,8 @@ vgpu_kmt_init(PINIT_ONCE once, PVOID param, PVOID *ctx)
 
 /* global share handle -> KMD res_id and size, via a transient open */
 static bool
-vgpu_kmt_res_info(D3DKMT_HANDLE global, uint32_t *res_id, uint64_t *size)
+vgpu_kmt_res_info(D3DKMT_HANDLE global, uint32_t *res_id, uint64_t *size,
+                  uint64_t *cookie)
 {
    InitOnceExecuteOnce(&vgpu_kmt.once, vgpu_kmt_init, NULL, NULL);
    if (!vgpu_kmt.device)
@@ -469,6 +472,7 @@ vgpu_kmt_res_info(D3DKMT_HANDLE global, uint32_t *res_id, uint64_t *size)
    if (ok) {
       *res_id = esc.ResourceInfo.Id;
       *size = esc.ResourceInfo.Size;
+      *cookie = esc.ResourceInfo.LookupCookie;
    } else {
       TR_LOG("vgpu: RES_INFO for share 0x%x failed 0x%lx created=%d id=%u", global, st,
              esc.ResourceInfo.IsCreated, esc.ResourceInfo.Id);
@@ -524,7 +528,7 @@ tritonSharedBridgeExportBlob(void *pResourceWrapper, struct triton_shared_textur
 
    uint32_t res_id = 0;
    uint64_t size = 0;
-   if (!vgpu_kmt_res_info((D3DKMT_HANDLE)(uintptr_t)share, &res_id, &size))
+   if (!vgpu_kmt_res_info((D3DKMT_HANDLE)(uintptr_t)share, &res_id, &size, &desc->backing_cookie))
       return false;
 
    desc->blob_id = res_id;
@@ -567,6 +571,85 @@ tritonSharedBridgeReleaseImportRes(void *pDeviceWrapper, uint32_t alloc, uint32_
    (void)res_kmt;
 }
 
+extern ULONGLONG vgpuMintAllocCookie(void);
+
+static NTSTATUS
+vgpu_create_import_alias(uint32_t res_id, const struct triton_shared_texture_desc *desc,
+                         D3DKMT_HANDLE *resource, D3DKMT_HANDLE *share)
+{
+   if (!vgpu_kmt.createAllocation)
+      return STATUS_NOT_SUPPORTED;
+
+   VIOGPU_CREATE_RESOURCE_EXCHANGE resourceData = { 0 };
+   VIOGPU_CREATE_ALLOCATION_ALIAS alias = {
+      .Base = {
+         .Base = {
+            .Type = VIOGPU_RESOURCE_TYPE_IMPORT,
+            .OptionsImport = { .res_id = res_id },
+            .Size = desc->allocation_size,
+         },
+         .LookupCookie = vgpuMintAllocCookie(),
+      },
+      .SourceCookie = desc->backing_cookie,
+   };
+   D3DDDI_ALLOCATIONINFO info = {
+      .pPrivateDriverData = &alias,
+      .PrivateDriverDataSize = sizeof(alias),
+   };
+   D3DKMT_CREATEALLOCATION create = {
+      .hDevice = vgpu_kmt.device,
+      .pPrivateDriverData = &resourceData,
+      .PrivateDriverDataSize = sizeof(resourceData),
+      .NumAllocations = 1,
+      .pAllocationInfo = &info,
+      .Flags = { .CreateResource = 1, .CreateShared = 1 },
+   };
+   NTSTATUS status = vgpu_kmt.createAllocation(&create);
+   if (NT_SUCCESS(status)) {
+      *resource = create.hResource;
+      *share = create.hGlobalShare;
+   }
+   return status;
+}
+
+static HRESULT
+vgpu_recover_expired_share(vgpu_interop *interop, const D3D11_TEXTURE2D_DESC1 *texture_desc,
+                           uint32_t res_id, const struct triton_shared_texture_desc *desc,
+                           HRESULT original_hr, ID3D11Texture2D **texture)
+{
+   InitOnceExecuteOnce(&vgpu_kmt.once, vgpu_kmt_init, NULL, NULL);
+   if (!vgpu_kmt.device)
+      return original_hr;
+
+   /* A Vulkan import can fail even when the KMT handle is live. Only an
+    * expired handle warrants publishing a replacement share. */
+   D3DKMT_QUERYRESOURCEINFO query = {
+      .hDevice = vgpu_kmt.device,
+      .hGlobalShare = (D3DKMT_HANDLE)desc->modifier,
+   };
+   NTSTATUS status = vgpu_kmt.queryResourceInfo(&query);
+   if (status != STATUS_INVALID_HANDLE && status != STATUS_INVALID_PARAMETER)
+      return original_hr;
+
+   D3DKMT_HANDLE resource = 0, share = 0;
+   status = vgpu_create_import_alias(res_id, desc, &resource, &share);
+   HRESULT hr = original_hr;
+   if (NT_SUCCESS(status) && resource && share) {
+      hr = interop->lpVtbl->CreateTexture2DFromSharedHandle(
+         interop, texture_desc, (HANDLE)(uintptr_t)share, texture);
+   } else {
+      TR_LOG("vgpu: expired share alias for res_id=%u failed 0x%08lx", res_id, (unsigned long)status);
+   }
+
+   if (resource) {
+      D3DKMT_DESTROYALLOCATION destroy = { .hDevice = vgpu_kmt.device, .hResource = resource };
+      status = vgpu_kmt.destroyAllocation(&destroy);
+      if (!NT_SUCCESS(status))
+         TR_LOG("vgpu: close share alias for res_id=%u failed 0x%08lx", res_id, (unsigned long)status);
+   }
+   return hr;
+}
+
 void *
 tritonSharedBridgeOpenRes(void *pDeviceWrapper, uint32_t res_id,
                           const struct triton_shared_texture_desc *desc)
@@ -601,6 +684,8 @@ tritonSharedBridgeOpenRes(void *pDeviceWrapper, uint32_t res_id,
    ID3D11Texture2D *tex = NULL;
    HRESULT hr = interop->lpVtbl->CreateTexture2DFromSharedHandle(
       interop, &d, (HANDLE)(uintptr_t)desc->modifier, &tex);
+   if (FAILED(hr) && !tex && desc->backing_cookie)
+      hr = vgpu_recover_expired_share(interop, &d, res_id, desc, hr, &tex);
    interop->lpVtbl->Release(interop);
    if (FAILED(hr) || !tex) {
       TR_LOG("vgpu: open res_id=%u share=0x%llx %ux%u fmt=%u failed 0x%08lx", res_id,
@@ -656,22 +741,42 @@ static struct {
    volatile LONG worker_need_full;
 } vgpu_fb;
 
-/* HKLM\SOFTWARE\vgpu  Scanout (REG_SZ): "blob" leaves scanout primaries to the KMD's blob
- * scanout (SET_SCANOUT_BLOB of the shared dma-buf, no CPU copy); anything else or missing uses
- * the 2D framebuffer copy below, which works on every host.  Read once per process. */
+enum vgpu_scanout_mode {
+   VGPU_SCANOUT_UNSET = -1,
+   VGPU_SCANOUT_FRAMEBUFFER,
+   VGPU_SCANOUT_BLOB,
+   VGPU_SCANOUT_BLOB_DIRECT,
+};
+
+static enum vgpu_scanout_mode
+vgpu_get_scanout_mode(void)
+{
+   static enum vgpu_scanout_mode mode = VGPU_SCANOUT_UNSET;
+   if (mode == VGPU_SCANOUT_UNSET) {
+      char v[16] = "";
+      DWORD n = sizeof(v);
+      enum vgpu_scanout_mode selected = VGPU_SCANOUT_FRAMEBUFFER;
+      const char *label = "framebuffer copy";
+      if (RegGetValueA(HKEY_LOCAL_MACHINE, "SOFTWARE\\vgpu", "Scanout",
+                       RRF_RT_REG_SZ | RRF_SUBKEY_WOW6464KEY, NULL, v, &n) == ERROR_SUCCESS) {
+         if (!_stricmp(v, "blob")) {
+            selected = VGPU_SCANOUT_BLOB;
+            label = "blob (GPU copy)";
+         } else if (!_stricmp(v, "blob-direct")) {
+            selected = VGPU_SCANOUT_BLOB_DIRECT;
+            label = "blob (direct render)";
+         }
+      }
+      mode = selected;
+      TR_LOG("vgpu: scanout mode %s", label);
+   }
+   return mode;
+}
+
 static bool
 vgpu_blob_scanout(void)
 {
-   static int mode = -1;
-   if (mode < 0) {
-      char v[16] = "";
-      DWORD n = sizeof(v);
-      mode = RegGetValueA(HKEY_LOCAL_MACHINE, "SOFTWARE\\vgpu", "Scanout", RRF_RT_REG_SZ | RRF_SUBKEY_WOW6464KEY, NULL, v, &n) ==
-                   ERROR_SUCCESS &&
-                !_stricmp(v, "blob");
-      TR_LOG("vgpu: scanout mode %s", mode ? "blob (GPU)" : "framebuffer copy");
-   }
-   return mode;
+   return vgpu_get_scanout_mode() != VGPU_SCANOUT_FRAMEBUFFER;
 }
 
 /* For tritonResource.c / tritonDxgi.c: whether scanout primaries must hold the frame themselves. */
@@ -679,6 +784,12 @@ BOOL
 vgpuBlobScanout(void)
 {
    return vgpu_blob_scanout();
+}
+
+BOOL
+vgpuDirectBlobScanout(void)
+{
+   return vgpu_get_scanout_mode() == VGPU_SCANOUT_BLOB_DIRECT;
 }
 
 static UINT vgpu_stats_every(void);

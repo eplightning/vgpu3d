@@ -536,6 +536,9 @@ VioGpuAllocation::~VioGpuAllocation(void)
         m_KmdShmem.Placed = FALSE;
     }
 
+    if (m_AliasSource != NULL)
+        m_AliasSource->Release();
+
     DbgPrint(TRACE_LEVEL_VERBOSE, ("<--- %s\n", __FUNCTION__));
 }
 
@@ -1207,13 +1210,38 @@ NTSTATUS VioGpuAllocation::DxgkCreateAllocation(VioGpuAdapter *adapter, DXGKARG_
     }
 
     VIOGPU_CREATE_ALLOCATION_EXCHANGE *resourceExchange = (VIOGPU_CREATE_ALLOCATION_EXCHANGE *)allocationInfo->pPrivateDriverData;
+    UINT privateDataSize = allocationInfo->PrivateDriverDataSize;
 
-    if (pCreateAllocation->PrivateDriverDataSize > allocationInfo->PrivateDriverDataSize)
+    if (pCreateAllocation->PrivateDriverDataSize > privateDataSize)
     {
         resourceExchange = (VIOGPU_CREATE_ALLOCATION_EXCHANGE *)pCreateAllocation->pPrivateDriverData;
+        privateDataSize = pCreateAllocation->PrivateDriverDataSize;
     }
 
     VioGpuAllocation *allocation = NULL;
+    VioGpuAllocation *aliasSource = NULL;
+    const bool hasAliasData = privateDataSize == sizeof(VIOGPU_CREATE_ALLOCATION_ALIAS);
+    const bool adoptedShare = resourceExchange->Type == VIOGPU_RESOURCE_TYPE_SHARED &&
+        resourceExchange->OptionsShared.create_ctx_id == VIOGPU_SHARED_IMPORT_CTX;
+    const bool importAlias = resourceExchange->Type == VIOGPU_RESOURCE_TYPE_IMPORT;
+    if (hasAliasData && (adoptedShare || importAlias))
+    {
+        const auto *alias = reinterpret_cast<const VIOGPU_CREATE_ALLOCATION_ALIAS *>(resourceExchange);
+        aliasSource = alias->SourceCookie ? adapter->EscapeAllocationRef(alias->SourceCookie, 0) : NULL;
+        const ULONGLONG resId = adoptedShare ? resourceExchange->OptionsShared.blob_id
+                                            : resourceExchange->OptionsImport.res_id;
+        if (aliasSource == NULL || !aliasSource->IsHost3dBlob() || !aliasSource->IsCreated() ||
+            !resId || aliasSource->GetId() != resId ||
+            (importAlias && resourceExchange->Size != aliasSource->GetSize()) ||
+            (adoptedShare ? aliasSource->m_IsImport :
+                !aliasSource->m_IsShared || aliasSource->m_AliasSource == NULL) ||
+            !aliasSource->IsOpenInProcess(PsGetCurrentProcess()))
+        {
+            if (aliasSource != NULL)
+                aliasSource->Release();
+            return STATUS_ACCESS_DENIED;
+        }
+    }
 
     switch (resourceExchange->Type) {
         case VIOGPU_RESOURCE_TYPE_3D:
@@ -1239,21 +1267,21 @@ NTSTATUS VioGpuAllocation::DxgkCreateAllocation(VioGpuAdapter *adapter, DXGKARG_
 
     if (allocation == NULL)
     {
+        if (aliasSource != NULL)
+            aliasSource->Release();
         DbgPrint(TRACE_LEVEL_ERROR, ("<--- %s failed to allocate VioGpuAllocation\n", __FUNCTION__));
         return STATUS_NO_MEMORY;
     }
 
+    allocation->m_AliasSource = aliasSource;
     allocationInfo->hAllocation = allocation->ToHandle();
     // The lookup cookie rides after the exchange when the authoring side wrote
     // one; its presence is signalled by the private-data size.  Recording it
     // here is what lets cross-process opens resolve when every handle path
     // misses.
     {
-        UINT selectedSize = (pCreateAllocation->PrivateDriverDataSize > allocationInfo->PrivateDriverDataSize)
-                                ? pCreateAllocation->PrivateDriverDataSize
-                                : allocationInfo->PrivateDriverDataSize;
         ULONGLONG cookie = 0;
-        if (selectedSize >= sizeof(VIOGPU_CREATE_ALLOCATION_EXCHANGE_EX))
+        if (privateDataSize >= sizeof(VIOGPU_CREATE_ALLOCATION_EXCHANGE_EX))
         {
             cookie = ((VIOGPU_CREATE_ALLOCATION_EXCHANGE_EX *)resourceExchange)->LookupCookie;
         }
@@ -1875,6 +1903,16 @@ BOOLEAN VioGpuAllocation::IsOpenOn(VioGpuDevice *pDevice)
     }
     auto lock_guard = LockGuard();
     return Find(pDevice) != nullptr;
+}
+
+BOOLEAN VioGpuAllocation::IsOpenInProcess(PEPROCESS process)
+{
+    PAGED_CODE();
+    auto lock_guard = LockGuard();
+    return m_DeviceAllocations.find([process](VioGpuDeviceAllocation *binding) [[msvc::forceinline]]
+    {
+        return binding->GetDevice()->GetProcess() == process;
+    }) != nullptr;
 }
 
 VioGpuDeviceAllocation *VioGpuAllocation::Open(VioGpuDevice *pDevice)

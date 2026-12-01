@@ -265,7 +265,7 @@ void VioGpuCommand::Run()
         UINT64 value = m_MFenceValue;
         m_MFenceKva = NULL;
         m_MFencePhys = 0;
-        m_pAdapter->MFenceDeferOrWrite(m_FenceId, kva, phys, value);
+        m_pAdapter->MFenceDeferOrWrite(m_NodeOrdinal, m_FenceId, kva, phys, value);
     }
 
     while (m_pCommand < m_pEnd)
@@ -860,10 +860,7 @@ VioGpuCommander::VioGpuCommander(VioGpuAdapter *pAdapter)
     InitializeListHead(&m_StampList);
     m_StampCounter = 0;
     m_StampSecret = 0;
-    m_PreemptHold = FALSE;
-    m_LastDequeuedFenceId = 0;
-    m_DropActive = FALSE;
-    m_DropThroughFenceId = 0;
+    RtlZeroMemory(m_NodeQueue, sizeof(m_NodeQueue));
 }
 
 NTSTATUS VioGpuCommander::Start()
@@ -990,19 +987,24 @@ void VioGpuCommander::ThreadWorkRoutine(void)
             BOOLEAN drop = FALSE;
             KIRQL oldIrql;
             LockQueue(&oldIrql);
-            if (!m_PreemptHold && !IsListEmpty(&m_SubmittedQueue))
+            for (auto *entry = m_SubmittedQueue.Flink; entry != &m_SubmittedQueue; entry = entry->Flink)
             {
-                command = CONTAINING_RECORD(RemoveHeadList(&m_SubmittedQueue), VioGpuCommand, list_entry);
-                if (m_DropActive && (LONG)(command->FenceId() - m_DropThroughFenceId) <= 0)
+                auto *pending = CONTAINING_RECORD(entry, VioGpuCommand, list_entry);
+                auto &state = m_NodeQueue[pending->NodeOrdinal()];
+                if (state.PreemptHold)
                 {
-                    drop = TRUE;
+                    continue;
                 }
-                else
+                RemoveEntryList(entry);
+                command = pending;
+                drop = state.DropActive && (LONG)(command->FenceId() - state.DropThroughFenceId) <= 0;
+                if (!drop)
                 {
                     // Every id dxgkrnl re-owned is behind this one now.
-                    m_DropActive = FALSE;
-                    m_LastDequeuedFenceId = command->FenceId();
+                    state.DropActive = FALSE;
+                    state.LastDequeuedFenceId = command->FenceId();
                 }
+                break;
             }
             UnlockQueue(oldIrql);
             if (command == NULL)
@@ -1052,23 +1054,24 @@ PAGED_CODE_SEG_END
 /* Both entered at DISPATCH_LEVEL, so neither may be pageable:
  * PreemptHold from DxgkDdiPreemptCommand (documented DISPATCH_LEVEL),
  * PreemptRelease from ReportDmaCompleted inside the response DPC. */
-void VioGpuCommander::PreemptHold(UINT *lastDequeued)
+void VioGpuCommander::PreemptHold(UINT node, UINT *lastDequeued)
 {
     KIRQL oldIrql;
     LockQueue(&oldIrql);
-    m_PreemptHold = TRUE;
-    *lastDequeued = m_LastDequeuedFenceId;
+    m_NodeQueue[node].PreemptHold = TRUE;
+    *lastDequeued = m_NodeQueue[node].LastDequeuedFenceId;
     UnlockQueue(oldIrql);
 }
 
-void VioGpuCommander::PreemptRelease(UINT dropThrough)
+void VioGpuCommander::PreemptRelease(UINT node, UINT dropThrough)
 {
     KIRQL oldIrql;
     LockQueue(&oldIrql);
-    m_PreemptHold = FALSE;
+    auto &state = m_NodeQueue[node];
+    state.PreemptHold = FALSE;
     // 0 is never a submission id: it means "resume, drop nothing".
-    m_DropActive = dropThrough != 0;
-    m_DropThroughFenceId = dropThrough;
+    state.DropActive = dropThrough != 0;
+    state.DropThroughFenceId = dropThrough;
     UnlockQueue(oldIrql);
     KeSetEvent(&m_QueueEvent, IO_NO_INCREMENT, FALSE);
 }
@@ -1186,7 +1189,8 @@ NTSTATUS VioGpuCommander::SubmitCommand(const DXGKARG_SUBMITCOMMAND *pSubmitComm
     }
 
     cmd->PrepareSubmit(pSubmitCommand);
-    InterlockedExchange(&m_pAdapter->m_LastSubmittedFenceId, pSubmitCommand->SubmissionFenceId);
+    InterlockedExchange(&m_pAdapter->m_FenceNodes[pSubmitCommand->NodeOrdinal].LastSubmittedFenceId,
+                        pSubmitCommand->SubmissionFenceId);
     QueueSubmitted(cmd);
 
     DbgPrint(TRACE_LEVEL_VERBOSE, ("<--- %s\n", __FUNCTION__));
@@ -1235,7 +1239,8 @@ NTSTATUS VioGpuCommander::SubmitCommandVirtual(const DXGKARG_SUBMITCOMMANDVIRTUA
     }
 
     cmd->PrepareSubmitVirtual(pSubmitCommand);
-    InterlockedExchange(&m_pAdapter->m_LastSubmittedFenceId, pSubmitCommand->SubmissionFenceId);
+    InterlockedExchange(&m_pAdapter->m_FenceNodes[pSubmitCommand->NodeOrdinal].LastSubmittedFenceId,
+                        pSubmitCommand->SubmissionFenceId);
     QueueSubmitted(cmd);
 
     DbgPrint(TRACE_LEVEL_VERBOSE, ("<--- %s\n", __FUNCTION__));

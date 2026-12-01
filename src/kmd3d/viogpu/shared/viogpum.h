@@ -533,6 +533,13 @@ typedef struct _VIOGPU_CREATE_ALLOCATION_EXCHANGE_EX
     VIOGPU_CREATE_ALLOCATION_EXCHANGE Base;
     ULONGLONG LookupCookie; // nonzero => recorded in the adapter cookie map
 } VIOGPU_CREATE_ALLOCATION_EXCHANGE_EX;
+
+/* The source allocation must already be open in the caller's process. */
+typedef struct _VIOGPU_CREATE_ALLOCATION_ALIAS
+{
+    VIOGPU_CREATE_ALLOCATION_EXCHANGE_EX Base;
+    ULONGLONG SourceCookie;
+} VIOGPU_CREATE_ALLOCATION_ALIAS;
 #pragma pack()
 
 // Cross-process lookup key for TYPE_SHARED allocations (KMD-internal): the
