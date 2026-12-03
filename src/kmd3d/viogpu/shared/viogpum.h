@@ -103,7 +103,8 @@ typedef struct _VIOGPU_ADAPTERINFO
         UINT Supports3d : 1;
         UINT HasShmem : 1;
         UINT Wddm2 : 1;    // KMD uses GpuMmu: blob map/unmap takes the BY_ID wire
-        UINT Reserved : 29;
+        UINT SharedBarViews : 1;
+        UINT Reserved : 28;
     } Flags;
     ULONGLONG SupportedCapsetIDs;
     LUID AdapterLuid;
@@ -119,6 +120,9 @@ typedef struct _VIOGPU_ADAPTERINFO
 #define VIOGPU_RES_BUSY              0x101
 #define VIOGPU_SHMEM_INFO            0x102
 #define VIOGPU_RES_RELEASE_WINDOW    0x103
+#define VIOGPU_RES_QUERY_INFO         0x104
+#define VIOGPU_RES_ACQUIRE_VIEW       0x105
+#define VIOGPU_RES_RELEASE_VIEW       0x106
 
 #define VIOGPU_CTX_INIT              0x200
 
@@ -554,6 +558,13 @@ typedef struct _VIOGPU_CREATE_ALLOCATION_ALIAS
     VIOGPU_CREATE_ALLOCATION_EXCHANGE_EX Base;
     ULONGLONG SourceCookie;
 } VIOGPU_CREATE_ALLOCATION_ALIAS;
+
+#define VIOGPU_ALLOCATION_FLAG_KMD_CPU_MAP 0x0001
+typedef struct _VIOGPU_CREATE_ALLOCATION_EXCHANGE_FLAGS
+{
+    VIOGPU_CREATE_ALLOCATION_EXCHANGE_EX Base;
+    ULONG Flags;
+} VIOGPU_CREATE_ALLOCATION_EXCHANGE_FLAGS;
 #pragma pack()
 
 // Cross-process lookup key for TYPE_SHARED allocations (KMD-internal): the

@@ -688,6 +688,7 @@ NTSTATUS VioGpuAdapter::StartDevice(_In_ DXGK_START_INFO *pDxgkStartInfo,
 NTSTATUS VioGpuAdapter::StopDevice(VOID)
 {
     PAGED_CODE();
+    InvalidateBarViews();
     commander.Stop();
 
     m_Flags.DriverStarted = FALSE;
@@ -1027,6 +1028,7 @@ NTSTATUS VioGpuAdapter::QueryAdapterInfo(_In_ CONST DXGKARG_QUERYADAPTERINFO *pQ
                 // from this.  Always set, but it stays a flag because the
                 // struct is UMD-facing ABI.
                 info->Flags.Wddm2 = 1;
+                info->Flags.SharedBarViews = 1;
                 info->Flags.Reserved = 0;
                 info->SupportedCapsetIDs = m_supportedCapsetIDs;
                 info->AdapterLuid = m_AdapterLuid;
@@ -1576,6 +1578,8 @@ NTSTATUS VioGpuAdapter::Escape(_In_ CONST DXGKARG_ESCAPE *pEscape)
                 break;
             }
         case VIOGPU_RES_INFO:
+        case VIOGPU_RES_QUERY_INFO:
+        case VIOGPU_RES_ACQUIRE_VIEW:
             {
                 size = sizeof(VIOGPU_RES_INFO_REQ);
                 if (pVioGpuEscape->DataLength < size)
@@ -1617,7 +1621,10 @@ NTSTATUS VioGpuAdapter::Escape(_In_ CONST DXGKARG_ESCAPE *pEscape)
                     return STATUS_ACCESS_DENIED;
                 }
 
-                status = allocation->EscapeResourceInfo(&pVioGpuEscape->ResourceInfo, pResDevice);
+                using Mode = VioGpuAllocation::BarViewMode;
+                const auto mode = pVioGpuEscape->Type == VIOGPU_RES_QUERY_INFO ? Mode::Query :
+                                  pVioGpuEscape->Type == VIOGPU_RES_ACQUIRE_VIEW ? Mode::Acquire : Mode::Legacy;
+                status = allocation->EscapeResourceInfo(&pVioGpuEscape->ResourceInfo, pResDevice, mode);
                 allocation->Release();
                 break;
             }
@@ -1668,6 +1675,7 @@ NTSTATUS VioGpuAdapter::Escape(_In_ CONST DXGKARG_ESCAPE *pEscape)
                 break;
             }
         case VIOGPU_RES_RELEASE_WINDOW:
+        case VIOGPU_RES_RELEASE_VIEW:
             {
                 size = sizeof(VIOGPU_RES_RELEASE_REQ);
                 if (pVioGpuEscape->DataLength < size)
@@ -1699,7 +1707,9 @@ NTSTATUS VioGpuAdapter::Escape(_In_ CONST DXGKARG_ESCAPE *pEscape)
                     allocation->Release();
                     return STATUS_ACCESS_DENIED;
                 }
-                status = allocation->EscapeReleaseWindow(pRelDevice);
+                status = pVioGpuEscape->Type == VIOGPU_RES_RELEASE_VIEW
+                    ? allocation->EscapeReleaseView()
+                    : allocation->EscapeReleaseWindow(pRelDevice);
                 allocation->Release();
                 break;
             }
@@ -2846,6 +2856,7 @@ VOID VioGpuAdapter::DpcRoutine(VOID)
 
 VOID VioGpuAdapter::ResetDevice(VOID)
 {
+    InvalidateBarViews();
     DbgPrint(TRACE_LEVEL_VERBOSE, ("<---> %s\n", __FUNCTION__));
     // PnP fault / surprise-removal recovery path. StopDevice +
     // VioGpuAdapterClose handle the full teardown and reinit; this
@@ -3225,6 +3236,7 @@ NTSTATUS VioGpuAdapter::VioGpuAdapterInit()
     {
         virtio_device_ready(&m_VioDev);
         SetHardwareInit(TRUE);
+        ResumeBarViews();
     }
     else
     {
@@ -3240,6 +3252,7 @@ NTSTATUS VioGpuAdapter::VioGpuAdapterInit()
 void VioGpuAdapter::VioGpuAdapterClose()
 {
     PAGED_CODE();
+    InvalidateBarViews();
     DbgPrint(TRACE_LEVEL_FATAL, ("---> %s\n", __FUNCTION__));
 
     if (IsHardwareInit())

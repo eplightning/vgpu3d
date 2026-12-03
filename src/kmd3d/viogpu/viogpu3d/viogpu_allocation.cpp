@@ -410,16 +410,8 @@ VioGpuAllocation::~VioGpuAllocation(void)
     // mapping in that process.  A shared blob is legitimately RES_INFO'd
     // from several still-live processes (e.g. DWM), so this cannot assume
     // only the current process holds a mapping.
-    // An adapter stop (driver update, disable, TDR recovery) destroys every
-    // allocation from a System worker while the processes that map them keep
-    // running.  Their threads can still touch the views, so keep each range
-    // reserved (no access) after unmapping it: otherwise the next allocation
-    // in that process (its heap, the device it recreates) can land there and
-    // be silently corrupted by a stale write.  The Venus UMD catches the
-    // fault on the reservation, commits zeroed pages there and reports the
-    // device as lost.  Normal destroys run on the owning app's (or DWM's)
-    // threads and free the range as before.
-    const BOOLEAN teardown = IoThreadToProcess(PsGetCurrentThread()) == PsInitialSystemProcess;
+    // VidMm can destroy allocations before the adapter stop callback. An
+    // outstanding view reference means user mode has not released the address.
     for (KmdShmemMapping *m = m_KmdShmem.Maps; m != NULL;)
     {
         KmdShmemMapping *next = m->Next;
@@ -435,7 +427,7 @@ VioGpuAllocation::~VioGpuAllocation(void)
                     KeStackAttachProcess(m->Process, &apc);
                 }
                 MmUnmapLockedPages(m->UserVa, m->Mdl);
-                if (teardown)
+                if (m->References != 0 || m->Epoch != m_adapter->BarViewEpoch())
                 {
                     PVOID base = m->UserVa;
                     SIZE_T size = MmGetMdlByteCount(m->Mdl);
@@ -1534,7 +1526,16 @@ NTSTATUS VioGpuAllocation::DxgkCreateAllocation(VioGpuAdapter *adapter, DXGKARG_
                 // these host-backed BAR blobs are effectively pinned.
                 allocationInfo->PreferredSegment.SegmentId0 = 2;
                 allocationInfo->PreferredSegment.Direction0 = 0;
-                allocationInfo->Flags.CpuVisible = !!(resourceExchange->OptionsBlob.blob_flags & VIOGPU_BLOB_FLAG_USE_MAPPABLE);
+                // The KMD maps these BAR blobs directly. VidMm cannot mark
+                // a shareable allocation CPU-visible in a non-aperture segment.
+                const auto &blob = resourceExchange->OptionsBlob;
+                const bool kmdCpuMap = privateDataSize >= sizeof(VIOGPU_CREATE_ALLOCATION_EXCHANGE_FLAGS) &&
+                    blob.blob_mem == VIOGPU_BLOB_MEM_HOST3D && blob.blob_id != 0 &&
+                    (blob.blob_flags == VIOGPU_BLOB_FLAG_USE_MAPPABLE ||
+                     blob.blob_flags == (VIOGPU_BLOB_FLAG_USE_MAPPABLE | VIOGPU_BLOB_FLAG_USE_SHAREABLE)) &&
+                    (reinterpret_cast<const VIOGPU_CREATE_ALLOCATION_EXCHANGE_FLAGS *>(resourceExchange)->Flags &
+                     VIOGPU_ALLOCATION_FLAG_KMD_CPU_MAP) != 0;
+                allocationInfo->Flags.CpuVisible = !kmdCpuMap && (blob.blob_flags & VIOGPU_BLOB_FLAG_USE_MAPPABLE);
                 // AccessedPhysically + ExplicitResidencyNotification were both
                 // rejected by the video memory manager here (STATUS_INVALID_-
                 // PARAMETER on D3DKMTCreateAllocation, observed on the Neptune
@@ -1762,7 +1763,8 @@ NTSTATUS VioGpuAllocation::UnmapApertureSegment(DXGKARG_BUILDPAGINGBUFFER *pBuil
     return STATUS_SUCCESS;
 }
 
-NTSTATUS VioGpuAllocation::EscapeResourceInfo(VIOGPU_RES_INFO_REQ *resInfo, VioGpuDevice *pMapDevice)
+NTSTATUS VioGpuAllocation::EscapeResourceInfo(VIOGPU_RES_INFO_REQ *resInfo,
+                                               VioGpuDevice *pMapDevice, BarViewMode mode)
 {
     PAGED_CODE();
     DbgPrint(TRACE_LEVEL_VERBOSE, ("<---> %s res_id=%d isBlob=%d\n", __FUNCTION__, m_Id, m_IsBlob));
@@ -1775,8 +1777,16 @@ NTSTATUS VioGpuAllocation::EscapeResourceInfo(VIOGPU_RES_INFO_REQ *resInfo, VioG
     // the calling process, and return the VA -- the UMD uses it instead
     // of D3DKMTLock.  The escape runs in-process, so the user mapping
     // lands in the right address space.
-    if (m_IsBlob && IsMappable())
+    const bool acquire = mode == BarViewMode::Acquire;
+    const bool mappable = IsMappable();
+    if (acquire && (!mappable || !pMapDevice))
+        return STATUS_INVALID_PARAMETER;
+
+    if (mode != BarViewMode::Query && mappable)
     {
+        const LONG epoch = m_adapter->BarViewEpoch();
+        if (m_adapter->BarViewsBlocked())
+            return STATUS_DEVICE_NOT_READY;
         if (!m_KmdShmem.Placed)
         {
             ULONGLONG off = m_adapter->ShmemAlloc((SIZE_T)m_Size);
@@ -1795,13 +1805,21 @@ NTSTATUS VioGpuAllocation::EscapeResourceInfo(VIOGPU_RES_INFO_REQ *resInfo, VioG
         // process came second into the D3DKMTLock fallback, which under GpuMmu
         // hands out staging pages and corrupts data silently.
         PVOID userVa = NULL;
+        KmdShmemMapping *view = NULL;
         if (m_KmdShmem.Placed)
         {
+            if (acquire && !m_Blob.Mapped && !MapBlobSyncLocked(pMapDevice))
+            {
+                return STATUS_DEVICE_NOT_READY;
+            }
             PEPROCESS self = PsGetCurrentProcess();
             for (KmdShmemMapping *m = m_KmdShmem.Maps; m != NULL; m = m->Next)
             {
                 if (m->Process == self)
                 {
+                    if (m->Epoch != epoch)
+                        return STATUS_DEVICE_NOT_READY;
+                    view = m;
                     userVa = m->UserVa;
                     break;
                 }
@@ -1855,6 +1873,8 @@ NTSTATUS VioGpuAllocation::EscapeResourceInfo(VIOGPU_RES_INFO_REQ *resInfo, VioG
                         node->Process = self;
                         node->Mdl = mdl;
                         node->UserVa = userVa;
+                        node->Epoch = epoch;
+                        view = node;
                         node->Next = m_KmdShmem.Maps;
                         m_KmdShmem.Maps = node;
                     }
@@ -1875,6 +1895,9 @@ NTSTATUS VioGpuAllocation::EscapeResourceInfo(VIOGPU_RES_INFO_REQ *resInfo, VioG
         }
         if (userVa == NULL)
         {
+            if (m_KmdShmem.Placed)
+            {
+            }
             // Without a mapping the UMD would fall back to D3DKMTLock,
             // which under GpuMmu hands out staging pages -- reads and
             // writes silently land in the wrong memory.  Fail loudly.
@@ -1884,6 +1907,16 @@ NTSTATUS VioGpuAllocation::EscapeResourceInfo(VIOGPU_RES_INFO_REQ *resInfo, VioG
             return STATUS_INSUFFICIENT_RESOURCES;
         }
         resInfo->UserVa = (ULONGLONG)(ULONG_PTR)userVa;
+        if (acquire)
+        {
+            if (view->References == MAXULONG)
+                return STATUS_INSUFFICIENT_RESOURCES;
+            ++view->References;
+        }
+        else
+        {
+            view->Legacy = TRUE;
+        }
 
         // The window is placed and mapped into this process, but it is only
         // backed once the host has mapped the blob's memory behind it.  Do
@@ -1928,6 +1961,29 @@ NTSTATUS VioGpuAllocation::EscapeResourceInfo(VIOGPU_RES_INFO_REQ *resInfo, VioG
     return STATUS_SUCCESS;
 }
 
+NTSTATUS VioGpuAllocation::EscapeReleaseView()
+{
+    PAGED_CODE();
+    auto lock_guard = LockGuard();
+    PEPROCESS self = PsGetCurrentProcess();
+    KmdShmemMapping **link = &m_KmdShmem.Maps;
+    while (*link && (*link)->Process != self)
+        link = &(*link)->Next;
+    KmdShmemMapping *view = *link;
+    if (!view || !view->References)
+        return STATUS_INVALID_PARAMETER;
+
+    if (--view->References == 0 && !view->Legacy)
+    {
+        *link = view->Next;
+        MmUnmapLockedPages(view->UserVa, view->Mdl);
+        IoFreeMdl(view->Mdl);
+        ObDereferenceObject(view->Process);
+        ExFreePoolWithTag(view, VIOGPUTAG);
+    }
+    return STATUS_SUCCESS;
+}
+
 // Release the KMD-owned BAR window of a live mappable blob: the reverse of
 // the placement EscapeResourceInfo performs, with the blob and its host
 // memory untouched.  Ordering mirrors the destructor: user VAs come down
@@ -1961,7 +2017,7 @@ NTSTATUS VioGpuAllocation::EscapeReleaseWindow(VioGpuDevice *pDevice)
     PEPROCESS self = PsGetCurrentProcess();
     for (KmdShmemMapping *m = m_KmdShmem.Maps; m != NULL; m = m->Next)
     {
-        if (m->Process != self && PsGetProcessExitStatus(m->Process) == STATUS_PENDING)
+        if (m->References || (m->Process != self && PsGetProcessExitStatus(m->Process) == STATUS_PENDING))
         {
             DbgPrint(TRACE_LEVEL_WARNING,
                      ("%s res_id=%d window busy in another process\n", __FUNCTION__, m_Id));

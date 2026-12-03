@@ -1780,9 +1780,9 @@ NTSTATUS
 APIENTRY
 VioGpu3DDdiRestartFromTimeout(_In_ CONST HANDLE hAdapter)
 {
-    UNREFERENCED_PARAMETER(hAdapter);
-    DbgPrint(TRACE_LEVEL_ERROR, ("<---> %s UNSUPPORTED PREEMPTION FUNCTION\n", __FUNCTION__));
-
+    auto *adapter = VioGpuAdapter::FromHandle(hAdapter);
+    if (adapter)
+        adapter->ResumeBarViews();
     return STATUS_SUCCESS;
 };
 
@@ -1939,6 +1939,7 @@ VioGpu3DDdiResetFromTimeout(_In_ CONST HANDLE hAdapter)
 
     if (adapter)
     {
+        adapter->InvalidateBarViews();
         // Sync the fence bookkeeping up to the last submission.  Without this
         // the watermark stays stuck below it after the timeout -- dxgkrnl's
         // post-reset accounting never balances and the node cannot restart.

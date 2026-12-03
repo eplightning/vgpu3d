@@ -249,6 +249,27 @@ class VioGpuAdapter final : public HandleBase<"VIOGADAP"_M, VioGpuAdapter>, IVio
                          _Out_ ULONG *pNumberOfViews,
                          _Out_ ULONG *pNumberOfChildren);
     NTSTATUS StopDevice(VOID);
+
+    void InvalidateBarViews()
+    {
+        if (!InterlockedExchange(&m_BarViewsBlocked, 1))
+            InterlockedIncrement(&m_BarViewEpoch);
+    }
+
+    void ResumeBarViews()
+    {
+        InterlockedExchange(&m_BarViewsBlocked, 0);
+    }
+
+    bool BarViewsBlocked()
+    {
+        return InterlockedCompareExchange(&m_BarViewsBlocked, 0, 0) != 0;
+    }
+
+    LONG BarViewEpoch()
+    {
+        return InterlockedCompareExchange(&m_BarViewEpoch, 0, 0);
+    }
     VOID ResetDevice(VOID);
     NTSTATUS DispatchIoRequest(_In_ ULONG VidPnSourceId, _In_ VIDEO_REQUEST_PACKET *pVideoRequestPacket);
     NTSTATUS SetPowerState(_In_ ULONG HardwareUid,
@@ -892,6 +913,9 @@ class VioGpuAdapter final : public HandleBase<"VIOGADAP"_M, VioGpuAdapter>, IVio
     }
 
     NTSTATUS VioGpuAdapterInit();
+    // A deferred final release can run after the adapter has resumed.
+    volatile LONG m_BarViewEpoch = 0;
+    volatile LONG m_BarViewsBlocked = 0;
     void VioGpuAdapterClose(void);
     NTSTATUS VirtIoDeviceInit(void);
     BOOLEAN AckFeature(UINT64 Feature);

@@ -213,7 +213,9 @@ class VioGpuAllocation final : public HandleBase<"VIOGALLO"_M, VioGpuAllocation>
     // on that device's context -- the placement is only usable once the host has
     // mapped memory behind the BAR window.  The blt-present path passes NULL: it
     // reads the descriptor and must not establish a mapping of its own.
-    NTSTATUS EscapeResourceInfo(VIOGPU_RES_INFO_REQ *resInfo, VioGpuDevice *pMapDevice);
+    enum class BarViewMode { Query, Legacy, Acquire };
+    NTSTATUS EscapeResourceInfo(VIOGPU_RES_INFO_REQ *resInfo, VioGpuDevice *pMapDevice, BarViewMode mode);
+    NTSTATUS EscapeReleaseView();
     NTSTATUS EscapeReleaseWindow(VioGpuDevice *pDevice);
 
     VOID CreateBlob(UINT ctx_id);
@@ -320,6 +322,9 @@ class VioGpuAllocation final : public HandleBase<"VIOGALLO"_M, VioGpuAllocation>
         PEPROCESS Process; // referenced (identity must outlive the entry)
         PMDL Mdl;
         PVOID UserVa;
+        LONG Epoch;
+        ULONG References;
+        BOOLEAN Legacy;
     };
     struct
     {
