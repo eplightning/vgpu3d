@@ -414,6 +414,7 @@ void VioGpuCommand::Run()
                     ULONGLONG token;
                     RtlCopyMemory(&token, cmdBody, sizeof(token));
                     AddPending();
+                    m_pCommander->ParkTerminalWait(this);
                     m_pAdapter->GateConsume(token, VioGpuCommand::QueueRunningCb, this, m_FenceId);
                     return;
                 }
@@ -442,6 +443,7 @@ void VioGpuCommand::Run()
                     ULONGLONG token;
                     RtlCopyMemory(&token, cmdBody, sizeof(token));
                     AddPending();
+                    m_pCommander->ParkTerminalWait(this);
                     m_pAdapter->PresentWaitConsume(token, VioGpuCommand::QueueRunningCb, this, m_FenceId);
                     return;
                 }
@@ -657,6 +659,14 @@ void VioGpuCommand::Run()
                     AddPending();
                     if (m_pAdapter->BltCopyOrDefer(src, dst, m_BltShadow, &body, VioGpuCommand::QueueRunningCb, this))
                     {
+                        if (g_VioGpuParkBltCopies)
+                        {
+                            m_pCommander->ParkTerminalWait(this);
+                            if (m_ParkedForCompletion)
+                            {
+                                m_pAdapter->RecordBltParked();
+                            }
+                        }
                         return;
                     }
                     DropPending();
@@ -684,7 +694,7 @@ end:
     // (NullRendering, empty bodies) have no DPC callback and retire here.
     NotifyCompletion();
 
-    m_pCommander->CommandFinished();
+    m_pCommander->CommandFinished(this);
 
     delete this;
 }
@@ -851,6 +861,7 @@ VioGpuCommander::VioGpuCommander(VioGpuAdapter *pAdapter)
     KeInitializeSpinLock(&m_Lock);
 
     m_running = 0;
+    m_parked = 0;
     KeInitializeSpinLock(&m_StampLock);
     InitializeListHead(&m_StampList);
     m_StampCounter = 0;
@@ -903,7 +914,7 @@ NTSTATUS VioGpuCommander::Start()
                   __FUNCTION__,
                   status));
         m_pWorkThread = NULL;
-        m_bStopWorkThread = TRUE;
+        InterlockedExchange(&m_bStopWorkThread, TRUE);
         KeSetEvent(&m_QueueEvent, IO_NO_INCREMENT, FALSE);
         VioGpuDbgBreak();
         return status;
@@ -918,9 +929,11 @@ void VioGpuCommander::Stop()
     DbgPrint(TRACE_LEVEL_VERBOSE, ("<---> %s\n", __FUNCTION__));
 
     LARGE_INTEGER timeout = {0};
-    timeout.QuadPart = Int32x32To64(1000, -10000);
+    // The opt-in path drains parked consumers on the worker. Their expiry
+    // DPC runs until the adapter is destroyed.
+    timeout.QuadPart = Int32x32To64(g_VioGpuParkTerminalWaits ? 3000 : 1000, -10000);
 
-    m_bStopWorkThread = TRUE;
+    InterlockedExchange(&m_bStopWorkThread, TRUE);
     KeSetEvent(&m_QueueEvent, IO_NO_INCREMENT, FALSE);
 
     // Idempotent: Stop runs both from the StartDevice error path and from
@@ -970,13 +983,13 @@ void VioGpuCommander::ThreadWorkRoutine(void)
     {
         KeWaitForSingleObject(&m_QueueEvent, Executive, KernelMode, FALSE, NULL);
 
-        if (m_bStopWorkThread)
+        if (m_bStopWorkThread && !m_parked)
         {
             PsTerminateSystemThread(STATUS_SUCCESS);
             break;
         }
 
-        while (m_running < VIOGPU_MAX_RUNNING)
+        while (!m_bStopWorkThread && m_running < VIOGPU_MAX_RUNNING)
         {
             VioGpuCommand *command = NULL;
             BOOLEAN drop = FALSE;
@@ -986,7 +999,7 @@ void VioGpuCommander::ThreadWorkRoutine(void)
             {
                 auto *pending = CONTAINING_RECORD(entry, VioGpuCommand, list_entry);
                 auto &state = m_NodeQueue[pending->NodeOrdinal()];
-                if (state.PreemptHold)
+                if (state.PreemptHold || state.Parked)
                 {
                     continue;
                 }
@@ -1018,7 +1031,7 @@ void VioGpuCommander::ThreadWorkRoutine(void)
         DbgPrint(TRACE_LEVEL_VERBOSE, ("%s Running command\n", __FUNCTION__));
         while (true)
         {
-            VioGpuCommand *command = DequeueRunning();
+            VioGpuCommand *command = DequeueRunning(m_bStopWorkThread != FALSE);
             if (command == NULL)
             {
                 break;
@@ -1032,12 +1045,41 @@ void VioGpuCommander::ThreadWorkRoutine(void)
 
 PAGED_CODE_SEG_BEGIN
 
-void VioGpuCommander::CommandFinished()
+void VioGpuCommander::ParkTerminalWait(VioGpuCommand *command)
 {
     PAGED_CODE();
-    DbgPrint(TRACE_LEVEL_VERBOSE, ("<---> %s", __FUNCTION__));
+    if (!g_VioGpuParkTerminalWaits || command->m_pCommand != command->m_pEnd ||
+        command->m_pendingCallbacks != 1)
+    {
+        return;
+    }
 
-    m_running--;
+    // A terminal wait has no body left to execute. Keep its own node
+    // blocked so later work cannot pass the wait or overrun the completion
+    // window. The other node can use the execution slot while it waits.
+    auto &node = m_NodeQueue[command->NodeOrdinal()];
+    ASSERT(!node.Parked && m_running);
+    node.Parked = TRUE;
+    command->m_ParkedForCompletion = TRUE;
+    ++m_parked;
+    --m_running;
+    KeSetEvent(&m_QueueEvent, IO_NO_INCREMENT, FALSE);
+}
+
+void VioGpuCommander::CommandFinished(VioGpuCommand *command)
+{
+    PAGED_CODE();
+    if (command->m_ParkedForCompletion)
+    {
+        ASSERT(m_parked);
+        m_NodeQueue[command->NodeOrdinal()].Parked = FALSE;
+        --m_parked;
+    }
+    else
+    {
+        ASSERT(m_running);
+        --m_running;
+    }
     KeSetEvent(&m_QueueEvent, IO_NO_INCREMENT, FALSE);
 }
 
@@ -1392,21 +1434,23 @@ _IRQL_requires_(DISPATCH_LEVEL) _IRQL_restores_global_(OldIrql, Irql) void VioGp
     DbgPrint(TRACE_LEVEL_VERBOSE, ("<--- %s\n", __FUNCTION__));
 }
 
-VioGpuCommand *VioGpuCommander::DequeueRunning()
+VioGpuCommand *VioGpuCommander::DequeueRunning(bool parkedOnly)
 {
     KIRQL oldIrql;
     LockQueue(&oldIrql);
-    PLIST_ENTRY result = NULL;
-    if (!IsListEmpty(&m_RunningQueue))
+    VioGpuCommand *result = NULL;
+    for (auto *entry = m_RunningQueue.Flink; entry != &m_RunningQueue; entry = entry->Flink)
     {
-        result = RemoveHeadList(&m_RunningQueue);
+        auto *command = CONTAINING_RECORD(entry, VioGpuCommand, list_entry);
+        if (!parkedOnly || command->m_ParkedForCompletion)
+        {
+            RemoveEntryList(entry);
+            result = command;
+            break;
+        }
     }
     UnlockQueue(oldIrql);
-    if (!result)
-    {
-        return NULL;
-    }
-    return CONTAINING_RECORD(result, VioGpuCommand, list_entry);
+    return result;
 }
 
 void VioGpuCommander::QueueRunning(VioGpuCommand *cmd)

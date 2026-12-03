@@ -59,6 +59,7 @@ typedef struct virtio_gpu_vbuffer
 
     void (*complete_cb)(void *ctx, void *data_buf, void *resp_buf);
     void *complete_ctx;
+    LONGLONG *publish_qpc;
 
     bool auto_release;
     /* Interlocked once-guard for complete_cb: both the response DPC and
@@ -317,7 +318,7 @@ class CtrlQueue : public VioGpuQueue
     // complete_cb will never fire; the caller owns any drop/cleanup.
     // kick=FALSE defers the virtqueue notify (see QueueBuffer); the caller
     // owns issuing a later kick.
-    BOOLEAN SubmitCommand(void *cmdbuf, ULONG size, ULONG ctx_id, BOOL has_ring, ULONG ring_idx, void (*complete_cb)(void *, void *, void *), void *complete_ctx, BOOLEAN kick = TRUE);
+    BOOLEAN SubmitCommand(void *cmdbuf, ULONG size, ULONG ctx_id, BOOL has_ring, ULONG ring_idx, void (*complete_cb)(void *, void *, void *), void *complete_ctx, BOOLEAN kick = TRUE, LONGLONG *publishQpc = NULL);
     BOOLEAN TransferHostCmd(bool to_host,
                             ULONG ctx_id,
                             BOOL has_ring,

@@ -166,17 +166,33 @@ diff --git a/src/virtio/neptune/triton/triton12.h b/src/virtio/neptune/triton/tr
  } TRITON12_RESOURCE, *PTRITON12_RESOURCE;
  
  typedef struct TRITON12_QUERYHEAP
-@@ -207,6 +237,9 @@
+@@ -207,6 +237,10 @@
  typedef struct TRITON12_QUEUE
  {
      ID3D12CommandQueue          *pQueue;
 +#ifdef VGPU_DXVK_INPROC
 +    struct vgpu_blt_frame *failedBlts;
++    struct vgpu_scheduler_wait *SchedulerWait;
 +#endif
      PTRITON12_DEVICE             pDev;
      /* Per-queue kernel context (pfnCreateContextVirtualCb): the runtime
       * binds it to hRTCommandQueue and performs its kernel-side fence
-@@ -327,7 +360,7 @@
+@@ -298,6 +332,14 @@
+     return hr;
+ }
+ 
++#ifdef VGPU_DXVK_INPROC
++void vgpuSchedulerWaitInit(PTRITON12_QUEUE q);
++void vgpuSchedulerWaitDestroy(PTRITON12_QUEUE q);
++BOOL vgpuSchedulerWaitSubmit(PTRITON12_QUEUE q, UINT64 value);
++BOOL vgpuSchedulerWaitPresentBoundary(PTRITON12_QUEUE q);
++void vgpuSchedulerWaitNativeComplete(PTRITON12_QUEUE q, UINT64 completed);
++#endif
++
+ typedef struct TRITON12_ALLOCATOR
+ {
+     ID3D12CommandAllocator      *pAlloc;
+@@ -327,7 +369,7 @@
       * recording entries do not QueryInterface per call.  IfaceTried marks
       * an index as resolved, NULL included.  A list records on one thread
       * at a time, so no lock. */
@@ -185,12 +201,13 @@ diff --git a/src/virtio/neptune/triton/triton12.h b/src/virtio/neptune/triton/tr
      UINT                         IfaceTried;
      PTRITON12_DEVICE             pDev;
      /* Recording-thread stamp, kept only under
-@@ -342,7 +375,24 @@
+@@ -342,7 +384,25 @@
       * list). */
      UINT                         ApiType;
      BOOL                         AwaitingReset;
 +#ifdef VGPU_DXVK_INPROC
 +    struct vgpu_blt_frame *blts;
++    BOOL                         HasPresentCopy;
 +#endif
  } TRITON12_LIST, *PTRITON12_LIST;
 +
@@ -1513,7 +1530,7 @@ diff --git a/src/virtio/neptune/triton/tritonList12.c b/src/virtio/neptune/trito
  }
  
  static VOID APIENTRY
-@@ -370,10 +451,14 @@
+@@ -370,10 +451,16 @@
          return;
      l->RecordTid = GetCurrentThreadId();
      l->AwaitingReset = FALSE;
@@ -1523,13 +1540,15 @@ diff --git a/src/virtio/neptune/triton/tritonList12.c b/src/virtio/neptune/trito
      if (FAILED(hr))
          t12ListError(l, "ResetCommandList(0040)", hr);
 +#ifdef VGPU_DXVK_INPROC
-+    else
++    else {
 +        vgpuDiscardBlts(l);
++        l->HasPresentCopy = FALSE;
++    }
 +#endif
  }
  
  static VOID APIENTRY
-@@ -389,8 +474,11 @@
+@@ -389,8 +476,11 @@
          l->pIface[i] = NULL;
      }
      l->IfaceTried = 0;
@@ -1542,7 +1561,7 @@ diff --git a/src/virtio/neptune/triton/tritonList12.c b/src/virtio/neptune/trito
          l->pList = NULL;
      }
  }
-@@ -414,7 +502,7 @@
+@@ -414,7 +504,7 @@
          return;
      }
      t12ListStampTid(l);
@@ -1551,7 +1570,7 @@ diff --git a/src/virtio/neptune/triton/tritonList12.c b/src/virtio/neptune/trito
      TR_LOG_HOT("12.CloseCommandList -> 0x%08lx", (unsigned long)hr);
      if (FAILED(hr))
          t12ListError(l, "CloseCommandList", hr);
-@@ -430,10 +518,14 @@
+@@ -430,10 +520,14 @@
      if (!l || !l->pList || !a || !a->pAlloc)
          return;
      l->RecordTid = GetCurrentThreadId();
@@ -1567,7 +1586,7 @@ diff --git a/src/virtio/neptune/triton/tritonList12.c b/src/virtio/neptune/trito
  }
  
  static VOID APIENTRY
-@@ -500,7 +592,7 @@
+@@ -500,7 +594,7 @@
      UINT n = 0;
      for (UINT i = 0; i < Count; i++) {
          if (n == ARRAYSIZE(bar)) {
@@ -1576,7 +1595,7 @@ diff --git a/src/virtio/neptune/triton/tritonList12.c b/src/virtio/neptune/trito
              n = 0;
          }
          const D3D12DDIARG_RESOURCE_BARRIER_0022 *b = &pBarriers[i];
-@@ -565,7 +657,7 @@
+@@ -565,7 +659,7 @@
          }
      }
      if (n)
@@ -1585,7 +1604,7 @@ diff --git a/src/virtio/neptune/triton/tritonList12.c b/src/virtio/neptune/trito
  }
  
  /* ---------- command signatures (ExecuteIndirect) ----------
-@@ -1245,8 +1337,10 @@
+@@ -1245,8 +1339,10 @@
      PTRITON12_LIST l = t12List(hList);
      PTRITON12_QUERYHEAP q = (PTRITON12_QUERYHEAP)hHeap.pDrvPrivate;
      if (l && l->pList && q && q->pHeap)
@@ -1598,7 +1617,7 @@ diff --git a/src/virtio/neptune/triton/tritonList12.c b/src/virtio/neptune/trito
  }
  
  static VOID APIENTRY
-@@ -1256,8 +1350,10 @@
+@@ -1256,8 +1352,10 @@
      PTRITON12_LIST l = t12List(hList);
      PTRITON12_QUERYHEAP q = (PTRITON12_QUERYHEAP)hHeap.pDrvPrivate;
      if (l && l->pList && q && q->pHeap)
@@ -1611,7 +1630,7 @@ diff --git a/src/virtio/neptune/triton/tritonList12.c b/src/virtio/neptune/trito
  }
  
  static VOID APIENTRY
-@@ -1269,9 +1365,12 @@
+@@ -1269,9 +1367,12 @@
      PTRITON12_QUERYHEAP q = (PTRITON12_QUERYHEAP)hHeap.pDrvPrivate;
      PTRITON12_RESOURCE d = (PTRITON12_RESOURCE)hDest.pDrvPrivate;
      if (l && l->pList && q && q->pHeap && d && d->pResource)
@@ -1626,7 +1645,7 @@ diff --git a/src/virtio/neptune/triton/tritonList12.c b/src/virtio/neptune/trito
  }
  
  static VOID APIENTRY
-@@ -1301,8 +1400,10 @@
+@@ -1301,8 +1402,10 @@
      region.pRects = pArgs ? (const D3D12_RECT *)pArgs->pRects : NULL;
      region.FirstSubresource = pArgs ? pArgs->FirstSubresource : 0;
      region.NumSubresources = pArgs ? pArgs->NumSubresources : 1;
@@ -1639,7 +1658,7 @@ diff --git a/src/virtio/neptune/triton/tritonList12.c b/src/virtio/neptune/trito
  }
  
  static VOID APIENTRY
-@@ -1312,9 +1413,12 @@
+@@ -1312,9 +1415,12 @@
      PTRITON12_LIST l = t12List(hList);
      PTRITON12_RESOURCE r = (PTRITON12_RESOURCE)hBuffer.pDrvPrivate;
      if (l && l->pList)
@@ -1654,7 +1673,7 @@ diff --git a/src/virtio/neptune/triton/tritonList12.c b/src/virtio/neptune/trito
  }
  
  static VOID APIENTRY
-@@ -1477,6 +1581,12 @@
+@@ -1477,6 +1583,12 @@
      PTRITON12_LIST l = t12List(hList);
      if (!l || !l->pList || !Count || !pParams)
          return;
@@ -1667,7 +1686,7 @@ diff --git a/src/virtio/neptune/triton/tritonList12.c b/src/virtio/neptune/trito
      ID3D12GraphicsCommandList2 *l2 = t12ListIface(l, T12_LIST2);
      if (l2) {
          static LONG once;
-@@ -1581,20 +1691,334 @@
+@@ -1581,20 +1693,334 @@
  t12DestroySchedulingGroup(D3D12DDI_HDEVICE hDevice, D3D12DDI_HSCHEDULINGGROUP_0050 h)
  { (void)hDevice; (void)h; }
  
@@ -2005,7 +2024,7 @@ diff --git a/src/virtio/neptune/triton/tritonList12.c b/src/virtio/neptune/trito
  
  static void APIENTRY
  t12GetRaytracingAccelerationStructurePrebuildInfo(
-@@ -1602,9 +2026,19 @@
+@@ -1602,9 +2028,19 @@
      const D3D12DDI_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0054 *pInputs,
      D3D12DDI_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO_0054 *pInfo)
  {
@@ -2028,7 +2047,7 @@ diff --git a/src/virtio/neptune/triton/tritonList12.c b/src/virtio/neptune/trito
  }
  
  static D3D12DDI_DRIVER_MATCHING_IDENTIFIER_STATUS APIENTRY
-@@ -1618,19 +2052,32 @@
+@@ -1618,19 +2054,32 @@
  
  static void *APIENTRY
  t12GetShaderIdentifier(D3D12DDI_HSTATEOBJECT_0054 h, LPCWSTR pName)
@@ -2065,7 +2084,7 @@ diff --git a/src/virtio/neptune/triton/tritonList12.c b/src/virtio/neptune/trito
  
  static void APIENTRY
  t12SetBackgroundProcessingMode(D3D12DDI_HDEVICE hDevice,
-@@ -1648,28 +2095,63 @@
+@@ -1648,28 +2097,63 @@
                        const void *p, SIZE_T cb)
  { (void)hList; (void)h; (void)p; (void)cb; }
  
@@ -2134,7 +2153,7 @@ diff --git a/src/virtio/neptune/triton/tritonList12.c b/src/virtio/neptune/trito
  
  static VOID APIENTRY
  t12RSSetShadingRate(D3D12DDI_HCOMMANDLIST hList, D3D12DDI_SHADING_RATE_0062 Rate,
-@@ -1683,13 +2165,22 @@
+@@ -1683,13 +2167,22 @@
  static SIZE_T APIENTRY
  t12CalcPrivateAddToStateObjectSize(D3D12DDI_HDEVICE hDevice,
                                     const D3D12DDIARG_ADD_TO_STATE_OBJECT_0072 *pArgs)
@@ -2159,7 +2178,7 @@ diff --git a/src/virtio/neptune/triton/tritonList12.c b/src/virtio/neptune/trito
  
  static void APIENTRY
  t12SetBackgroundProcessingMode0063(D3D12DDI_HDEVICE hDevice,
-@@ -1802,6 +2293,164 @@
+@@ -1802,6 +2295,164 @@
      t->pfnWriteBufferImmediate             = t12WriteBufferImmediate;
      t->pfnSetViewInstanceMask              = t12SetViewInstanceMask;
  }
@@ -2370,7 +2389,125 @@ diff --git a/src/virtio/neptune/triton/tritonPresent12.c b/src/virtio/neptune/tr
  }
  
  D3DKMT_HANDLE
-@@ -480,7 +485,7 @@
+@@ -233,50 +238,71 @@
+ 
+ /* ---------- list-table pfnPresent ---------- */
+ 
+-/* Present-stage timing (NPT_DEBUG=present_timing), reported every
+- * TRITON12_PT_REPORT presents: sig (Signal + completed-value read), arm
+- * (SetEventOnCompletion, including the SUBMIT_PRESENT_FENCE escape its
+- * override issues), wait (the value poll), plus how many presents found the
+- * value already complete, how many the KMD gated, how many hit the deadline,
+- * and the largest single wait.  The clock and the enable are shared with the
+- * D3D11 path in tritonPresentTiming.h. */
+-#define TRITON12_PT_REPORT 256
++#define TRITON12_PT_REPORT 128
++
++static BOOL
++t12PtEnabled(void)
++{
++#ifdef VGPU_DXVK_INPROC
++    static LONG setting;
++    LONG value = InterlockedCompareExchange(&setting, 0, 0);
++    if (!value) {
++        WCHAR option[2];
++        value = GetEnvironmentVariableW(L"VGPU_D3D12_PRESENT_TIMING", option,
++                                        ARRAYSIZE(option)) == 1 && option[0] == L'1' ? 2 : 1;
++        InterlockedCompareExchange(&setting, value, 0);
++    }
++    return value == 2;
++#else
++    return NPT_DEBUG(PRESENT_TIMING) != 0;
++#endif
++}
+ 
+ static struct {
+-    LONG64 n, already, gated, timeouts, sig_us, arm_us, wait_us, wait_max_us;
++    LONG64 n, blt, ready, gated, timeouts;
++    LONG64 prep_us, sig_us, arm_us, hint_us, wait_us, ddi_us;
++    LONG64 ddi_max_us, wait_max_us;
+ } g_pt12;
+ 
+ static void
+-t12PtAccount(double sig, double arm, double wait, BOOL already, BOOL gated,
+-             BOOL timedOut)
+-{
+-    if (!NPT_DEBUG(PRESENT_TIMING))
+-        return;
++t12PtAccount(double prep, double sig, double arm, double hint, double wait, double ddi,
++             BOOL blt, BOOL ready, BOOL gated, BOOL timed_out)
++{
++    InterlockedAdd64(&g_pt12.prep_us, (LONG64)prep);
+     InterlockedAdd64(&g_pt12.sig_us, (LONG64)sig);
+     InterlockedAdd64(&g_pt12.arm_us, (LONG64)arm);
++    InterlockedAdd64(&g_pt12.hint_us, (LONG64)hint);
+     InterlockedAdd64(&g_pt12.wait_us, (LONG64)wait);
+-    if (already)
+-        InterlockedIncrement64(&g_pt12.already);
+-    if (gated)
+-        InterlockedIncrement64(&g_pt12.gated);
+-    if (timedOut)
+-        InterlockedIncrement64(&g_pt12.timeouts);
++    InterlockedAdd64(&g_pt12.ddi_us, (LONG64)ddi);
++    InterlockedAdd64(&g_pt12.blt, blt != FALSE);
++    InterlockedAdd64(&g_pt12.ready, ready != FALSE);
++    InterlockedAdd64(&g_pt12.gated, gated != FALSE);
++    InterlockedAdd64(&g_pt12.timeouts, timed_out != FALSE);
++    triton_pt_max(&g_pt12.ddi_max_us, (LONG64)ddi);
+     triton_pt_max(&g_pt12.wait_max_us, (LONG64)wait);
++
+     LONG64 n = InterlockedIncrement64(&g_pt12.n);
+-    if (n % TRITON12_PT_REPORT == 0) {
+-        LONG64 sigT  = InterlockedExchange64(&g_pt12.sig_us, 0);
+-        LONG64 armT  = InterlockedExchange64(&g_pt12.arm_us, 0);
+-        LONG64 waitT = InterlockedExchange64(&g_pt12.wait_us, 0);
+-        LONG64 alr   = InterlockedExchange64(&g_pt12.already, 0);
+-        LONG64 gat   = InterlockedExchange64(&g_pt12.gated, 0);
+-        LONG64 to    = InterlockedExchange64(&g_pt12.timeouts, 0);
+-        LONG64 wmax  = InterlockedExchange64(&g_pt12.wait_max_us, 0);
+-        TR_LOG("12.PT n=%lld avg_us sig=%lld arm=%lld wait=%lld "
+-               "wait_max=%lld already=%lld gated=%lld timeouts=%lld /%d",
+-               n, sigT / TRITON12_PT_REPORT, armT / TRITON12_PT_REPORT,
+-               waitT / TRITON12_PT_REPORT, wmax, alr, gat, to,
+-               TRITON12_PT_REPORT);
+-    }
++    if (n % TRITON12_PT_REPORT != 0)
++        return;
++
++    const LONG64 prep_us = InterlockedExchange64(&g_pt12.prep_us, 0);
++    const LONG64 sig_us = InterlockedExchange64(&g_pt12.sig_us, 0);
++    const LONG64 arm_us = InterlockedExchange64(&g_pt12.arm_us, 0);
++    const LONG64 hint_us = InterlockedExchange64(&g_pt12.hint_us, 0);
++    const LONG64 wait_us = InterlockedExchange64(&g_pt12.wait_us, 0);
++    const LONG64 ddi_us = InterlockedExchange64(&g_pt12.ddi_us, 0);
++    const LONG64 ddi_max = InterlockedExchange64(&g_pt12.ddi_max_us, 0);
++    const LONG64 wait_max = InterlockedExchange64(&g_pt12.wait_max_us, 0);
++    const LONG64 blts = InterlockedExchange64(&g_pt12.blt, 0);
++    const LONG64 already = InterlockedExchange64(&g_pt12.ready, 0);
++    const LONG64 gates = InterlockedExchange64(&g_pt12.gated, 0);
++    const LONG64 timeouts = InterlockedExchange64(&g_pt12.timeouts, 0);
++    fprintf(stderr, "Triton present timing: n=%lld samples=%d mean_us prep=%lld signal=%lld "
++                    "arm=%lld hint=%lld wait=%lld ddi=%lld max_us ddi=%lld wait=%lld "
++                    "blt=%lld already=%lld gated=%lld timeouts=%lld\n",
++            n, TRITON12_PT_REPORT, prep_us / TRITON12_PT_REPORT, sig_us / TRITON12_PT_REPORT,
++            arm_us / TRITON12_PT_REPORT, hint_us / TRITON12_PT_REPORT, wait_us / TRITON12_PT_REPORT,
++            ddi_us / TRITON12_PT_REPORT, ddi_max, wait_max, blts, already, gates, timeouts);
+ }
+ 
+ /* Wait until the drain fence reaches v, polling its completed value on the
+@@ -457,6 +483,11 @@
+     if (!pArgs || !q)
+         return;
+ 
++    const BOOL timing = t12PtEnabled();
++    const double ddi_start = timing ? triton_pt_qpc_us() : 0.0;
++    double signal_us = 0, arm_us = 0, hint_us = 0, wait_us = 0;
++    BOOL ready = FALSE, packet_gated = FALSE, timed_out = FALSE;
++
+     PTRITON12_RESOURCE src = NULL;
+     if (pArgs->SurfacesToPresent && pArgs->phSurfacesToPresent)
+         src = (PTRITON12_RESOURCE)
+@@ -480,7 +511,7 @@
      if (src && src->pResource && !src->pCompanion && !src->CompanionFailed &&
          q->pDev && (src->ResidencyOnlyAlloc || !src->hKMAllocation)) {
          D3D12_RESOURCE_DESC desc;
@@ -2379,7 +2516,7 @@ diff --git a/src/virtio/neptune/triton/tritonPresent12.c b/src/virtio/neptune/tr
          HRESULT hr = E_INVALIDARG;
          BOOL resolvable = desc.SampleDesc.Count <= 1;
          if (!resolvable) {
-@@ -523,24 +528,50 @@
+@@ -523,24 +554,50 @@
      static LONG s_presentN;
      LONG n = InterlockedIncrement(&s_presentN);
  
@@ -2442,11 +2579,67 @@ diff --git a/src/virtio/neptune/triton/tritonPresent12.c b/src/virtio/neptune/tr
              t12PresentCompanionCopy(q, src);
              /* A blt present's copy went to the host queue directly, past
               * the gate ExecuteCommandLists would have submitted behind it;
-@@ -675,12 +706,32 @@
+@@ -597,15 +654,15 @@
+      * carries a multi-ms floor, which polling the value on 1 ms slices
+      * undercuts.  The wait is bounded so a lost completion degrades to a
+      * late frame rather than a hung present. */
++    const double prep_end = timing ? triton_pt_qpc_us() : 0.0;
+     if (!blt && q->pQueue && q->pDrainFence && q->hPresentArmEvent) {
+         UINT64 v;
+-        const double t0 = TRITON_PT_NOW();
+         HRESULT shr = t12DrainSignal(q, &v);
+         HRESULT ehr = shr;
+         UINT64 done = SUCCEEDED(shr)
+             ? ID3D12Fence_GetCompletedValue(q->pDrainFence) : v;
+-        double t1 = TRITON_PT_NOW();
+-        double t2 = t1;
++        const double signal_end = timing ? triton_pt_qpc_us() : 0.0;
++        signal_us = signal_end - prep_end;
+         BOOL already = TRUE, gated = FALSE, timedOut = FALSE;
+         if (SUCCEEDED(shr) && done < v) {
+             already = FALSE;
+@@ -618,7 +675,8 @@
+             WaitForSingleObject(q->hPresentArmEvent, 0);
+             ehr = ID3D12Fence_SetEventOnCompletion(q->pDrainFence, v,
+                                                    q->hPresentArmEvent);
+-            t2 = TRITON_PT_NOW();
++            const double arm_end = timing ? triton_pt_qpc_us() : 0.0;
++            arm_us = arm_end - signal_end;
+             /* Packet gate: ask the KMD to park the flip present's own DMA
+              * packet on the token the arm just stamped, so the frame-ready
+              * signal dxgkrnl/DWM key on stays GPU-true while this thread
+@@ -632,6 +690,8 @@
+                 esc.DataLength = 0;
+                 gated = SUCCEEDED(tritonKmEscape(&q->pDev->Km, &esc));
+             }
++            const double hint_end = timing ? triton_pt_qpc_us() : 0.0;
++            hint_us = hint_end - arm_end;
+             const ULONGLONG deadline = GetTickCount64() + 1000;
+             while (!gated && SUCCEEDED(ehr) &&
+                    ID3D12Fence_GetCompletedValue(q->pDrainFence) < v) {
+@@ -657,9 +717,12 @@
+                     WaitForSingleObject(q->hPresentArmEvent, 1);
+                 }
+             }
++            if (timing)
++                wait_us = triton_pt_qpc_us() - hint_end;
+         }
+-        t12PtAccount(t1 - t0, t2 - t1, TRITON_PT_NOW() - t2, already, gated,
+-                     timedOut);
++        ready = SUCCEEDED(shr) && already;
++        packet_gated = gated;
++        timed_out = timedOut;
+         if (n <= 8 || (n & 255) == 0 || timedOut)
+             TR_LOG("12.PresentArm #%ld: tid=%lu v=%llu signal=0x%08lx "
+                    "arm=0x%08lx already=%d gated=%d%s", (long)n,
+@@ -675,12 +738,38 @@
                      (int)gated);
      }
  
 +#ifdef VGPU_DXVK_INPROC
++    if (blt && l && pOut->AddedGpuWork)
++        l->HasPresentCopy = TRUE;
++
 +    if (vgpuPresentTraceEnabled())
 +        vgpuPresentTrace(L"present %ld path=%ls flags=0x%x interval=%u composition=%u surfaces=%u rects=%u "
 +                         L"src=0x%x->0x%x %llux%u fmt=%u sub=%u companion=%u residencyOnly=%u "
@@ -2475,6 +2668,9 @@ diff --git a/src/virtio/neptune/triton/tritonPresent12.c b/src/virtio/neptune/tr
 +               src ? (unsigned long long)src->Desc.Width : 0ull,
 +               src ? src->Desc.Height : 0, src ? (unsigned)src->Desc.Format : 0,
 +               src ? src->Desc.SampleDesc.Count : 0, !!(src && src->pCompanion));
++    if (timing)
++        t12PtAccount(prep_end - ddi_start, signal_us, arm_us, hint_us, wait_us,
++                     triton_pt_qpc_us() - ddi_start, blt, ready, packet_gated, timed_out);
  }
  
  /* _0028 appends SyncIntervalOverride{Valid,}: left clear, the runtime's
@@ -2546,7 +2742,28 @@ diff --git a/src/virtio/neptune/triton/tritonQueue12.c b/src/virtio/neptune/trit
          TR_LOG("12.CreateCommandQueue: CreateContextVirtualCb -> 0x%08lx "
                 "hCtx=%p", (unsigned long)chr, ctx.hContext);
          if (FAILED(chr)) {
-@@ -239,6 +256,9 @@
+@@ -122,6 +139,10 @@
+         return hr;
+     }
+     q->DrainValue = 0;
++#ifdef VGPU_DXVK_INPROC
++    if (desc.Type == D3D12_COMMAND_LIST_TYPE_DIRECT)
++        vgpuSchedulerWaitInit(q);
++#endif
+     /* Event for the present-fence arm in t12Present.  Not fatal if it fails:
+      * the arm is simply skipped and flips fall back to today's ungated
+      * behaviour rather than the queue failing to create. */
+@@ -221,6 +242,9 @@
+         p->pUMCallbacks->pfnDestroyContextCb(q->hRTCommandQueue, &dc);
+         q->hKMContext = NULL;
+     }
++#ifdef VGPU_DXVK_INPROC
++    vgpuSchedulerWaitDestroy(q);
++#endif
+     if (q->pCopyList) {
+         ID3D12GraphicsCommandList_Release(q->pCopyList);
+         q->pCopyList = NULL;
+@@ -239,6 +263,9 @@
          ID3D12CommandQueue_Release(q->pQueue);
          q->pQueue = NULL;
      }
@@ -2556,12 +2773,25 @@ diff --git a/src/virtio/neptune/triton/tritonQueue12.c b/src/virtio/neptune/trit
      if (q->hPresentArmEvent) {
          CloseHandle(q->hPresentArmEvent);
          q->hPresentArmEvent = NULL;
-@@ -287,6 +307,31 @@
+@@ -269,8 +296,8 @@
+  * fires, so dxgkrnl's fence packets (and CPU waiters/GetCompletedValue)
+  * only observe values the GPU truly reached.
+  */
+-BOOL
+-triton12QueueGate(PTRITON12_QUEUE q)
++static BOOL
++t12QueueGate(PTRITON12_QUEUE q, BOOL allowSchedulerWait)
+ {
+     if (!q->pDrainFence || !q->hKMContext || !q->pDev ||
+         !q->pDev->KTCallbacks.pfnSubmitCommandCb) {
+@@ -287,6 +314,35 @@
                 (unsigned long)hr, (unsigned long long)v);
          return FALSE;
      }
 +
 +#ifdef VGPU_DXVK_INPROC
++    if (allowSchedulerWait && vgpuSchedulerWaitSubmit(q, v))
++        return TRUE;
 +    /* vgpu: the D3D12 device is vkd3d-proton in this process, with no host
 +     * side to retire a kernel gate token.  Wait here until the work behind
 +     * the drain value has completed, so the runtime's fence signals that
@@ -2582,19 +2812,36 @@ diff --git a/src/virtio/neptune/triton/tritonQueue12.c b/src/virtio/neptune/trit
 +                       (unsigned long long)v);
 +            return FALSE;
 +        }
++        if (allowSchedulerWait)
++            vgpuSchedulerWaitNativeComplete(q, completed);
 +        return TRUE;
 +    }
 +#endif
  
      UINT64 kmdToken = 0;
      if (!npt_d3d12_ecl_gate_arm(q->pDrainFence, v, &kmdToken)) {
-@@ -448,19 +493,54 @@
+@@ -341,6 +397,13 @@
+                (unsigned long long)v, (unsigned long long)kmdToken); }
+     return TRUE;
+ }
++
++BOOL
++triton12QueueGate(PTRITON12_QUEUE q)
++{
++    return t12QueueGate(q, FALSE);
++}
++
+ 
+ /*
+  * Cross-queue submission ordering.
+@@ -448,19 +511,64 @@
       * would drop the whole batch. */
      ID3D12CommandList *lists[64];
      UINT n = 0, total = 0;
 +#ifdef VGPU_DXVK_INPROC
 +    struct vgpu_blt_frame *frames[ARRAYSIZE(lists)];
 +    BOOL hasBlts = FALSE;
++    BOOL hasPresentCopy = FALSE;
 +    HRESULT error = S_OK;
 +#endif
 +    BOOL gated = FALSE;
@@ -2605,6 +2852,7 @@ diff --git a/src/virtio/neptune/triton/tritonQueue12.c b/src/virtio/neptune/trit
 +#ifdef VGPU_DXVK_INPROC
 +            frames[n] = vgpuAcquireBlts(l);
 +            hasBlts |= frames[n] != NULL;
++            hasPresentCopy |= l->HasPresentCopy;
 +#endif
              lists[n++] = (ID3D12CommandList *)l->pList;
 +        }
@@ -2634,18 +2882,27 @@ diff --git a/src/virtio/neptune/triton/tritonQueue12.c b/src/virtio/neptune/trit
      }
      TR_LOG_HOT("12.ExecuteCommandLists: %u list(s)", total);
 -    if (total)
-+    if (total && !gated)
-         triton12QueueGate(q);
+-        triton12QueueGate(q);
 +#ifdef VGPU_DXVK_INPROC
++    /* The runtime can hand off a shared present surface as soon as this
++     * submission returns. A WDDM context wait only orders that context. */
++    const BOOL drainPresent = hasPresentCopy && vgpuSchedulerWaitPresentBoundary(q);
++    if (total && !gated && !t12QueueGate(q, !drainPresent)) {
++        const HRESULT removed = ID3D12Device_GetDeviceRemovedReason(q->pDev->pDev);
++        error = FAILED(removed) ? removed : DXGI_ERROR_DEVICE_HUNG;
++    }
 +    if (FAILED(error)) {
-+        TR_LOG("12.Blt: completion failed hr=0x%08lx", (unsigned long)error);
++        TR_LOG("12.ExecuteCommandLists: completion failed hr=0x%08lx", (unsigned long)error);
 +        q->pDev->pUMCallbacks->pfnSetErrorCb(q->pDev->hRTDevice, error);
 +    }
++#else
++    if (total && !gated)
++        t12QueueGate(q, TRUE);
 +#endif
  }
  
  static void APIENTRY
-@@ -528,8 +608,9 @@
+@@ -528,8 +636,9 @@
  t12CalcPrivateCommandQueueSize##ver(D3D12DDI_HDEVICE hDevice,                  \
                                      const D3D12DDIARG_CREATECOMMANDQUEUE_##ver *pArgs) \
  {                                                                              \
@@ -2657,7 +2914,7 @@ diff --git a/src/virtio/neptune/triton/tritonQueue12.c b/src/virtio/neptune/trit
  }                                                                              \
  static HRESULT APIENTRY                                                        \
  t12CreateCommandQueue##ver(D3D12DDI_HDEVICE hDevice,                           \
-@@ -710,6 +791,16 @@
+@@ -710,6 +819,16 @@
  }
  
  void
@@ -2948,10 +3205,12 @@ diff --git a/src/virtio/virtio-gpu/wddm_hw.h b/src/virtio/virtio-gpu/wddm_hw.h
  
  #define VIOGPU_CTX_INIT              0x200
  
-@@ -154,6 +158,26 @@
+@@ -153,6 +157,27 @@
+ // already completed, or an older KMD): the UMD then falls back to its CPU
  // wait for that frame.  No payload.
  #define VIOGPU_PRESENT_GATE_HINT     0x402
- 
++#define VIOGPU_RING_FENCE            0x403
++
 +// vgpu: VIOGPU_FB_PRESENT copies a finished frame (B8G8R8A8/X8, CPU memory of
 +// the calling process) into the KMD's 2D framebuffer resource and scans that
 +// out with a classic SET_SCANOUT.  Used while dma-buf (blob) scanout of the
@@ -2971,11 +3230,22 @@ diff --git a/src/virtio/virtio-gpu/wddm_hw.h b/src/virtio/virtio-gpu/wddm_hw.h
 +// Id == 0 begins a compositor frame and returns its ID; a nonzero ID retires it.
 +#define VIOGPU_DWM_FRAME             0x503
 +#define VIOGPU_BLT_SHADOW            0x504
-+
+ 
  #pragma pack(1)
  typedef struct _VIOGPU_DISP_MODE
- {
-@@ -311,6 +335,45 @@
+@@ -308,9 +333,57 @@
+     ULONG RingIdx;    // event ring (>= NPT_EVENT_RING_BASE) to carry the fence
+     ULONGLONG Token;  // out: gate token for the matching VIOGPU_CMD_GATE
+ } VIOGPU_GATE_ARM_REQ;
++
++#define VIOGPU_RING_FENCE_PAYLOAD_SIZE 64
++typedef struct _VIOGPU_RING_FENCE_REQ
++{
++    VIOGPU_UM_HANDLE EventUM;
++    ULONG RingIdx;
++    ULONG CommandSize;
++    UCHAR Command[VIOGPU_RING_FENCE_PAYLOAD_SIZE];
++} VIOGPU_RING_FENCE_REQ;
  #pragma pack()
  
  #pragma pack(1)
@@ -3021,10 +3291,11 @@ diff --git a/src/virtio/virtio-gpu/wddm_hw.h b/src/virtio/virtio-gpu/wddm_hw.h
  typedef struct _VIOGPU_ESCAPE
  {
      USHORT Type;
-@@ -334,6 +397,11 @@
+@@ -334,6 +407,12 @@
          VIOGPU_PRESENT_FENCE_REQ PresentFence;
  
          VIOGPU_GATE_ARM_REQ GateArm;
++        VIOGPU_RING_FENCE_REQ RingFence;
 +
 +        VIOGPU_FB_PRESENT_REQ FbPresent;
 +
@@ -3033,7 +3304,7 @@ diff --git a/src/virtio/virtio-gpu/wddm_hw.h b/src/virtio/virtio-gpu/wddm_hw.h
      } DUMMYUNIONNAME;
  } VIOGPU_ESCAPE, *PVIOGPU_ESCAPE;
  #pragma pack()
-@@ -443,6 +511,14 @@
+@@ -443,6 +522,14 @@
  } VIOGPU_RESOURCE_SHARED_TEXTURE_OPTIONS;
  #pragma pack()
  
@@ -3048,7 +3319,7 @@ diff --git a/src/virtio/virtio-gpu/wddm_hw.h b/src/virtio/virtio-gpu/wddm_hw.h
  #define VIOGPU_RESOURCE_TYPE_3D     0
  #define VIOGPU_RESOURCE_TYPE_BLOB   1
  #define VIOGPU_RESOURCE_TYPE_IMPORT 2
-@@ -475,6 +551,20 @@
+@@ -475,6 +562,20 @@
      VIOGPU_CREATE_ALLOCATION_EXCHANGE Base;
      ULONGLONG LookupCookie; // nonzero => recorded in the adapter cookie map
  } VIOGPU_CREATE_ALLOCATION_EXCHANGE_EX;
@@ -3069,7 +3340,7 @@ diff --git a/src/virtio/virtio-gpu/wddm_hw.h b/src/virtio/virtio-gpu/wddm_hw.h
  #pragma pack()
  
  // Cross-process lookup key for TYPE_SHARED allocations (KMD-internal): the
-@@ -482,7 +572,7 @@
+@@ -482,7 +583,7 @@
  // blob_id) is unique among live shared textures -- the pending blob is
  // staged per transport context under a per-context-monotonic blob_id.
  // Bit 62 namespaces these away from KMD-minted EX cookies (bit 63).
@@ -3078,7 +3349,7 @@ diff --git a/src/virtio/virtio-gpu/wddm_hw.h b/src/virtio/virtio-gpu/wddm_hw.h
  {
      return (1ULL << 62) | ((ULONGLONG)create_ctx_id << 44) | (blob_id & ((1ULL << 44) - 1));
  }
-@@ -520,11 +610,26 @@
+@@ -520,11 +621,26 @@
  #define VIOGPU_CMD_GATE               0x9 // Hold DMA completion until the VIOGPU_ARM_GATE
                                            // token (ULONGLONG body) fires -- KMD-internal,
                                            // never reaches virtio
@@ -3914,7 +4185,12 @@ index dbee43f..f69d4ea 100644
 diff --git a/src/virtio/vulkan/vn_renderer_virtgpu_win32.c b/src/virtio/vulkan/vn_renderer_virtgpu_win32.c
 --- a/src/virtio/vulkan/vn_renderer_virtgpu_win32.c
 +++ b/src/virtio/vulkan/vn_renderer_virtgpu_win32.c
-@@ -2,6 +2,7 @@
+@@ -1,7 +1,12 @@
++#include "vn_device.h"
++#include "vn_queue.h"
++#include "vn_ring.h"
++#include "venus-protocol/vn_protocol_driver_transport.h"
+ #include "vn_renderer_internal.h"
  
  #include <winddk_compat.h>
  #include <d3d10umddi.h>
@@ -3922,7 +4198,7 @@ diff --git a/src/virtio/vulkan/vn_renderer_virtgpu_win32.c b/src/virtio/vulkan/v
  #include <d3dkmthk.h>
  #include <d3dukmdt.h>
  #include <dxgiddi.h>
-@@ -15,15 +16,35 @@
+@@ -15,15 +20,35 @@
  #include "virtio/virtio-gpu/venus_hw.h"
  #include "virtio/virtio-gpu/wddm_hw.h"
  
@@ -3958,7 +4234,7 @@ diff --git a/src/virtio/vulkan/vn_renderer_virtgpu_win32.c b/src/virtio/vulkan/v
     union {
        D3DKMT_HANDLE kmt;
        HANDLE h;
-@@ -42,6 +63,10 @@
+@@ -42,6 +67,10 @@
        HANDLE h;
     } /* resource */;
     uint32_t blob_flags;
@@ -3969,7 +4245,7 @@ diff --git a/src/virtio/vulkan/vn_renderer_virtgpu_win32.c b/src/virtio/vulkan/v
  };
  
  struct virtgpu_sync {
-@@ -93,6 +118,13 @@
+@@ -93,6 +122,13 @@
           PFND3DKMT_DESTROYDEVICE destroyDevice;
           PFND3DKMT_OPENADAPTERFROMHDC openAdapterFromHdc;
           PFND3DKMT_CLOSEADAPTER closeAdapter;
@@ -3983,7 +4259,7 @@ diff --git a/src/virtio/vulkan/vn_renderer_virtgpu_win32.c b/src/virtio/vulkan/v
        } cb;
     } d3dkmt;
  
-@@ -112,6 +144,15 @@
+@@ -112,6 +148,15 @@
  
        D3DDDI_PATCHLOCATIONLIST *patch_list;
        size_t patch_size;
@@ -3999,7 +4275,7 @@ diff --git a/src/virtio/vulkan/vn_renderer_virtgpu_win32.c b/src/virtio/vulkan/v
     } ctx;
  
     struct {
-@@ -144,7 +185,7 @@
+@@ -144,7 +189,7 @@
  
     struct vn_renderer_shmem_cache shmem_cache;
  
@@ -4008,7 +4284,7 @@ diff --git a/src/virtio/vulkan/vn_renderer_virtgpu_win32.c b/src/virtio/vulkan/v
  };
  
  static inline NTSTATUS
-@@ -157,6 +198,9 @@
+@@ -157,6 +202,9 @@
        return STATUS_NO_MEMORY;
     case E_INVALIDARG:
        return STATUS_INVALID_PARAMETER;
@@ -4018,7 +4294,7 @@ diff --git a/src/virtio/vulkan/vn_renderer_virtgpu_win32.c b/src/virtio/vulkan/v
     default:
        vn_log(gpu->instance, "Unknown HRESULT: %lx", hr);
        return STATUS_INVALID_PARAMETER;
-@@ -550,6 +594,101 @@
+@@ -550,6 +598,101 @@
     return VK_SUCCESS;
  }
  
@@ -4120,7 +4396,7 @@ diff --git a/src/virtio/vulkan/vn_renderer_virtgpu_win32.c b/src/virtio/vulkan/v
  static NTSTATUS
  virtgpu_ioctl_create_context(struct virtgpu *gpu)
  {
-@@ -577,6 +716,9 @@
+@@ -577,6 +720,9 @@
  
        return STATUS_SUCCESS;
     } else {
@@ -4130,7 +4406,7 @@ diff --git a/src/virtio/vulkan/vn_renderer_virtgpu_win32.c b/src/virtio/vulkan/v
        D3DKMT_CREATECONTEXT context = {
           .hDevice = gpu->d3dkmt.device,
           .ClientHint = D3DKMT_CLIENTHINT_VULKAN,
-@@ -663,6 +805,33 @@
+@@ -663,6 +809,33 @@
  static NTSTATUS
  virtgpu_ioctl_signal(struct virtgpu *gpu, HANDLE fence)
  {
@@ -4164,7 +4440,7 @@ diff --git a/src/virtio/vulkan/vn_renderer_virtgpu_win32.c b/src/virtio/vulkan/v
     if (gpu->ddicb != NULL) {
        D3DDDICB_SIGNALSYNCHRONIZATIONOBJECT2 signal = {
             .hContext = gpu->ctx.h,
-@@ -702,6 +871,20 @@
+@@ -702,6 +875,20 @@
        const struct vn_renderer_submit_batch *batch = &submit->batches[i];
        mtx_lock(&gpu->ctx.lock);
  
@@ -4185,7 +4461,7 @@ diff --git a/src/virtio/vulkan/vn_renderer_virtgpu_win32.c b/src/virtio/vulkan/v
        for (uint32_t i = 0; i < submit->bo_count; i++) {
           struct virtgpu_bo *bo = (struct virtgpu_bo *)submit->bos[i];
           assert(bo->alloc != 0);
-@@ -726,18 +909,23 @@
+@@ -726,18 +913,23 @@
           break;
        }
  
@@ -4216,7 +4492,7 @@ diff --git a/src/virtio/vulkan/vn_renderer_virtgpu_win32.c b/src/virtio/vulkan/v
           CloseHandle(fence);
           if (ret != VK_SUCCESS)
              break;
-@@ -774,7 +962,7 @@
+@@ -774,7 +966,7 @@
  }
  
  static NTSTATUS
@@ -4225,7 +4501,7 @@ diff --git a/src/virtio/vulkan/vn_renderer_virtgpu_win32.c b/src/virtio/vulkan/v
  {
     if (gpu->ddicb != NULL) {
        D3DDDICB_ESCAPE escape = {
-@@ -798,6 +986,183 @@
+@@ -798,6 +990,226 @@
  }
  
  static NTSTATUS
@@ -4235,6 +4511,49 @@ diff --git a/src/virtio/vulkan/vn_renderer_virtgpu_win32.c b/src/virtio/vulkan/v
 +   if (status == STATUS_DEVICE_REMOVED)
 +      p_atomic_set(&gpu->base.lost, 1);
 +   return status;
++}
++
++__declspec(dllexport) NTSTATUS WINAPI
++vgpuVenusArmQueueFence(VkQueue handle, HANDLE event, uint32_t *queue_ring,
++                     uint32_t *sequence, uint32_t *decode_pending);
++
++NTSTATUS WINAPI
++vgpuVenusArmQueueFence(VkQueue handle, HANDLE event, uint32_t *queue_ring,
++                     uint32_t *sequence, uint32_t *decode_pending)
++{
++   struct vn_queue *queue = vn_queue_from_handle(handle);
++   struct vn_device *dev = vn_device_from_vk(queue->base.vk.base.device);
++   struct virtgpu *gpu = (struct virtgpu *)dev->renderer;
++   if (gpu->ddicb || !queue->ring_idx)
++      return STATUS_NOT_SUPPORTED;
++   if (vn_renderer_is_lost(dev->renderer))
++      return STATUS_DEVICE_REMOVED;
++
++   struct vn_ring *ring = dev->primary_ring;
++   const uint64_t ring_id = vn_ring_get_id(ring);
++   const uint32_t tail = vn_ring_snapshot_tail(ring, decode_pending);
++   if (queue_ring)
++      *queue_ring = queue->ring_idx;
++   if (sequence)
++      *sequence = tail;
++   uint32_t payload[VIOGPU_RING_FENCE_PAYLOAD_SIZE / sizeof(uint32_t)];
++   struct vn_cs_encoder encoder = VN_CS_ENCODER_INITIALIZER_LOCAL(payload, sizeof(payload));
++   /* A pending WDDM doorbell may reach the host after this escape. */
++   vn_encode_vkNotifyRingMESA(&encoder, 0, ring_id, tail, 0);
++   vn_encode_vkWaitRingSeqnoMESA(&encoder, 0, ring_id, tail);
++
++   VIOGPU_ESCAPE marker = {
++      .Type = VIOGPU_RING_FENCE,
++      .DataLength = sizeof(marker.RingFence),
++      .RingFence = {
++         .EventUM = (uint64_t)(uintptr_t)event,
++         .RingIdx = queue->ring_idx,
++         .CommandSize = vn_cs_encoder_get_len(&encoder),
++      },
++   };
++   memcpy(marker.RingFence.Command, payload, marker.RingFence.CommandSize);
++   _mm_sfence();
++   return virtgpu_ioctl_escape(gpu, &marker);
 +}
 +
 +/* Called from stuck ring/fence waits.  GET_PCI_INFO has no side effects
@@ -4409,13 +4728,14 @@ diff --git a/src/virtio/vulkan/vn_renderer_virtgpu_win32.c b/src/virtio/vulkan/v
  virtgpu_ioctl_get_caps(struct virtgpu *gpu,
                         uint32_t id,
                         uint32_t version,
-@@ -819,8 +1184,38 @@
+@@ -819,8 +1231,38 @@
  }
  
  static NTSTATUS
 -virtgpu_ioctl_init_map(struct virtgpu *gpu, D3DKMT_HANDLE handle)
+-{
 +virtgpu_ioctl_wait(struct virtgpu *gpu)
- {
++{
 +   HANDLE fence = CreateEventA(NULL, TRUE, FALSE, NULL);
 +   if (!fence)
 +      return STATUS_NO_MEMORY;
@@ -4449,7 +4769,7 @@ diff --git a/src/virtio/vulkan/vn_renderer_virtgpu_win32.c b/src/virtio/vulkan/v
     mtx_lock(&gpu->ctx.lock);
  
     gpu->ctx.alloc_list[0].hAllocation = handle;
-@@ -843,24 +1238,24 @@
+@@ -843,24 +1285,24 @@
        return status;
     }
  
@@ -4471,9 +4791,10 @@ diff --git a/src/virtio/vulkan/vn_renderer_virtgpu_win32.c b/src/virtio/vulkan/v
  
  static NTSTATUS
 -virtgpu_ioctl_destroy_map(struct virtgpu *gpu, D3DKMT_HANDLE handle)
+-{
 +virtgpu_ioctl_destroy_map(struct virtgpu *gpu, D3DKMT_HANDLE handle,
 +                       uint32_t res_id)
- {
++{
 +   if (gpu->ctx.virt) {
 +      const ULONG payload = res_id;
 +      mtx_lock(&gpu->ctx.lock);
@@ -4488,7 +4809,7 @@ diff --git a/src/virtio/vulkan/vn_renderer_virtgpu_win32.c b/src/virtio/vulkan/v
     mtx_lock(&gpu->ctx.lock);
  
     gpu->ctx.alloc_list[0].hAllocation = handle;
-@@ -883,37 +1278,7 @@
+@@ -883,37 +1325,7 @@
        return status;
     }
  
@@ -4527,10 +4848,11 @@ diff --git a/src/virtio/vulkan/vn_renderer_virtgpu_win32.c b/src/virtio/vulkan/v
  }
  
  #define VIRTGPU_SYNC_OR_RETURN_NTSTATUS(gpu) \
-@@ -924,6 +1289,36 @@
+@@ -923,6 +1335,36 @@
+          return status; \
        } \
     } while (0)
- 
++
 +/* vgpu: unique-per-live-allocation lookup cookie (wddm_hw.h
 + * VIOGPU_CREATE_ALLOCATION_EXCHANGE_EX): the WDDM2 KMD's handle-based
 + * RES_INFO resolution is unreliable under GpuMmu; the cookie is
@@ -4560,19 +4882,19 @@ diff --git a/src/virtio/vulkan/vn_renderer_virtgpu_win32.c b/src/virtio/vulkan/v
 +
 +static void
 +virtgpu_release_view(struct virtgpu *gpu, D3DKMT_HANDLE alloc, uint64_t cookie);
-+
+ 
  static NTSTATUS
  virtgpu_ioctl_resource_create_blob(struct virtgpu *gpu,
-                                    uint32_t blob_mem,
-@@ -934,29 +1329,51 @@
+@@ -934,29 +1376,51 @@
                                     D3DKMT_HANDLE *alloc_handle,
                                     D3DKMT_HANDLE *res_kmt_local,
                                     D3DKMT_HANDLE *res_kmt_global,
 -                                   HANDLE *res_h)
+-{
 +                                   HANDLE *res_h,
 +                                   void **user_va,
 +                                   uint64_t *out_cookie)
- {
++{
 +   if (user_va)
 +      *user_va = NULL;
 +
@@ -4626,7 +4948,7 @@ diff --git a/src/virtio/vulkan/vn_renderer_virtgpu_win32.c b/src/virtio/vulkan/v
  
     // TODO: is this required?
     VIRTGPU_SYNC_OR_RETURN_NTSTATUS(gpu);
-@@ -991,6 +1408,7 @@
+@@ -991,6 +1455,7 @@
        };
        NTSTATUS status = gpu->d3dkmt.cb.createAllocation(&alloc);
        if (!NT_SUCCESS(status)) {
@@ -4634,7 +4956,7 @@ diff --git a/src/virtio/vulkan/vn_renderer_virtgpu_win32.c b/src/virtio/vulkan/v
           return status;
        }
        *res_kmt_local = alloc.hResource;
-@@ -1000,41 +1418,78 @@
+@@ -1000,41 +1465,78 @@
        *alloc_handle = alloc_info.hAllocation;
     }
  
@@ -4657,6 +4979,10 @@ diff --git a/src/virtio/vulkan/vn_renderer_virtgpu_win32.c b/src/virtio/vulkan/v
 -   NTSTATUS status = virtgpu_ioctl_escape(gpu, &res_info);
 -   if (!NT_SUCCESS(status)) {
 -      return status;
+-   }
+-
+-   if (!res_info.ResourceInfo.IsBlob || !res_info.ResourceInfo.IsCreated) {
+-      return STATUS_INVALID_PARAMETER;
 +   /* vgpu: the KMD issues RESOURCE_CREATE_BLOB from the in-create open on
 +    * the asynchronous ctrl queue, so right after CreateAllocation the blob
 +    * can still be pending: retry briefly (as Neptune does). */
@@ -4678,10 +5004,10 @@ diff --git a/src/virtio/vulkan/vn_renderer_virtgpu_win32.c b/src/virtio/vulkan/v
 +      Sleep(1);
     }
  
--   if (!res_info.ResourceInfo.IsBlob || !res_info.ResourceInfo.IsCreated) {
--      return STATUS_INVALID_PARAMETER;
-+   *res_id = res_info.ResourceInfo.Id;
-+
+    *res_id = res_info.ResourceInfo.Id;
+ 
+-   return is_mappable ? virtgpu_ioctl_init_map(gpu, *alloc_handle)
+-                      : STATUS_SUCCESS;
 +   if (managed_view) {
 +      /* Preserve eager private mappings, including transport rings, while
 +       * leaving shared views deferred until a client maps the BO. */
@@ -4692,17 +5018,14 @@ diff --git a/src/virtio/vulkan/vn_renderer_virtgpu_win32.c b/src/virtio/vulkan/v
 +            goto fail;
 +      }
 +      return STATUS_SUCCESS;
-    }
- 
--   *res_id = res_info.ResourceInfo.Id;
++   }
++
 +   if (is_mappable && res_info.ResourceInfo.UserVa) {
 +      if (user_va)
 +         *user_va = (void *)(uintptr_t)res_info.ResourceInfo.UserVa;
 +      return STATUS_SUCCESS;
 +   }
- 
--   return is_mappable ? virtgpu_ioctl_init_map(gpu, *alloc_handle)
--                      : STATUS_SUCCESS;
++
 +   if (is_mappable) {
 +      status = virtgpu_ioctl_init_map(gpu, *alloc_handle, *res_id);
 +      if (!NT_SUCCESS(status)) {
@@ -4722,16 +5045,17 @@ diff --git a/src/virtio/vulkan/vn_renderer_virtgpu_win32.c b/src/virtio/vulkan/v
 -                                    D3DKMT_HANDLE alloc_handle,
 -                                    D3DKMT_HANDLE res_kmt,
 -                                    HANDLE res_h)
-+virtgpu_ioctl_deallocate_blob(struct virtgpu *gpu, D3DKMT_HANDLE alloc_handle,
-+                              D3DKMT_HANDLE res_kmt, HANDLE res_h)
- {
+-{
 -   // TODO: is this required?
 -   VIRTGPU_SYNC_OR_RETURN_NTSTATUS(gpu);
 -
++virtgpu_ioctl_deallocate_blob(struct virtgpu *gpu, D3DKMT_HANDLE alloc_handle,
++                              D3DKMT_HANDLE res_kmt, HANDLE res_h)
++{
     if (gpu->ddicb != NULL) {
        D3DDDICB_DEALLOCATE destroy = {
           .hResource = res_h,
-@@ -1042,31 +1497,30 @@
+@@ -1042,31 +1544,30 @@
           .HandleList = res_h == NULL ? &alloc_handle : NULL,
        };
  
@@ -4754,11 +5078,13 @@ diff --git a/src/virtio/vulkan/vn_renderer_virtgpu_win32.c b/src/virtio/vulkan/v
 -      if (!NT_SUCCESS(status)) {
 -         return status;
 -      }
+-   }
+-
+-   // TODO: is this required?
 +      return hr_to_nt(gpu, gpu->ddicb->pKTCallbacks->pfnDeallocateCb(
 +                              gpu->ddicb->hRTDevice, &destroy));
-    }
- 
--   // TODO: is this required?
++   }
++
 +   D3DKMT_DESTROYALLOCATION destroy = {
 +      .hDevice = gpu->d3dkmt.device,
 +      .hResource = res_kmt,
@@ -4783,7 +5109,7 @@ diff --git a/src/virtio/vulkan/vn_renderer_virtgpu_win32.c b/src/virtio/vulkan/v
  }
  
  static NTSTATUS
-@@ -1249,8 +1703,7 @@
+@@ -1249,8 +1750,7 @@
        return VK_ERROR_INITIALIZATION_FAILED;
     }
  
@@ -4793,7 +5119,7 @@ diff --git a/src/virtio/vulkan/vn_renderer_virtgpu_win32.c b/src/virtio/vulkan/v
  
     /* implied by CONTEXT_INIT uapi */
     gpu->max_timeline_count = 64;
-@@ -1379,6 +1832,18 @@
+@@ -1379,6 +1879,18 @@
           (void *)GetProcAddress(gdi32lib, "D3DKMTOpenAdapterFromHdc");
        gpu->d3dkmt.cb.closeAdapter =
           (void *)GetProcAddress(gdi32lib, "D3DKMTCloseAdapter");
@@ -4812,7 +5138,7 @@ diff --git a/src/virtio/vulkan/vn_renderer_virtgpu_win32.c b/src/virtio/vulkan/v
  
        NTSTATUS status = virtgpu_find_adapter(gpu);
        if (!NT_SUCCESS(status)) {
-@@ -1459,6 +1924,8 @@
+@@ -1459,6 +1971,8 @@
        size_t total_size = alloc_list_off + sizeof(D3DDDI_OPENALLOCATIONINFO) *
                                                query.NumAllocations;
        void *data = calloc(total_size, 1);
@@ -4821,7 +5147,7 @@ diff --git a/src/virtio/vulkan/vn_renderer_virtgpu_win32.c b/src/virtio/vulkan/v
        uintptr_t p = (uintptr_t)data;
  
        void *runtime = (void *)(p + runtime_data_off);
-@@ -1496,16 +1963,26 @@
+@@ -1496,16 +2010,26 @@
        *alloc = alloc_list[0].hAllocation;
        *res_kmt_local = open.hResource;
  
@@ -4849,7 +5175,7 @@ diff --git a/src/virtio/vulkan/vn_renderer_virtgpu_win32.c b/src/virtio/vulkan/v
           goto end;
        }
        *res_info = res_esc.ResourceInfo;
-@@ -1546,11 +2023,21 @@
+@@ -1546,11 +2070,21 @@
        virtgpu_ioctl_open_resource(gpu, kmt_global, &alloc, &kmt_local, &res_info, d3d_open);
     if (!NT_SUCCESS(status)) {
        vn_log(gpu->instance, "failed to open resource: 0x%lx", status);
@@ -4871,7 +5197,7 @@ diff --git a/src/virtio/vulkan/vn_renderer_virtgpu_win32.c b/src/virtio/vulkan/v
     bo = util_sparse_array_get(&gpu->bo_array, alloc);
  
     /* Upon import, blob_flags is not passed to the kernel and is only for
-@@ -1624,6 +2111,8 @@
+@@ -1624,6 +2158,8 @@
           },
           .alloc = alloc,
           .blob_flags = blob_flags,
@@ -4880,7 +5206,7 @@ diff --git a/src/virtio/vulkan/vn_renderer_virtgpu_win32.c b/src/virtio/vulkan/v
        };
     }
     if (gpu->ddicb != NULL) {
-@@ -1640,6 +2129,9 @@
+@@ -1640,6 +2176,9 @@
     return VK_SUCCESS;
  
  fail:
@@ -4890,7 +5216,7 @@ diff --git a/src/virtio/vulkan/vn_renderer_virtgpu_win32.c b/src/virtio/vulkan/v
     mtx_unlock(&gpu->win32_handle_import_mutex);
     return VK_ERROR_INVALID_EXTERNAL_HANDLE;
  }
-@@ -1668,9 +2160,11 @@
+@@ -1668,9 +2207,11 @@
     }
  
     D3DKMT_HANDLE alloc, kmt_local, kmt_global;
@@ -4903,7 +5229,7 @@ diff --git a/src/virtio/vulkan/vn_renderer_virtgpu_win32.c b/src/virtio/vulkan/v
     if (!NT_SUCCESS(status)) {
        vn_log(gpu->instance,
               "RESOURCE_CREATE_BLOB failed: type=%u, flags=%u, size=%zu, "
-@@ -1688,10 +2182,11 @@
+@@ -1688,10 +2229,11 @@
        VIOGPU_BLOB_FLAG_USE_MAPPABLE | VIOGPU_BLOB_FLAG_USE_SHAREABLE;
     if ((blob_flags & mappable_and_shareable) == mappable_and_shareable) {
        VIOGPU_ESCAPE res_info = {
@@ -4916,7 +5242,7 @@ diff --git a/src/virtio/vulkan/vn_renderer_virtgpu_win32.c b/src/virtio/vulkan/v
           },
        };
  
-@@ -1725,7 +2220,11 @@
+@@ -1725,7 +2267,11 @@
        },
        .alloc = alloc,
        .blob_flags = blob_flags,
@@ -4928,7 +5254,7 @@ diff --git a/src/virtio/vulkan/vn_renderer_virtgpu_win32.c b/src/virtio/vulkan/v
  
     if (gpu->ddicb != NULL) {
        bo->h = h;
-@@ -1759,6 +2258,47 @@
+@@ -1759,6 +2305,47 @@
     // TODO: check if this is true
  }
  
@@ -4976,7 +5302,7 @@ diff --git a/src/virtio/vulkan/vn_renderer_virtgpu_win32.c b/src/virtio/vulkan/v
  static void *
  virtgpu_bo_map(struct vn_renderer *renderer,
                 struct vn_renderer_bo *_bo,
-@@ -1769,16 +2309,27 @@
+@@ -1769,16 +2356,27 @@
     struct virtgpu_bo *bo = (struct virtgpu_bo *)_bo;
     const bool mappable = bo->blob_flags & VIOGPU_BLOB_FLAG_USE_MAPPABLE;
  
@@ -5001,16 +5327,17 @@ diff --git a/src/virtio/vulkan/vn_renderer_virtgpu_win32.c b/src/virtio/vulkan/v
 +      if (!NT_SUCCESS(status))
           vn_log(gpu->instance, "failed to map blob resource: 0x%lx", status);
 -      }
-    }
+-   }
 -
 -   return bo->base.mmap_ptr;
++   }
 +   void *ptr = bo->base.mmap_ptr;
 +   mtx_unlock(&gpu->win32_handle_import_mutex);
 +   return ptr;
  }
  
  static void *
-@@ -1801,6 +2352,26 @@
+@@ -1801,6 +2399,26 @@
        return NULL /* TODO */;
  }
  
@@ -5037,7 +5364,7 @@ diff --git a/src/virtio/vulkan/vn_renderer_virtgpu_win32.c b/src/virtio/vulkan/v
  static bool
  virtgpu_bo_destroy(struct vn_renderer *renderer, struct vn_renderer_bo *_bo)
  {
-@@ -1817,9 +2388,14 @@
+@@ -1817,9 +2435,14 @@
        return false;
     }
  
@@ -5054,7 +5381,7 @@ diff --git a/src/virtio/vulkan/vn_renderer_virtgpu_win32.c b/src/virtio/vulkan/v
     }
  
     /* Set alloc and res to 0 to indicate that the bo is invalid. Must be set
-@@ -1981,8 +2557,15 @@
+@@ -1981,8 +2604,15 @@
     struct virtgpu *gpu = (struct virtgpu *)renderer;
     struct virtgpu_shmem *shmem = (struct virtgpu_shmem *)_shmem;
  
@@ -5072,7 +5399,7 @@ diff --git a/src/virtio/vulkan/vn_renderer_virtgpu_win32.c b/src/virtio/vulkan/v
     virtgpu_ioctl_resource_destroy_blob(gpu, shmem->alloc, shmem->kmt,
                                         shmem->h);
  }
-@@ -2015,14 +2598,19 @@
+@@ -2015,14 +2645,19 @@
     HANDLE h = NULL; /* This is a device allocation */
     D3DKMT_HANDLE alloc, kmt;
  
@@ -5086,17 +5413,18 @@ diff --git a/src/virtio/vulkan/vn_renderer_virtgpu_win32.c b/src/virtio/vulkan/v
 +   if (!NT_SUCCESS(status)) {
 +      vn_log(gpu->instance, "vgpu: shmem create_blob(%zu) failed: 0x%lx", size, status);
        return NULL;
-+   }
- 
+-
 -   void *ptr = NULL;
 -   status = virtgpu_ioctl_lock(gpu, alloc, &ptr);
++   }
++
 +   const bool kmd_mapped = ptr != NULL;
 +   if (!kmd_mapped)
 +      status = virtgpu_ioctl_lock(gpu, alloc, &ptr);
     if (!NT_SUCCESS(status)) {
        virtgpu_ioctl_resource_destroy_blob(gpu, alloc, kmt, h);
        vn_log(gpu->instance, "failed to map blob resource: 0x%lx", status);
-@@ -2039,7 +2627,12 @@
+@@ -2039,7 +2674,12 @@
           .mmap_ptr = ptr,
        },
        .alloc = alloc,
@@ -5109,10 +5437,11 @@ diff --git a/src/virtio/vulkan/vn_renderer_virtgpu_win32.c b/src/virtio/vulkan/v
  
     if (gpu->ddicb != NULL) {
        shmem->h = h;
-@@ -2108,6 +2701,18 @@
+@@ -2107,6 +2747,18 @@
+ 
     assert(capset->supports_multiple_timelines);
     info->max_timeline_count = gpu->max_timeline_count;
- 
++
 +   /* vgpu: KVM ignores the guest PAT for host RAM by default, so the guest
 +    * maps everything write-back while the host GPU writes uncached/WC system
 +    * memory without snooping: only HOST_CACHED types stay coherent.  Set
@@ -5124,11 +5453,10 @@ diff --git a/src/virtio/vulkan/vn_renderer_virtgpu_win32.c b/src/virtio/vulkan/v
 +
 +   /* the win32 WSI blits on the present queue (CPU present path) */
 +   info->no_async_present = true;
-+
+ 
     /* Use guest blob allocations from dedicated heap (Host visible memory) */
     //if (gpu->bo_blob_mem == VIOGPU_BLOB_MEM_HOST3D && capset->use_guest_vram)
-    //   info->has_guest_vram = true;
-@@ -2167,9 +2772,16 @@
+@@ -2167,9 +2819,16 @@
     struct virtgpu *gpu = (struct virtgpu *)renderer;
  
     vn_renderer_shmem_cache_fini(&gpu->shmem_cache);
@@ -5145,7 +5473,7 @@ diff --git a/src/virtio/vulkan/vn_renderer_virtgpu_win32.c b/src/virtio/vulkan/v
     if (gpu->d3dkmt.device)
        virtgpu_ioctl_destroy_device(gpu);
     if (gpu->d3dkmt.adapter)
-@@ -2179,6 +2791,7 @@
+@@ -2179,6 +2838,7 @@
  
     mtx_destroy(&gpu->win32_handle_import_mutex);
     mtx_destroy(&gpu->ctx.lock);
@@ -5153,7 +5481,7 @@ diff --git a/src/virtio/vulkan/vn_renderer_virtgpu_win32.c b/src/virtio/vulkan/v
  
     util_sparse_array_finish(&gpu->shmem_array);
     util_sparse_array_finish(&gpu->bo_array);
-@@ -2199,6 +2812,7 @@
+@@ -2199,6 +2859,7 @@
     mtx_init(&gpu->win32_handle_import_mutex, mtx_plain);
  
     mtx_init(&gpu->ctx.lock, mtx_plain);
@@ -5161,7 +5489,7 @@ diff --git a/src/virtio/vulkan/vn_renderer_virtgpu_win32.c b/src/virtio/vulkan/v
  
     VkResult result = virtgpu_open(gpu, info);
     if (result == VK_SUCCESS)
-@@ -2220,6 +2834,7 @@
+@@ -2220,6 +2881,7 @@
     gpu->base.ops.destroy = virtgpu_destroy;
     gpu->base.ops.submit = virtgpu_submit;
     gpu->base.ops.wait = virtgpu_wait;
@@ -5169,7 +5497,7 @@ diff --git a/src/virtio/vulkan/vn_renderer_virtgpu_win32.c b/src/virtio/vulkan/v
  
     gpu->base.shmem_ops.create = virtgpu_shmem_create;
     gpu->base.shmem_ops.destroy = virtgpu_shmem_destroy;
-@@ -2274,3 +2889,50 @@
+@@ -2274,3 +2936,50 @@
  
     return VK_SUCCESS;
  }
@@ -5221,10 +5549,9 @@ diff --git a/src/virtio/vulkan/vn_renderer_virtgpu_win32.c b/src/virtio/vulkan/v
 +#endif
 +#endif
 diff --git a/src/virtio/vulkan/vn_ring.c b/src/virtio/vulkan/vn_ring.c
-index 5bbe8bd..1f33c8b 100644
 --- a/src/virtio/vulkan/vn_ring.c
 +++ b/src/virtio/vulkan/vn_ring.c
-@@ -193,7 +193,11 @@ vn_ring_wait_seqno(struct vn_ring *ring, uint32_t seqno)
+@@ -193,7 +193,11 @@
           vn_relax_fini(&relax_state);
           return;
        }
@@ -5237,7 +5564,7 @@ index 5bbe8bd..1f33c8b 100644
     } while (true);
  }
  
-@@ -236,7 +240,13 @@ vn_ring_wait_space(struct vn_ring *ring, uint32_t size)
+@@ -236,7 +240,13 @@
        struct vn_relax_state relax_state =
           vn_relax_init(ring->instance, VN_RELAX_REASON_RING_SPACE);
        do {
@@ -5252,7 +5579,7 @@ index 5bbe8bd..1f33c8b 100644
           if (vn_ring_has_space(ring, size, &head)) {
              vn_relax_fini(&relax_state);
              return head;
-@@ -623,6 +633,9 @@ vn_ring_submit_locked(struct vn_ring *ring,
+@@ -623,6 +633,9 @@
                        struct vn_renderer_shmem *extra_shmem,
                        uint32_t *ring_seqno)
  {
@@ -5262,7 +5589,25 @@ index 5bbe8bd..1f33c8b 100644
     const bool direct = vn_ring_submission_can_direct(ring, cs);
     if (!direct && cs->storage_type == VN_CS_ENCODER_STORAGE_POINTER) {
        cs = vn_ring_cs_upload_locked(ring, cs);
-@@ -725,7 +738,11 @@ vn_ring_submit_command(struct vn_ring *ring,
+@@ -655,6 +668,17 @@
+       *ring_seqno = seqno;
+ 
+    return VK_SUCCESS;
++}
++
++uint32_t
++vn_ring_snapshot_tail(struct vn_ring *ring, uint32_t *pending)
++{
++   mtx_lock(&ring->mutex);
++   const uint32_t tail = atomic_load_explicit(ring->shared.tail, memory_order_acquire);
++   if (pending)
++      *pending = !vn_ring_get_seqno_status(ring, tail);
++   mtx_unlock(&ring->mutex);
++   return tail;
+ }
+ 
+ VkResult
+@@ -725,7 +749,11 @@
           submit->reply =
              VN_CS_DECODER_INITIALIZER(reply_ptr, submit->reply_size);
           vn_ring_wait_seqno(ring, submit->ring_seqno);
@@ -5867,3 +6212,16 @@ diff --git a/src/virtio/neptune/triton/tritonView.c b/src/virtio/neptune/triton/
  }
  
  void APIENTRY
+diff --git a/src/virtio/vulkan/vn_ring.h b/src/virtio/vulkan/vn_ring.h
+--- a/src/virtio/vulkan/vn_ring.h
++++ b/src/virtio/vulkan/vn_ring.h
+@@ -61,6 +61,9 @@
+ 
+ void
+ vn_ring_unset_status_bits(struct vn_ring *ring, uint32_t mask);
++
++uint32_t
++vn_ring_snapshot_tail(struct vn_ring *ring, uint32_t *pending);
+ 
+ bool
+ vn_ring_get_seqno_status(struct vn_ring *ring, uint32_t seqno);

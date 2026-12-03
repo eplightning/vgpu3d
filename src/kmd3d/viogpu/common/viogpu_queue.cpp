@@ -930,7 +930,7 @@ void CtrlQueue::CtxResource(bool attach, UINT ctx_id, UINT res_id)
     DbgPrint(TRACE_LEVEL_VERBOSE, ("<--- %s\n", __FUNCTION__));
 }
 
-BOOLEAN CtrlQueue::SubmitCommand(void *cmdbuf, ULONG size, ULONG ctx_id, BOOL has_ring, ULONG ring_idx, void (*complete_cb)(void *, void *, void *), void *complete_ctx, BOOLEAN kick)
+BOOLEAN CtrlQueue::SubmitCommand(void *cmdbuf, ULONG size, ULONG ctx_id, BOOL has_ring, ULONG ring_idx, void (*complete_cb)(void *, void *, void *), void *complete_ctx, BOOLEAN kick, LONGLONG *publishQpc)
 {
     PAGED_CODE();
 
@@ -965,6 +965,7 @@ BOOLEAN CtrlQueue::SubmitCommand(void *cmdbuf, ULONG size, ULONG ctx_id, BOOL ha
 
     vbuf->complete_cb = complete_cb;
     vbuf->complete_ctx = complete_ctx;
+    vbuf->publish_qpc = publishQpc;
 
     QueueBuffer(vbuf, kick);
 
@@ -1506,6 +1507,10 @@ UINT CtrlQueue::QueueBuffer(PGPU_VBUFFER buf, BOOLEAN kick)
     }
     else
     {
+        if (buf->publish_qpc)
+        {
+            *buf->publish_qpc = KeQueryPerformanceCounter(NULL).QuadPart;
+        }
         rc = AddBuf(&sg[0], outcnt, incnt, buf, NULL, 0);
         if (rc < 0 && rc != -1 && outcnt + incnt <= GetQueueSize())
         {
@@ -1589,6 +1594,10 @@ void CtrlQueue::SubmitPendingLocked()
         // Cannot fail: the vbuf built successfully when it was parked and
         // BuildVbufSGList is deterministic in the vbuf's fields.
         BuildVbufSGList(buf, sg, &outcnt, &incnt);
+        if (buf->publish_qpc)
+        {
+            *buf->publish_qpc = KeQueryPerformanceCounter(NULL).QuadPart;
+        }
         if (AddBuf(&sg[0], outcnt, incnt, buf, NULL, 0) < 0)
         {
             break;

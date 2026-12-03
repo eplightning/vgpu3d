@@ -157,6 +157,9 @@ typedef struct _VIOGPU_ADAPTERINFO
 // already completed, or an older KMD): the UMD then falls back to its CPU
 // wait for that frame.  No payload.
 #define VIOGPU_PRESENT_GATE_HINT     0x402
+#define VIOGPU_RING_FENCE            0x403
+#define VIOGPU_SYNC_TIMING           0x404
+#define VIOGPU_SYNC_RING_SAMPLE      0x405
 
 // vgpu: VIOGPU_FB_PRESENT copies a finished frame (B8G8R8A8/X8, CPU memory of
 // the calling process) into the KMD's 2D framebuffer resource and scans that
@@ -332,6 +335,46 @@ typedef struct _VIOGPU_GATE_ARM_REQ
     ULONG RingIdx;    // event ring (>= NPT_EVENT_RING_BASE) to carry the fence
     ULONGLONG Token;  // out: gate token for the matching VIOGPU_CMD_GATE
 } VIOGPU_GATE_ARM_REQ;
+
+#define VIOGPU_RING_FENCE_PAYLOAD_SIZE 64
+typedef struct _VIOGPU_RING_FENCE_REQ
+{
+    VIOGPU_UM_HANDLE EventUM;
+    ULONG RingIdx;
+    ULONG CommandSize;
+    UCHAR Command[VIOGPU_RING_FENCE_PAYLOAD_SIZE];
+} VIOGPU_RING_FENCE_REQ;
+
+typedef struct _VIOGPU_SYNC_TIMING_REQ
+{
+    ULONGLONG QpcFrequency;
+    ULONGLONG RingCount;
+    ULONGLONG RingTicks;
+    ULONGLONG SlowRingCount;
+    ULONGLONG RingWithBltCount;
+    ULONGLONG SlowRingWithoutBltCount;
+    ULONGLONG BltCount;
+    ULONGLONG BltTicks;
+    ULONGLONG SlowBltCount;
+    ULONGLONG BltParkedCount;
+    ULONGLONG RingPublishTicks;
+    ULONGLONG RingIrqSamples;
+    ULONGLONG RingIrqToReplyTicks;
+} VIOGPU_SYNC_TIMING_REQ;
+
+#define VIOGPU_SYNC_RING_SAMPLE_COUNT 16
+typedef struct _VIOGPU_SYNC_RING_SAMPLE_REQ
+{
+    ULONG Index;
+    ULONG Context;
+    ULONG Ring;
+    ULONG PayloadSize;
+    ULONGLONG Fence;
+    ULONGLONG QpcFrequency;
+    ULONGLONG SubmitToPublish;
+    ULONGLONG PublishToReply;
+    ULONGLONG LastIrqToReply;
+} VIOGPU_SYNC_RING_SAMPLE_REQ;
 #pragma pack()
 
 #pragma pack(1)
@@ -397,6 +440,9 @@ typedef struct _VIOGPU_ESCAPE
         VIOGPU_PRESENT_FENCE_REQ PresentFence;
 
         VIOGPU_GATE_ARM_REQ GateArm;
+        VIOGPU_RING_FENCE_REQ RingFence;
+        VIOGPU_SYNC_TIMING_REQ SyncTiming;
+        VIOGPU_SYNC_RING_SAMPLE_REQ SyncRingSample;
 
         VIOGPU_FB_PRESENT_REQ FbPresent;
 

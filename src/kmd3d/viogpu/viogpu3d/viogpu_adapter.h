@@ -152,7 +152,38 @@ class VioGpuAdapter final : public HandleBase<"VIOGADAP"_M, VioGpuAdapter>, IVio
         void (*Cb)(void *, void *, void *); // VioGpuCommand::QueueRunningCb
         void *Ctx;
         ULONGLONG Queued;  // KeQueryInterruptTime when queued
+        LONGLONG StartQpc;
     };
+    struct RING_TIMING
+    {
+        VioGpuAdapter *Adapter;
+        PKEVENT Event;
+        LONGLONG StartQpc;
+        LONGLONG PublishQpc;
+        LONG BltEpoch;
+        BOOLEAN BltPending;
+    };
+    static void TimedRingFenceCb(void *context, void *command, void *response);
+    LONGLONG m_SyncQpcFrequency = 0;
+    volatile LONG64 m_SyncRingCount = 0;
+    volatile LONG64 m_SyncRingTicks = 0;
+    volatile LONG64 m_SyncRingPublishTicks = 0;
+    volatile LONG64 m_SyncRingIrqSamples = 0;
+    volatile LONG64 m_SyncRingIrqToReplyTicks = 0;
+    volatile LONG64 m_SyncLastDisplayIrqQpc = 0;
+    volatile LONG64 m_SyncSlowRingCount = 0;
+    volatile LONG64 m_SyncRingWithBltCount = 0;
+    volatile LONG64 m_SyncSlowRingWithoutBltCount = 0;
+    volatile LONG64 m_SyncBltCount = 0;
+    volatile LONG64 m_SyncBltTicks = 0;
+    volatile LONG64 m_SyncSlowBltCount = 0;
+    volatile LONG64 m_SyncBltParkedCount = 0;
+    volatile LONG m_SyncBltEpoch = 0;
+    volatile LONG m_SyncBltInFlight = 0;
+    KSPIN_LOCK m_SyncRingSampleLock;
+    UINT m_SyncRingSampleNext = 0;
+    VIOGPU_SYNC_RING_SAMPLE_REQ m_SyncRingSamples[VIOGPU_SYNC_RING_SAMPLE_COUNT] = {};
+
     KMUTEX m_BltLock;
     LIST_ENTRY m_BltPending; // guarded by m_BltLock
     KEVENT m_BltEvent;
@@ -291,6 +322,7 @@ class VioGpuAdapter final : public HandleBase<"VIOGADAP"_M, VioGpuAdapter>, IVio
     BOOLEAN BltCopyOrDefer(VioGpuAllocation *src, VioGpuAllocation *dst, const VioGpuBltShadow *shadow,
                            const VIOGPU_BLT_CPU_COPY_CMD *body,
                            void (*cb)(void *, void *, void *), void *ctx);
+    void RecordBltParked();
     NTSTATUS SetPointerShape(_In_ CONST DXGKARG_SETPOINTERSHAPE *pSetPointerShape);
     NTSTATUS SetPointerPosition(_In_ CONST DXGKARG_SETPOINTERPOSITION *pSetPointerPosition);
     PDXGKRNL_INTERFACE GetDxgkInterface(void)

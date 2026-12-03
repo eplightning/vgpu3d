@@ -83,6 +83,10 @@ void InitializeDebugPrints(IN PDRIVER_OBJECT DriverObject, IN PUNICODE_STRING Re
 #include "viogpu_device.h"
 
 BOOLEAN g_VioGpuVideoProcessNodeEnabled = FALSE;
+BOOLEAN g_VioGpuParkTerminalWaits = FALSE;
+BOOLEAN g_VioGpuRingFenceEnabled = FALSE;
+BOOLEAN g_VioGpuParkBltCopies = FALSE;
+BOOLEAN g_VioGpuSyncTiming = FALSE;
 
 #pragma code_seg(push)
 #pragma code_seg("PAGE")
@@ -96,6 +100,10 @@ static VOID VioGpuReadDriverParameters(_In_ PUNICODE_STRING pRegistryPath)
     static const WCHAR paramsSuffix[] = L"\\Parameters";
     ULONG debugLevel = 0;
     ULONG videoProcessNode = 0;
+    ULONG parkTerminalWaits = 0;
+    ULONG ringFenceEnabled = 0;
+    ULONG parkBltCopies = 0;
+    ULONG syncTiming = 0;
     ULONG defaultValue = 0;
 
     // Build a NUL-terminated "<service>\Parameters" path for
@@ -110,7 +118,7 @@ static VOID VioGpuReadDriverParameters(_In_ PUNICODE_STRING pRegistryPath)
     RtlCopyMemory(path, pRegistryPath->Buffer, pRegistryPath->Length);
     RtlCopyMemory((PUCHAR)path + pRegistryPath->Length, paramsSuffix, sizeof(paramsSuffix));
 
-    RTL_QUERY_REGISTRY_TABLE query[3];
+    RTL_QUERY_REGISTRY_TABLE query[7];
     RtlZeroMemory(query, sizeof(query));
     // DbgPrint verbosity (TRACE_LEVEL_*).  Absent or 0 keeps the
     // compiled-in level, which is silent unless DBG_VERBOSE was defined --
@@ -124,6 +132,18 @@ static VOID VioGpuReadDriverParameters(_In_ PUNICODE_STRING pRegistryPath)
     query[1] = query[0];
     query[1].Name = (PWSTR)L"VideoProcessNode";
     query[1].EntryContext = &videoProcessNode;
+    query[2] = query[0];
+    query[2].Name = (PWSTR)L"ParkTerminalWaits";
+    query[2].EntryContext = &parkTerminalWaits;
+    query[3] = query[0];
+    query[3].Name = (PWSTR)L"RingFence";
+    query[3].EntryContext = &ringFenceEnabled;
+    query[4] = query[0];
+    query[4].Name = (PWSTR)L"ParkBltCopies";
+    query[4].EntryContext = &parkBltCopies;
+    query[5] = query[0];
+    query[5].Name = (PWSTR)L"SyncTiming";
+    query[5].EntryContext = &syncTiming;
 
     NTSTATUS status = RtlQueryRegistryValues(RTL_REGISTRY_ABSOLUTE, path, query, NULL, NULL);
     ExFreePoolWithTag(path, VIOGPU3D_REGPATH_TAG);
@@ -138,6 +158,10 @@ static VOID VioGpuReadDriverParameters(_In_ PUNICODE_STRING pRegistryPath)
         nDebugLevel = (int)debugLevel;
     }
     g_VioGpuVideoProcessNodeEnabled = videoProcessNode == 1;
+    g_VioGpuParkTerminalWaits = parkTerminalWaits == 1;
+    g_VioGpuRingFenceEnabled = ringFenceEnabled == 1;
+    g_VioGpuParkBltCopies = parkBltCopies == 1;
+    g_VioGpuSyncTiming = syncTiming == 1;
 }
 
 

@@ -12,6 +12,10 @@ enum : UINT
 };
 
 extern BOOLEAN g_VioGpuVideoProcessNodeEnabled;
+extern BOOLEAN g_VioGpuParkTerminalWaits;
+extern BOOLEAN g_VioGpuParkBltCopies;
+extern BOOLEAN g_VioGpuRingFenceEnabled;
+extern BOOLEAN g_VioGpuSyncTiming;
 
 inline UINT VioGpuEngineNodeCount()
 {
@@ -183,6 +187,7 @@ class VioGpuCommand final : public HandleBase<"VIOGCOMM"_M, VioGpuCommand>
     // complete without executing the DMA body.
     BOOLEAN m_NullRendering;
     BOOLEAN m_KmdAuthored;
+    BOOLEAN m_ParkedForCompletion = FALSE;
 
     // Outstanding async submissions where `this` is the complete_ctx.
     // Tracked so the dtor can assert no callback is still pending.
@@ -232,7 +237,8 @@ class VioGpuCommander
     NTSTATUS Start();
     void Stop();
 
-    void CommandFinished();
+    void ParkTerminalWait(VioGpuCommand *command);
+    void CommandFinished(VioGpuCommand *command);
 
     NTSTATUS Patch(const DXGKARG_PATCH *pPatch);
     NTSTATUS SubmitCommand(const DXGKARG_SUBMITCOMMAND *pSubmitCommand);
@@ -242,7 +248,6 @@ class VioGpuCommander
                                                                                                         KIRQL *Irql);
     _IRQL_requires_(DISPATCH_LEVEL) _IRQL_restores_global_(OldIrql, Irql) void UnlockQueue(KIRQL Irql);
 
-    VioGpuCommand *DequeueRunning();
     void QueueRunning(VioGpuCommand *cmd);
 
     VioGpuCommand *DequeueSubmitted();
@@ -276,29 +281,33 @@ class VioGpuCommander
   private:
     static void ThreadWork(PVOID Context);
     void ThreadWorkRoutine(void);
+    VioGpuCommand *DequeueRunning(bool parkedOnly);
 
     VioGpuAdapter *m_pAdapter;
 
     KEVENT m_QueueEvent;
     PETHREAD m_pWorkThread;
-    BOOLEAN m_bStopWorkThread;
+    volatile LONG m_bStopWorkThread;
 
     LIST_ENTRY m_SubmittedQueue;
     LIST_ENTRY m_RunningQueue;
 
     KSPIN_LOCK m_Lock;
 
+    // Only the worker changes slot ownership and parked-node state.
     UINT m_running;
+    UINT m_parked;
 
     KSPIN_LOCK m_StampLock;
     LIST_ENTRY m_StampList;
     volatile LONG64 m_StampCounter;
     ULONGLONG m_StampSecret;
 
-    // Under m_Lock.
+    // Preempt and submission fields are protected by m_Lock.
     struct NODE_QUEUE_STATE
     {
         BOOLEAN PreemptHold;
+        BOOLEAN Parked; // worker-owned, like m_parked
         UINT LastDequeuedFenceId;
         BOOLEAN DropActive;
         UINT DropThroughFenceId;

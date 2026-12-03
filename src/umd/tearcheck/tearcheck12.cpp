@@ -15,6 +15,7 @@
 #include <dxgi1_4.h>
 #include <d3dcompiler.h>
 #include <stdio.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -110,6 +111,49 @@ capture_thread(void *)
     DeleteDC(mem);
     ReleaseDC(NULL, screen);
     return 0;
+}
+
+struct CallTiming {
+    UINT count = 0;
+    LONGLONG ticks = 0;
+    LONGLONG peak = 0;
+
+    void add(LONGLONG start, LONGLONG end)
+    {
+        const LONGLONG elapsed = end - start;
+        ++count;
+        ticks += elapsed;
+        if (elapsed > peak)
+            peak = elapsed;
+    }
+
+    void print(const char *name, double microseconds_per_tick) const
+    {
+        printf("%s: count=%u total_ms=%.1f mean_us=%.1f max_us=%.1f\n",
+               name, count, ticks * microseconds_per_tick / 1000.0,
+               count ? ticks * microseconds_per_tick / count : 0.0,
+               peak * microseconds_per_tick);
+    }
+};
+
+static LONGLONG
+performance_ticks()
+{
+    LARGE_INTEGER ticks;
+    QueryPerformanceCounter(&ticks);
+    return ticks.QuadPart;
+}
+
+static bool
+report_device_loss(ID3D12Device *device, const char *operation, HRESULT result)
+{
+    const HRESULT reason = device->GetDeviceRemovedReason();
+    if (SUCCEEDED(reason) && result != DXGI_ERROR_DEVICE_REMOVED && result != DXGI_ERROR_DEVICE_RESET)
+        return false;
+
+    printf("D3D12 device lost at %s: result=0x%08lx reason=0x%08lx\n", operation,
+           static_cast<unsigned long>(result), static_cast<unsigned long>(reason));
+    return true;
 }
 
 int
@@ -232,9 +276,21 @@ main(int argc, char **argv)
     dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc[0], pso, IID_PPV_ARGS(&cl));
     cl->Close();
     ID3D12Fence *fence;
-    dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence));
+    if (FAILED(dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)))) {
+        printf("[FAIL] CreateFence\n");
+        return 1;
+    }
     HANDLE ev = CreateEventA(NULL, FALSE, FALSE, NULL);
+    if (!ev) {
+        printf("[FAIL] CreateEvent\n");
+        return 1;
+    }
     UINT64 fv = 0;
+    LARGE_INTEGER frequency;
+    QueryPerformanceFrequency(&frequency);
+    CallTiming submit, present, signal, backbuffer_wait;
+    bool fence_ok = true;
+    bool device_lost = false;
 
     HANDLE cap = CreateThread(NULL, 0, capture_thread, NULL, 0, NULL);
     const ULONGLONG start = GetTickCount64(), end = start + (ULONGLONG)seconds * 1000;
@@ -246,12 +302,34 @@ main(int argc, char **argv)
             DispatchMessageA(&msg);
         }
         UINT i = sc->GetCurrentBackBufferIndex();
-        if (fence->GetCompletedValue() < used[i]) {
-            fence->SetEventOnCompletion(used[i], ev);
-            WaitForSingleObject(ev, INFINITE);
+        const UINT64 ready_value = fence->GetCompletedValue();
+        if (ready_value == UINT64_MAX) {
+            device_lost = report_device_loss(dev, "GetCompletedValue", DXGI_ERROR_DEVICE_REMOVED);
+            break;
         }
-        alloc[i]->Reset();
-        cl->Reset(alloc[i], pso);
+        if (ready_value < used[i]) {
+            const LONGLONG wait_start = performance_ticks();
+            const HRESULT registered = fence->SetEventOnCompletion(used[i], ev);
+            const bool ready = SUCCEEDED(registered) && WaitForSingleObject(ev, 3000) == WAIT_OBJECT_0;
+            backbuffer_wait.add(wait_start, performance_ticks());
+            if (!ready) {
+                device_lost = report_device_loss(dev, "back-buffer fence", registered);
+                if (!device_lost)
+                    printf("[FAIL] backbuffer fence did not complete\n");
+                fence_ok = false;
+                break;
+            }
+        }
+        HRESULT reset = alloc[i]->Reset();
+        if (SUCCEEDED(reset))
+            reset = cl->Reset(alloc[i], pso);
+        if (FAILED(reset)) {
+            device_lost = report_device_loss(dev, "command list reset", reset);
+            if (!device_lost)
+                printf("[FAIL] command list reset\n");
+            fence_ok = false;
+            break;
+        }
         D3D12_RESOURCE_BARRIER b = {};
         b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
         b.Transition.pResource = bb[i];
@@ -275,23 +353,60 @@ main(int argc, char **argv)
         b.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
         b.Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
         cl->ResourceBarrier(1, &b);
-        cl->Close();
-        ID3D12CommandList *lists[] = { cl };
-        queue->ExecuteCommandLists(1, lists);
-        HRESULT phr = sc->Present(interval, 0);
-        if (phr == DXGI_ERROR_DEVICE_REMOVED || phr == DXGI_ERROR_DEVICE_RESET) {
-            /* adapter restarts (driver updates) remove the device; stop cleanly */
-            printf("device lost at present: 0x%08lx (removed reason 0x%08lx)\n", (unsigned long)phr,
-                   (unsigned long)dev->GetDeviceRemovedReason());
+        const HRESULT closed = cl->Close();
+        if (FAILED(closed)) {
+            device_lost = report_device_loss(dev, "command list close", closed);
+            if (!device_lost)
+                printf("[FAIL] command list close\n");
+            fence_ok = false;
             break;
         }
-        queue->Signal(fence, ++fv);
+        ID3D12CommandList *lists[] = { cl };
+        const LONGLONG submit_start = performance_ticks();
+        queue->ExecuteCommandLists(1, lists);
+        const LONGLONG present_start = performance_ticks();
+        submit.add(submit_start, present_start);
+        const HRESULT phr = sc->Present(interval, 0);
+        present.add(present_start, performance_ticks());
+        if (FAILED(phr)) {
+            device_lost = report_device_loss(dev, "Present", phr);
+            if (!device_lost)
+                printf("[FAIL] Present\n");
+            fence_ok = false;
+            break;
+        }
+        const LONGLONG signal_start = performance_ticks();
+        const HRESULT signaled = queue->Signal(fence, ++fv);
+        signal.add(signal_start, performance_ticks());
+        if (FAILED(signaled)) {
+            device_lost = report_device_loss(dev, "queue signal", signaled);
+            if (!device_lost)
+                printf("[FAIL] command queue signal\n");
+            fence_ok = false;
+            break;
+        }
         used[i] = fv;
         frame++;
     }
-    queue->Signal(fence, ++fv);
-    fence->SetEventOnCompletion(fv, ev);
-    WaitForSingleObject(ev, 5000);
+    if (!device_lost) {
+        HRESULT hr = fence_ok ? queue->Signal(fence, ++fv) : E_FAIL;
+        if (SUCCEEDED(hr))
+            hr = fence->SetEventOnCompletion(fv, ev);
+        const UINT64 completed = SUCCEEDED(hr) && WaitForSingleObject(ev, 3000) == WAIT_OBJECT_0
+            ? fence->GetCompletedValue() : 0;
+        fence_ok = completed >= fv && completed != UINT64_MAX;
+        if (!fence_ok)
+            device_lost = report_device_loss(dev, "final fence", completed == UINT64_MAX ? DXGI_ERROR_DEVICE_REMOVED : hr);
+        if (!device_lost)
+            printf("[%s] final D3D12 fence: completed=%llu requested=%llu\n",
+                   fence_ok ? "PASS" : "FAIL", completed, fv);
+    }
+    const double microseconds_per_tick = 1e6 / frequency.QuadPart;
+    submit.print("ExecuteCommandLists", microseconds_per_tick);
+    present.print("Present", microseconds_per_tick);
+    signal.print("QueueSignal", microseconds_per_tick);
+    backbuffer_wait.print("BackBufferWait", microseconds_per_tick);
+    CloseHandle(ev);
     if (fs == 2)
         sc->SetFullscreenState(FALSE, NULL);
     InterlockedExchange(&g_stop, 1);
@@ -302,5 +417,26 @@ main(int argc, char **argv)
     printf("captures %ld: red %ld, blue %ld, mixed %ld, mostly-other %ld\n", g_captures, g_red, g_blue, g_mixed,
            g_other);
     printf("[%s] mixed-frame captures: %ld of %ld\n", g_mixed ? "FAIL" : "PASS", g_mixed, g_captures);
-    return g_mixed ? 2 : 0;
+    CloseHandle(cap);
+    cl->Release();
+    for (UINT i = 0; i < buffers; i++) {
+        bb[i]->Release();
+        alloc[i]->Release();
+    }
+    sc->Release();
+    sc1->Release();
+    queue->Release();
+    fence->Release();
+    heap->Release();
+    pso->Release();
+    rs->Release();
+    rsb->Release();
+    if (err)
+        err->Release();
+    psb->Release();
+    vsb->Release();
+    fac->Release();
+    dev->Release();
+    FreeLibrary(dc);
+    return device_lost ? 3 : !fence_ok ? 1 : g_mixed ? 2 : 0;
 }

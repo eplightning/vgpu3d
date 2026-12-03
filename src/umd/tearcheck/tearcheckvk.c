@@ -155,6 +155,9 @@ main(int argc, char **argv)
         printf("[FAIL] no Vulkan device\n");
         return 1;
     }
+    VkPhysicalDeviceProperties properties;
+    vkGetPhysicalDeviceProperties(pd, &properties);
+    printf("Vulkan device: %s\n", properties.deviceName);
     float prio = 1.0f;
     VkDeviceQueueCreateInfo qci = { VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, NULL, 0, 0, 1, &prio };
     const char *dext[] = { VK_KHR_SWAPCHAIN_EXTENSION_NAME };
@@ -229,7 +232,10 @@ main(int argc, char **argv)
 
     HANDLE cap = CreateThread(NULL, 0, capture_thread, NULL, 0, NULL);
     const ULONGLONG start = GetTickCount64(), end = start + (ULONGLONG)seconds * 1000;
-    uint32_t frame = 0;
+    uint32_t frame = 0, wait_count = 0;
+    LARGE_INTEGER frequency;
+    QueryPerformanceFrequency(&frequency);
+    LONGLONG wait_ticks = 0, longest_wait = 0;
     MSG msg;
     while (GetTickCount64() < end) {
         while (PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE)) {
@@ -252,11 +258,19 @@ main(int argc, char **argv)
         }
         const int s = frame & 1;
         /* adapter restarts (driver updates) lose the device; stop cleanly */
-        VkResult vr = vkWaitForFences(dev, 1, &fences[s], VK_TRUE, UINT64_MAX);
-        if (vr < 0) {
-            printf("device lost: wait %d\n", vr);
+        LARGE_INTEGER wait_start, wait_end;
+        QueryPerformanceCounter(&wait_start);
+        VkResult vr = vkWaitForFences(dev, 1, &fences[s], VK_TRUE, 3000000000ULL);
+        QueryPerformanceCounter(&wait_end);
+        if (vr != VK_SUCCESS) {
+            printf("[FAIL] vkWaitForFences returned %d\n", vr);
             break;
         }
+        const LONGLONG elapsed = wait_end.QuadPart - wait_start.QuadPart;
+        wait_ticks += elapsed;
+        if (elapsed > longest_wait)
+            longest_wait = elapsed;
+        ++wait_count;
         vkResetFences(dev, 1, &fences[s]);
         uint32_t idx;
         vr = vkAcquireNextImageKHR(dev, sc, UINT64_MAX, acq[s], VK_NULL_HANDLE, &idx);
@@ -300,6 +314,9 @@ main(int argc, char **argv)
     WaitForSingleObject(cap, INFINITE);
     double secs = (GetTickCount64() - start) / 1000.0;
     printf("frames %u (%.1f fps, %d load clears, present mode %d, %u images)\n", frame, frame / secs, load, mode, nimg);
+    if (wait_count)
+        printf("vkWaitForFences: count=%u mean_us=%.1f max_us=%.1f\n", wait_count,
+               wait_ticks * 1e6 / frequency.QuadPart / wait_count, longest_wait * 1e6 / frequency.QuadPart);
     if (recreate > 0)
         printf("swapchain recreated %d times\n", recreated);
     printf("captures %ld: red %ld, blue %ld, mixed %ld, mostly-other %ld\n", g_captures, g_red, g_blue, g_mixed,
