@@ -380,6 +380,7 @@ vgpu_linear_layout(IUnknown *tex, uint64_t *pitch, uint64_t *offset)
 static struct {
    INIT_ONCE once;
    D3DKMT_HANDLE adapter, device;
+   bool shared_bar_views;
    PFND3DKMT_QUERYRESOURCEINFO queryResourceInfo;
    PFND3DKMT_OPENRESOURCE openResource;
    PFND3DKMT_CREATEALLOCATION createAllocation;
@@ -426,6 +427,7 @@ vgpu_kmt_init(PINIT_ONCE once, PVOID param, PVOID *ctx)
          if (NT_SUCCESS(createDevice(&cd))) {
             vgpu_kmt.adapter = infos[i].hAdapter;
             vgpu_kmt.device = cd.hDevice;
+            vgpu_kmt.shared_bar_views = ai.Flags.SharedBarViews;
             continue;
          }
       }
@@ -488,7 +490,7 @@ vgpu_kmt_res_info(D3DKMT_HANDLE global, uint32_t *res_id, uint64_t *size,
 
    VIOGPU_ESCAPE esc;
    memset(&esc, 0, sizeof(esc));
-   esc.Type = VIOGPU_RES_INFO;
+   esc.Type = vgpu_kmt.shared_bar_views ? VIOGPU_RES_QUERY_INFO : VIOGPU_RES_INFO;
    esc.DataLength = sizeof(esc.ResourceInfo);
    esc.ResourceInfo.ResHandle = oai[0].hAllocation;
    /* the creator's (Venus) lookup cookie from the create-time private data:

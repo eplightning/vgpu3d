@@ -3952,25 +3952,24 @@ diff --git a/src/virtio/vulkan/vn_renderer_virtgpu_win32.c b/src/virtio/vulkan/v
     struct vn_renderer_shmem base;
 +   struct virtgpu_va_range guard;
     D3DKMT_HANDLE alloc;
-+   /* vgpu: mmap_ptr is the WDDM2 KMD's RES_INFO UserVa (no D3DKMTLock/MAP_BLOB) */
 +   bool kmd_mapped;
++   bool managed_view;
 +   uint64_t cookie;
     union {
        D3DKMT_HANDLE kmt;
        HANDLE h;
-@@ -42,6 +63,11 @@
+@@ -42,6 +63,10 @@
        HANDLE h;
     } /* resource */;
     uint32_t blob_flags;
 +   bool managed_view;
-+   /* vgpu: WDDM2 KMD's RES_INFO UserVa, used instead of D3DKMTLock */
 +   void *kmd_va;
 +   uint64_t cookie;
 +   struct virtgpu_va_range guard;
  };
  
  struct virtgpu_sync {
-@@ -93,6 +119,13 @@
+@@ -93,6 +118,13 @@
           PFND3DKMT_DESTROYDEVICE destroyDevice;
           PFND3DKMT_OPENADAPTERFROMHDC openAdapterFromHdc;
           PFND3DKMT_CLOSEADAPTER closeAdapter;
@@ -3984,7 +3983,7 @@ diff --git a/src/virtio/vulkan/vn_renderer_virtgpu_win32.c b/src/virtio/vulkan/v
        } cb;
     } d3dkmt;
  
-@@ -112,6 +145,15 @@
+@@ -112,6 +144,15 @@
  
        D3DDDI_PATCHLOCATIONLIST *patch_list;
        size_t patch_size;
@@ -4000,16 +3999,16 @@ diff --git a/src/virtio/vulkan/vn_renderer_virtgpu_win32.c b/src/virtio/vulkan/v
     } ctx;
  
     struct {
-@@ -144,7 +186,7 @@
+@@ -144,7 +185,7 @@
  
     struct vn_renderer_shmem_cache shmem_cache;
  
 -   // bool supports_cross_device;
-+   bool shared_bar_views;
++   bool bar_views;
  };
  
  static inline NTSTATUS
-@@ -157,6 +199,9 @@
+@@ -157,6 +198,9 @@
        return STATUS_NO_MEMORY;
     case E_INVALIDARG:
        return STATUS_INVALID_PARAMETER;
@@ -4019,7 +4018,7 @@ diff --git a/src/virtio/vulkan/vn_renderer_virtgpu_win32.c b/src/virtio/vulkan/v
     default:
        vn_log(gpu->instance, "Unknown HRESULT: %lx", hr);
        return STATUS_INVALID_PARAMETER;
-@@ -550,6 +595,101 @@
+@@ -550,6 +594,101 @@
     return VK_SUCCESS;
  }
  
@@ -4121,7 +4120,7 @@ diff --git a/src/virtio/vulkan/vn_renderer_virtgpu_win32.c b/src/virtio/vulkan/v
  static NTSTATUS
  virtgpu_ioctl_create_context(struct virtgpu *gpu)
  {
-@@ -577,6 +717,9 @@
+@@ -577,6 +716,9 @@
  
        return STATUS_SUCCESS;
     } else {
@@ -4131,7 +4130,7 @@ diff --git a/src/virtio/vulkan/vn_renderer_virtgpu_win32.c b/src/virtio/vulkan/v
        D3DKMT_CREATECONTEXT context = {
           .hDevice = gpu->d3dkmt.device,
           .ClientHint = D3DKMT_CLIENTHINT_VULKAN,
-@@ -663,6 +806,33 @@
+@@ -663,6 +805,33 @@
  static NTSTATUS
  virtgpu_ioctl_signal(struct virtgpu *gpu, HANDLE fence)
  {
@@ -4165,7 +4164,7 @@ diff --git a/src/virtio/vulkan/vn_renderer_virtgpu_win32.c b/src/virtio/vulkan/v
     if (gpu->ddicb != NULL) {
        D3DDDICB_SIGNALSYNCHRONIZATIONOBJECT2 signal = {
             .hContext = gpu->ctx.h,
-@@ -702,6 +872,20 @@
+@@ -702,6 +871,20 @@
        const struct vn_renderer_submit_batch *batch = &submit->batches[i];
        mtx_lock(&gpu->ctx.lock);
  
@@ -4186,7 +4185,7 @@ diff --git a/src/virtio/vulkan/vn_renderer_virtgpu_win32.c b/src/virtio/vulkan/v
        for (uint32_t i = 0; i < submit->bo_count; i++) {
           struct virtgpu_bo *bo = (struct virtgpu_bo *)submit->bos[i];
           assert(bo->alloc != 0);
-@@ -726,18 +910,23 @@
+@@ -726,18 +909,23 @@
           break;
        }
  
@@ -4217,7 +4216,7 @@ diff --git a/src/virtio/vulkan/vn_renderer_virtgpu_win32.c b/src/virtio/vulkan/v
           CloseHandle(fence);
           if (ret != VK_SUCCESS)
              break;
-@@ -774,7 +963,7 @@
+@@ -774,7 +962,7 @@
  }
  
  static NTSTATUS
@@ -4226,7 +4225,7 @@ diff --git a/src/virtio/vulkan/vn_renderer_virtgpu_win32.c b/src/virtio/vulkan/v
  {
     if (gpu->ddicb != NULL) {
        D3DDDICB_ESCAPE escape = {
-@@ -798,6 +987,183 @@
+@@ -798,6 +986,183 @@
  }
  
  static NTSTATUS
@@ -4410,13 +4409,13 @@ diff --git a/src/virtio/vulkan/vn_renderer_virtgpu_win32.c b/src/virtio/vulkan/v
  virtgpu_ioctl_get_caps(struct virtgpu *gpu,
                         uint32_t id,
                         uint32_t version,
-@@ -819,8 +1185,38 @@
+@@ -819,8 +1184,38 @@
  }
  
  static NTSTATUS
 -virtgpu_ioctl_init_map(struct virtgpu *gpu, D3DKMT_HANDLE handle)
 +virtgpu_ioctl_wait(struct virtgpu *gpu)
-+{
+ {
 +   HANDLE fence = CreateEventA(NULL, TRUE, FALSE, NULL);
 +   if (!fence)
 +      return STATUS_NO_MEMORY;
@@ -4435,7 +4434,7 @@ diff --git a/src/virtio/vulkan/vn_renderer_virtgpu_win32.c b/src/virtio/vulkan/v
 +static NTSTATUS
 +virtgpu_ioctl_init_map(struct virtgpu *gpu, D3DKMT_HANDLE handle,
 +                       uint32_t res_id)
- {
++{
 +   if (gpu->ctx.virt) {
 +      const ULONG payload = res_id;
 +      mtx_lock(&gpu->ctx.lock);
@@ -4450,7 +4449,7 @@ diff --git a/src/virtio/vulkan/vn_renderer_virtgpu_win32.c b/src/virtio/vulkan/v
     mtx_lock(&gpu->ctx.lock);
  
     gpu->ctx.alloc_list[0].hAllocation = handle;
-@@ -843,24 +1239,24 @@
+@@ -843,24 +1238,24 @@
        return status;
     }
  
@@ -4489,7 +4488,7 @@ diff --git a/src/virtio/vulkan/vn_renderer_virtgpu_win32.c b/src/virtio/vulkan/v
     mtx_lock(&gpu->ctx.lock);
  
     gpu->ctx.alloc_list[0].hAllocation = handle;
-@@ -883,37 +1279,7 @@
+@@ -883,37 +1278,7 @@
        return status;
     }
  
@@ -4528,7 +4527,7 @@ diff --git a/src/virtio/vulkan/vn_renderer_virtgpu_win32.c b/src/virtio/vulkan/v
  }
  
  #define VIRTGPU_SYNC_OR_RETURN_NTSTATUS(gpu) \
-@@ -924,6 +1290,18 @@
+@@ -924,6 +1289,36 @@
        } \
     } while (0)
  
@@ -4544,10 +4543,28 @@ diff --git a/src/virtio/vulkan/vn_renderer_virtgpu_win32.c b/src/virtio/vulkan/v
 +          (uint32_t)InterlockedIncrement(&counter);
 +}
 +
++static bool
++virtgpu_use_managed_view(struct virtgpu *gpu, uint32_t blob_flags)
++{
++   return gpu->bar_views &&
++          (!(blob_flags & VIOGPU_BLOB_FLAG_USE_SHAREABLE) || gpu->ddicb == NULL);
++}
++
++static NTSTATUS
++virtgpu_ioctl_deallocate_blob(struct virtgpu *gpu, D3DKMT_HANDLE alloc_handle,
++                              D3DKMT_HANDLE res_kmt, HANDLE res_h);
++
++static NTSTATUS
++virtgpu_acquire_view(struct virtgpu *gpu, D3DKMT_HANDLE alloc, uint64_t cookie,
++                    size_t size, void **ptr);
++
++static void
++virtgpu_release_view(struct virtgpu *gpu, D3DKMT_HANDLE alloc, uint64_t cookie);
++
  static NTSTATUS
  virtgpu_ioctl_resource_create_blob(struct virtgpu *gpu,
                                     uint32_t blob_mem,
-@@ -934,29 +1312,51 @@
+@@ -934,29 +1329,51 @@
                                     D3DKMT_HANDLE *alloc_handle,
                                     D3DKMT_HANDLE *res_kmt_local,
                                     D3DKMT_HANDLE *res_kmt_global,
@@ -4573,7 +4590,7 @@ diff --git a/src/virtio/vulkan/vn_renderer_virtgpu_win32.c b/src/virtio/vulkan/v
 +      sizeof(void *) == 4 && gpu->ddicb == NULL &&
 +      blob_flags == VIOGPU_BLOB_FLAG_USE_MAPPABLE;
 +   const bool direct_shared_view =
-+      gpu->shared_bar_views &&
++      gpu->bar_views && gpu->ddicb == NULL &&
 +      blob_flags == (VIOGPU_BLOB_FLAG_USE_MAPPABLE | VIOGPU_BLOB_FLAG_USE_SHAREABLE);
 +   const bool kmd_cpu_map = blob_mem == VIOGPU_BLOB_MEM_HOST3D && blob_id &&
 +      (direct_private_view || direct_shared_view);
@@ -4605,11 +4622,11 @@ diff --git a/src/virtio/vulkan/vn_renderer_virtgpu_win32.c b/src/virtio/vulkan/v
  
     bool is_shareable = !!(blob_flags & VIOGPU_BLOB_FLAG_USE_SHAREABLE);
     bool is_mappable = !!(blob_flags & VIOGPU_BLOB_FLAG_USE_MAPPABLE);
-+   const bool managed_view = gpu->shared_bar_views && is_shareable;
++   const bool managed_view = virtgpu_use_managed_view(gpu, blob_flags);
  
     // TODO: is this required?
     VIRTGPU_SYNC_OR_RETURN_NTSTATUS(gpu);
-@@ -991,6 +1391,7 @@
+@@ -991,6 +1408,7 @@
        };
        NTSTATUS status = gpu->d3dkmt.cb.createAllocation(&alloc);
        if (!NT_SUCCESS(status)) {
@@ -4617,8 +4634,15 @@ diff --git a/src/virtio/vulkan/vn_renderer_virtgpu_win32.c b/src/virtio/vulkan/v
           return status;
        }
        *res_kmt_local = alloc.hResource;
-@@ -1004,26 +1405,54 @@
-    VIRTGPU_SYNC_OR_RETURN_NTSTATUS(gpu);
+@@ -1000,41 +1418,78 @@
+       *alloc_handle = alloc_info.hAllocation;
+    }
+ 
+-   // TODO: is this required?
+-   VIRTGPU_SYNC_OR_RETURN_NTSTATUS(gpu);
++   NTSTATUS status = virtgpu_ioctl_wait(gpu);
++   if (!NT_SUCCESS(status))
++      goto fail;
  
     VIOGPU_ESCAPE res_info = {
 -      .Type = VIOGPU_RES_INFO,
@@ -4633,19 +4657,14 @@ diff --git a/src/virtio/vulkan/vn_renderer_virtgpu_win32.c b/src/virtio/vulkan/v
 -   NTSTATUS status = virtgpu_ioctl_escape(gpu, &res_info);
 -   if (!NT_SUCCESS(status)) {
 -      return status;
--   }
--
--   if (!res_info.ResourceInfo.IsBlob || !res_info.ResourceInfo.IsCreated) {
--      return STATUS_INVALID_PARAMETER;
 +   /* vgpu: the KMD issues RESOURCE_CREATE_BLOB from the in-create open on
 +    * the asynchronous ctrl queue, so right after CreateAllocation the blob
 +    * can still be pending: retry briefly (as Neptune does). */
-+   NTSTATUS status;
 +   for (int attempt = 0;; attempt++) {
 +      status = virtgpu_ioctl_escape(gpu, &res_info);
 +      if (!NT_SUCCESS(status)) {
 +         vn_log(gpu->instance, "vgpu: RES_INFO escape failed: 0x%lx", status);
-+         return status;
++         goto fail;
 +      }
 +      if (res_info.ResourceInfo.IsBlob && res_info.ResourceInfo.IsCreated)
 +         break;
@@ -4653,46 +4672,128 @@ diff --git a/src/virtio/vulkan/vn_renderer_virtgpu_win32.c b/src/virtio/vulkan/v
 +         vn_log(gpu->instance, "vgpu: RES_INFO blob=%d created=%d after %d tries",
 +                (int)res_info.ResourceInfo.IsBlob, (int)res_info.ResourceInfo.IsCreated,
 +                attempt + 1);
-+         return STATUS_INVALID_PARAMETER;
++         status = STATUS_INVALID_PARAMETER;
++         goto fail;
 +      }
 +      Sleep(1);
     }
  
-    *res_id = res_info.ResourceInfo.Id;
- 
--   return is_mappable ? virtgpu_ioctl_init_map(gpu, *alloc_handle)
--                      : STATUS_SUCCESS;
-+   /* vgpu: a WDDM2 KMD maps the blob (host and this process) in RES_INFO and
-+    * returns the CPU VA; D3DKMTLock would hand out system staging pages. */
-+   if (managed_view)
-+      return STATUS_SUCCESS;
+-   if (!res_info.ResourceInfo.IsBlob || !res_info.ResourceInfo.IsCreated) {
+-      return STATUS_INVALID_PARAMETER;
++   *res_id = res_info.ResourceInfo.Id;
 +
++   if (managed_view) {
++      /* Preserve eager private mappings, including transport rings, while
++       * leaving shared views deferred until a client maps the BO. */
++      if (!is_shareable && is_mappable) {
++         status = virtgpu_acquire_view(gpu, *alloc_handle, alloc_priv.Base.LookupCookie,
++                                       blob_size, user_va);
++         if (!NT_SUCCESS(status))
++            goto fail;
++      }
++      return STATUS_SUCCESS;
+    }
+ 
+-   *res_id = res_info.ResourceInfo.Id;
 +   if (is_mappable && res_info.ResourceInfo.UserVa) {
 +      if (user_va)
 +         *user_va = (void *)(uintptr_t)res_info.ResourceInfo.UserVa;
 +      return STATUS_SUCCESS;
 +   }
-+
+ 
+-   return is_mappable ? virtgpu_ioctl_init_map(gpu, *alloc_handle)
+-                      : STATUS_SUCCESS;
 +   if (is_mappable) {
 +      status = virtgpu_ioctl_init_map(gpu, *alloc_handle, *res_id);
-+      if (!NT_SUCCESS(status))
++      if (!NT_SUCCESS(status)) {
 +         vn_log(gpu->instance, "vgpu: init_map (MAP_BLOB render) failed: 0x%lx", status);
++         goto fail;
++      }
 +   }
-+   return is_mappable ? status : STATUS_SUCCESS;
++   return STATUS_SUCCESS;
++
++fail:
++   virtgpu_ioctl_deallocate_blob(gpu, *alloc_handle, *res_kmt_local, NULL);
++   return status;
  }
  
  static NTSTATUS
-@@ -1249,8 +1678,7 @@
+-virtgpu_ioctl_resource_destroy_blob(struct virtgpu *gpu,
+-                                    D3DKMT_HANDLE alloc_handle,
+-                                    D3DKMT_HANDLE res_kmt,
+-                                    HANDLE res_h)
++virtgpu_ioctl_deallocate_blob(struct virtgpu *gpu, D3DKMT_HANDLE alloc_handle,
++                              D3DKMT_HANDLE res_kmt, HANDLE res_h)
+ {
+-   // TODO: is this required?
+-   VIRTGPU_SYNC_OR_RETURN_NTSTATUS(gpu);
+-
+    if (gpu->ddicb != NULL) {
+       D3DDDICB_DEALLOCATE destroy = {
+          .hResource = res_h,
+@@ -1042,31 +1497,30 @@
+          .HandleList = res_h == NULL ? &alloc_handle : NULL,
+       };
+ 
+-      NTSTATUS status = hr_to_nt(gpu,
+-         gpu->ddicb->pKTCallbacks->pfnDeallocateCb(gpu->ddicb->hRTDevice,
+-                                                   &destroy));
+-
+-      if (!NT_SUCCESS(status)) {
+-         return status;
+-      }
+-   } else {
+-      D3DKMT_DESTROYALLOCATION destroy = {
+-         .hDevice = gpu->d3dkmt.device,
+-         .hResource = res_kmt,
+-         .AllocationCount = res_kmt == 0 ? 1 : 0,
+-         .phAllocationList = res_kmt == 0 ? &alloc_handle : NULL,
+-      };
+-
+-      NTSTATUS status = gpu->d3dkmt.cb.destroyAllocation(&destroy);
+-      if (!NT_SUCCESS(status)) {
+-         return status;
+-      }
++      return hr_to_nt(gpu, gpu->ddicb->pKTCallbacks->pfnDeallocateCb(
++                              gpu->ddicb->hRTDevice, &destroy));
+    }
+ 
+-   // TODO: is this required?
++   D3DKMT_DESTROYALLOCATION destroy = {
++      .hDevice = gpu->d3dkmt.device,
++      .hResource = res_kmt,
++      .AllocationCount = res_kmt == 0 ? 1 : 0,
++      .phAllocationList = res_kmt == 0 ? &alloc_handle : NULL,
++   };
++   return gpu->d3dkmt.cb.destroyAllocation(&destroy);
++}
++
++static NTSTATUS
++virtgpu_ioctl_resource_destroy_blob(struct virtgpu *gpu, D3DKMT_HANDLE alloc_handle,
++                                    D3DKMT_HANDLE res_kmt, HANDLE res_h)
++{
+    VIRTGPU_SYNC_OR_RETURN_NTSTATUS(gpu);
+ 
+-   return STATUS_SUCCESS;
++   NTSTATUS status = virtgpu_ioctl_deallocate_blob(gpu, alloc_handle, res_kmt, res_h);
++   if (!NT_SUCCESS(status))
++      return status;
++
++   return virtgpu_ioctl_wait(gpu);
+ }
+ 
+ static NTSTATUS
+@@ -1249,8 +1703,7 @@
        return VK_ERROR_INITIALIZATION_FAILED;
     }
  
 -   /* Don't care about cross-device */
 -   // gpu->supports_cross_device = false;
-+   gpu->shared_bar_views = info.Flags.SharedBarViews && gpu->ddicb == NULL;
++   gpu->bar_views = info.Flags.SharedBarViews;
  
     /* implied by CONTEXT_INIT uapi */
     gpu->max_timeline_count = 64;
-@@ -1379,6 +1807,18 @@
+@@ -1379,6 +1832,18 @@
           (void *)GetProcAddress(gdi32lib, "D3DKMTOpenAdapterFromHdc");
        gpu->d3dkmt.cb.closeAdapter =
           (void *)GetProcAddress(gdi32lib, "D3DKMTCloseAdapter");
@@ -4711,7 +4812,7 @@ diff --git a/src/virtio/vulkan/vn_renderer_virtgpu_win32.c b/src/virtio/vulkan/v
  
        NTSTATUS status = virtgpu_find_adapter(gpu);
        if (!NT_SUCCESS(status)) {
-@@ -1459,6 +1899,8 @@
+@@ -1459,6 +1924,8 @@
        size_t total_size = alloc_list_off + sizeof(D3DDDI_OPENALLOCATIONINFO) *
                                                query.NumAllocations;
        void *data = calloc(total_size, 1);
@@ -4720,7 +4821,7 @@ diff --git a/src/virtio/vulkan/vn_renderer_virtgpu_win32.c b/src/virtio/vulkan/v
        uintptr_t p = (uintptr_t)data;
  
        void *runtime = (void *)(p + runtime_data_off);
-@@ -1496,16 +1938,26 @@
+@@ -1496,16 +1963,26 @@
        *alloc = alloc_list[0].hAllocation;
        *res_kmt_local = open.hResource;
  
@@ -4734,7 +4835,7 @@ diff --git a/src/virtio/vulkan/vn_renderer_virtgpu_win32.c b/src/virtio/vulkan/v
 +
        VIOGPU_ESCAPE res_esc = {
 -         .Type = VIOGPU_RES_INFO,
-+         .Type = gpu->shared_bar_views ? VIOGPU_RES_QUERY_INFO : VIOGPU_RES_INFO,
++         .Type = gpu->bar_views ? VIOGPU_RES_QUERY_INFO : VIOGPU_RES_INFO,
           .DataLength = sizeof(res_esc.ResourceInfo),
           .ResourceInfo = {
               .ResHandle = *alloc,
@@ -4744,11 +4845,11 @@ diff --git a/src/virtio/vulkan/vn_renderer_virtgpu_win32.c b/src/virtio/vulkan/v
  
        status = virtgpu_ioctl_escape(gpu, &res_esc);
        if (!NT_SUCCESS(status)) {
-+         virtgpu_ioctl_resource_destroy_blob(gpu, *alloc, *res_kmt_local, NULL);
++         virtgpu_ioctl_deallocate_blob(gpu, *alloc, *res_kmt_local, NULL);
           goto end;
        }
        *res_info = res_esc.ResourceInfo;
-@@ -1546,11 +1998,21 @@
+@@ -1546,11 +2023,21 @@
        virtgpu_ioctl_open_resource(gpu, kmt_global, &alloc, &kmt_local, &res_info, d3d_open);
     if (!NT_SUCCESS(status)) {
        vn_log(gpu->instance, "failed to open resource: 0x%lx", status);
@@ -4770,26 +4871,26 @@ diff --git a/src/virtio/vulkan/vn_renderer_virtgpu_win32.c b/src/virtio/vulkan/v
     bo = util_sparse_array_get(&gpu->bo_array, alloc);
  
     /* Upon import, blob_flags is not passed to the kernel and is only for
-@@ -1624,6 +2086,8 @@
+@@ -1624,6 +2111,8 @@
           },
           .alloc = alloc,
           .blob_flags = blob_flags,
-+         .managed_view = gpu->shared_bar_views,
++         .managed_view = gpu->bar_views && gpu->ddicb == NULL,
 +         .cookie = res_info.LookupCookie,
        };
     }
     if (gpu->ddicb != NULL) {
-@@ -1640,6 +2104,9 @@
+@@ -1640,6 +2129,9 @@
     return VK_SUCCESS;
  
  fail:
 +   if (!gpu->ddicb && kmt_local &&
 +       (!bo || bo->alloc != alloc || bo->kmt.local != kmt_local))
-+      virtgpu_ioctl_resource_destroy_blob(gpu, alloc, kmt_local, NULL);
++      virtgpu_ioctl_deallocate_blob(gpu, alloc, kmt_local, NULL);
     mtx_unlock(&gpu->win32_handle_import_mutex);
     return VK_ERROR_INVALID_EXTERNAL_HANDLE;
  }
-@@ -1668,9 +2135,11 @@
+@@ -1668,9 +2160,11 @@
     }
  
     D3DKMT_HANDLE alloc, kmt_local, kmt_global;
@@ -4802,12 +4903,12 @@ diff --git a/src/virtio/vulkan/vn_renderer_virtgpu_win32.c b/src/virtio/vulkan/v
     if (!NT_SUCCESS(status)) {
        vn_log(gpu->instance,
               "RESOURCE_CREATE_BLOB failed: type=%u, flags=%u, size=%zu, "
-@@ -1688,10 +2157,11 @@
+@@ -1688,10 +2182,11 @@
        VIOGPU_BLOB_FLAG_USE_MAPPABLE | VIOGPU_BLOB_FLAG_USE_SHAREABLE;
     if ((blob_flags & mappable_and_shareable) == mappable_and_shareable) {
        VIOGPU_ESCAPE res_info = {
 -         .Type = VIOGPU_RES_INFO,
-+         .Type = gpu->shared_bar_views ? VIOGPU_RES_QUERY_INFO : VIOGPU_RES_INFO,
++         .Type = virtgpu_use_managed_view(gpu, blob_flags) ? VIOGPU_RES_QUERY_INFO : VIOGPU_RES_INFO,
           .DataLength = sizeof(res_info.ResourceInfo),
           .ResourceInfo = {
              .ResHandle = alloc,
@@ -4815,11 +4916,11 @@ diff --git a/src/virtio/vulkan/vn_renderer_virtgpu_win32.c b/src/virtio/vulkan/v
           },
        };
  
-@@ -1725,7 +2195,11 @@
+@@ -1725,7 +2220,11 @@
        },
        .alloc = alloc,
        .blob_flags = blob_flags,
-+      .managed_view = gpu->shared_bar_views && (blob_flags & VIOGPU_BLOB_FLAG_USE_SHAREABLE),
++      .managed_view = virtgpu_use_managed_view(gpu, blob_flags),
 +      .kmd_va = kmd_va,
 +      .cookie = cookie,
     };
@@ -4827,60 +4928,89 @@ diff --git a/src/virtio/vulkan/vn_renderer_virtgpu_win32.c b/src/virtio/vulkan/v
  
     if (gpu->ddicb != NULL) {
        bo->h = h;
-@@ -1759,6 +2233,22 @@
+@@ -1759,6 +2258,47 @@
     // TODO: check if this is true
  }
  
 +static void
-+virtgpu_release_view(struct virtgpu *gpu, struct virtgpu_bo *bo)
++virtgpu_release_view(struct virtgpu *gpu, D3DKMT_HANDLE alloc, uint64_t cookie)
 +{
 +   VIOGPU_ESCAPE esc = {
 +      .Type = VIOGPU_RES_RELEASE_VIEW,
 +      .DataLength = sizeof(esc.ResRelease),
 +      .ResRelease = {
-+         .ResHandle = bo->alloc,
-+         .LookupCookie = bo->cookie,
++         .ResHandle = alloc,
++         .LookupCookie = cookie,
 +      },
 +   };
 +   NTSTATUS status = virtgpu_ioctl_escape(gpu, &esc);
 +   if (!NT_SUCCESS(status))
-+      vn_log(gpu->instance, "release shared view failed: 0x%lx", status);
++      vn_log(gpu->instance, "release BAR view failed: 0x%lx", status);
++}
++
++static NTSTATUS
++virtgpu_acquire_view(struct virtgpu *gpu, D3DKMT_HANDLE alloc, uint64_t cookie,
++                    size_t size, void **ptr)
++{
++   VIOGPU_ESCAPE esc = {
++      .Type = VIOGPU_RES_ACQUIRE_VIEW,
++      .DataLength = sizeof(esc.ResourceInfo),
++      .ResourceInfo = {
++         .ResHandle = alloc,
++         .LookupCookie = cookie,
++      },
++   };
++   NTSTATUS status = virtgpu_ioctl_escape(gpu, &esc);
++   if (!NT_SUCCESS(status))
++      return status;
++
++   if (!esc.ResourceInfo.UserVa || esc.ResourceInfo.Size < size) {
++      virtgpu_release_view(gpu, alloc, cookie);
++      return STATUS_INVALID_PARAMETER;
++   }
++
++   *ptr = (void *)(uintptr_t)esc.ResourceInfo.UserVa;
++   return STATUS_SUCCESS;
 +}
 +
  static void *
  virtgpu_bo_map(struct vn_renderer *renderer,
                 struct vn_renderer_bo *_bo,
-@@ -1770,7 +2260,28 @@
+@@ -1769,16 +2309,27 @@
+    struct virtgpu_bo *bo = (struct virtgpu_bo *)_bo;
     const bool mappable = bo->blob_flags & VIOGPU_BLOB_FLAG_USE_MAPPABLE;
  
-    /* not thread-safe but is fine */
+-   /* not thread-safe but is fine */
 -   if (!bo->base.mmap_ptr && mappable) {
++   mtx_lock(&gpu->win32_handle_import_mutex);
 +   if (!bo->base.mmap_ptr && mappable && bo->kmd_va) {
 +      bo->base.mmap_ptr = bo->kmd_va;
 +   } else if (!bo->base.mmap_ptr && mappable && bo->managed_view) {
-+      VIOGPU_ESCAPE esc = {
-+         .Type = VIOGPU_RES_ACQUIRE_VIEW,
-+         .DataLength = sizeof(esc.ResourceInfo),
-+         .ResourceInfo = {
-+            .ResHandle = bo->alloc,
-+            .LookupCookie = bo->cookie,
-+         },
-+      };
-+      NTSTATUS status = virtgpu_ioctl_escape(gpu, &esc);
-+      if (!NT_SUCCESS(status)) {
-+         vn_log(gpu->instance, "map shared view failed: 0x%lx", status);
-+      } else if (esc.ResourceInfo.UserVa && esc.ResourceInfo.Size >= bo->base.mmap_size) {
-+         bo->kmd_va = (void *)(uintptr_t)esc.ResourceInfo.UserVa;
-+         bo->base.mmap_ptr = bo->kmd_va;
++      NTSTATUS status = virtgpu_acquire_view(gpu, bo->alloc, bo->cookie,
++                                             bo->base.mmap_size, &bo->kmd_va);
++      if (NT_SUCCESS(status)) {
 +         virtgpu_va_guard_add(gpu, &bo->guard, bo->kmd_va, bo->base.mmap_size);
++         bo->base.mmap_ptr = bo->kmd_va;
 +      } else {
-+         virtgpu_release_view(gpu, bo);
++         vn_log(gpu->instance, "map BAR view failed: 0x%lx", status);
 +      }
 +   } else if (!bo->base.mmap_ptr && mappable) {
        NTSTATUS status =
           virtgpu_ioctl_lock(gpu, bo->alloc, &bo->base.mmap_ptr);
-       if (!NT_SUCCESS(status)) {
-@@ -1801,6 +2312,26 @@
+-      if (!NT_SUCCESS(status)) {
++      if (!NT_SUCCESS(status))
+          vn_log(gpu->instance, "failed to map blob resource: 0x%lx", status);
+-      }
+    }
+-
+-   return bo->base.mmap_ptr;
++   void *ptr = bo->base.mmap_ptr;
++   mtx_unlock(&gpu->win32_handle_import_mutex);
++   return ptr;
+ }
+ 
+ static void *
+@@ -1801,6 +2352,26 @@
        return NULL /* TODO */;
  }
  
@@ -4907,15 +5037,15 @@ diff --git a/src/virtio/vulkan/vn_renderer_virtgpu_win32.c b/src/virtio/vulkan/v
  static bool
  virtgpu_bo_destroy(struct vn_renderer *renderer, struct vn_renderer_bo *_bo)
  {
-@@ -1817,9 +2348,14 @@
+@@ -1817,9 +2388,14 @@
        return false;
     }
  
 -   if (bo->base.mmap_ptr) {
 +   virtgpu_va_guard_remove(&bo->guard);
 +   if (bo->kmd_va && bo->managed_view)
-+      virtgpu_release_view(gpu, bo);
-+   else if (bo->kmd_va && bo->cookie && !(bo->blob_flags & VIOGPU_BLOB_FLAG_USE_SHAREABLE))
++      virtgpu_release_view(gpu, bo->alloc, bo->cookie);
++   if (bo->kmd_va && bo->cookie && !(bo->blob_flags & VIOGPU_BLOB_FLAG_USE_SHAREABLE))
 +      virtgpu_release_private_window(gpu, bo->alloc, bo->cookie);
 +   if (bo->base.mmap_ptr && !bo->kmd_va) {
        virtgpu_ioctl_unlock(gpu, bo->alloc);
@@ -4924,7 +5054,7 @@ diff --git a/src/virtio/vulkan/vn_renderer_virtgpu_win32.c b/src/virtio/vulkan/v
     }
  
     /* Set alloc and res to 0 to indicate that the bo is invalid. Must be set
-@@ -1981,8 +2517,13 @@
+@@ -1981,8 +2557,15 @@
     struct virtgpu *gpu = (struct virtgpu *)renderer;
     struct virtgpu_shmem *shmem = (struct virtgpu_shmem *)_shmem;
  
@@ -4932,6 +5062,8 @@ diff --git a/src/virtio/vulkan/vn_renderer_virtgpu_win32.c b/src/virtio/vulkan/v
 -   virtgpu_ioctl_destroy_map(gpu, shmem->alloc);
 +   virtgpu_va_guard_remove(&shmem->guard);
 +   if (shmem->kmd_mapped) {
++      if (shmem->managed_view)
++         virtgpu_release_view(gpu, shmem->alloc, shmem->cookie);
 +      virtgpu_release_private_window(gpu, shmem->alloc, shmem->cookie);
 +   } else {
 +      virtgpu_ioctl_unlock(gpu, shmem->alloc);
@@ -4940,7 +5072,7 @@ diff --git a/src/virtio/vulkan/vn_renderer_virtgpu_win32.c b/src/virtio/vulkan/v
     virtgpu_ioctl_resource_destroy_blob(gpu, shmem->alloc, shmem->kmt,
                                         shmem->h);
  }
-@@ -2015,14 +2556,19 @@
+@@ -2015,14 +2598,19 @@
     HANDLE h = NULL; /* This is a device allocation */
     D3DKMT_HANDLE alloc, kmt;
  
@@ -4964,11 +5096,12 @@ diff --git a/src/virtio/vulkan/vn_renderer_virtgpu_win32.c b/src/virtio/vulkan/v
     if (!NT_SUCCESS(status)) {
        virtgpu_ioctl_resource_destroy_blob(gpu, alloc, kmt, h);
        vn_log(gpu->instance, "failed to map blob resource: 0x%lx", status);
-@@ -2039,7 +2585,11 @@
+@@ -2039,7 +2627,12 @@
           .mmap_ptr = ptr,
        },
        .alloc = alloc,
 +      .kmd_mapped = kmd_mapped,
++      .managed_view = virtgpu_use_managed_view(gpu, VIOGPU_BLOB_FLAG_USE_MAPPABLE),
 +      .cookie = cookie,
     };
 +   if (kmd_mapped)
@@ -4976,7 +5109,7 @@ diff --git a/src/virtio/vulkan/vn_renderer_virtgpu_win32.c b/src/virtio/vulkan/v
  
     if (gpu->ddicb != NULL) {
        shmem->h = h;
-@@ -2108,6 +2658,18 @@
+@@ -2108,6 +2701,18 @@
     assert(capset->supports_multiple_timelines);
     info->max_timeline_count = gpu->max_timeline_count;
  
@@ -4995,7 +5128,7 @@ diff --git a/src/virtio/vulkan/vn_renderer_virtgpu_win32.c b/src/virtio/vulkan/v
     /* Use guest blob allocations from dedicated heap (Host visible memory) */
     //if (gpu->bo_blob_mem == VIOGPU_BLOB_MEM_HOST3D && capset->use_guest_vram)
     //   info->has_guest_vram = true;
-@@ -2167,9 +2729,16 @@
+@@ -2167,9 +2772,16 @@
     struct virtgpu *gpu = (struct virtgpu *)renderer;
  
     vn_renderer_shmem_cache_fini(&gpu->shmem_cache);
@@ -5012,7 +5145,7 @@ diff --git a/src/virtio/vulkan/vn_renderer_virtgpu_win32.c b/src/virtio/vulkan/v
     if (gpu->d3dkmt.device)
        virtgpu_ioctl_destroy_device(gpu);
     if (gpu->d3dkmt.adapter)
-@@ -2179,6 +2748,7 @@
+@@ -2179,6 +2791,7 @@
  
     mtx_destroy(&gpu->win32_handle_import_mutex);
     mtx_destroy(&gpu->ctx.lock);
@@ -5020,7 +5153,7 @@ diff --git a/src/virtio/vulkan/vn_renderer_virtgpu_win32.c b/src/virtio/vulkan/v
  
     util_sparse_array_finish(&gpu->shmem_array);
     util_sparse_array_finish(&gpu->bo_array);
-@@ -2199,6 +2769,7 @@
+@@ -2199,6 +2812,7 @@
     mtx_init(&gpu->win32_handle_import_mutex, mtx_plain);
  
     mtx_init(&gpu->ctx.lock, mtx_plain);
@@ -5028,7 +5161,7 @@ diff --git a/src/virtio/vulkan/vn_renderer_virtgpu_win32.c b/src/virtio/vulkan/v
  
     VkResult result = virtgpu_open(gpu, info);
     if (result == VK_SUCCESS)
-@@ -2220,6 +2791,7 @@
+@@ -2220,6 +2834,7 @@
     gpu->base.ops.destroy = virtgpu_destroy;
     gpu->base.ops.submit = virtgpu_submit;
     gpu->base.ops.wait = virtgpu_wait;
@@ -5036,7 +5169,7 @@ diff --git a/src/virtio/vulkan/vn_renderer_virtgpu_win32.c b/src/virtio/vulkan/v
  
     gpu->base.shmem_ops.create = virtgpu_shmem_create;
     gpu->base.shmem_ops.destroy = virtgpu_shmem_destroy;
-@@ -2274,3 +2846,50 @@
+@@ -2274,3 +2889,50 @@
  
     return VK_SUCCESS;
  }

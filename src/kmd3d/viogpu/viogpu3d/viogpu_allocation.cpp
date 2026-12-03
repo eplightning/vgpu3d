@@ -1526,8 +1526,8 @@ NTSTATUS VioGpuAllocation::DxgkCreateAllocation(VioGpuAdapter *adapter, DXGKARG_
                 // these host-backed BAR blobs are effectively pinned.
                 allocationInfo->PreferredSegment.SegmentId0 = 2;
                 allocationInfo->PreferredSegment.Direction0 = 0;
-                // The KMD maps these BAR blobs directly. VidMm cannot mark
-                // a shareable allocation CPU-visible in a non-aperture segment.
+                // The KMD maps these BAR blobs directly. VidMm rejects
+                // CPU-visible shared allocations backed by this non-aperture BAR.
                 const auto &blob = resourceExchange->OptionsBlob;
                 const bool kmdCpuMap = privateDataSize >= sizeof(VIOGPU_CREATE_ALLOCATION_EXCHANGE_FLAGS) &&
                     blob.blob_mem == VIOGPU_BLOB_MEM_HOST3D && blob.blob_id != 0 &&
@@ -1808,21 +1808,22 @@ NTSTATUS VioGpuAllocation::EscapeResourceInfo(VIOGPU_RES_INFO_REQ *resInfo,
         KmdShmemMapping *view = NULL;
         if (m_KmdShmem.Placed)
         {
-            if (acquire && !m_Blob.Mapped && !MapBlobSyncLocked(pMapDevice))
-            {
-                return STATUS_DEVICE_NOT_READY;
-            }
             PEPROCESS self = PsGetCurrentProcess();
             for (KmdShmemMapping *m = m_KmdShmem.Maps; m != NULL; m = m->Next)
             {
                 if (m->Process == self)
                 {
+                    // Keep the old pointer tied to its existing lease until release.
                     if (m->Epoch != epoch)
-                        return STATUS_DEVICE_NOT_READY;
+                        return STATUS_DEVICE_REMOVED;
                     view = m;
                     userVa = m->UserVa;
                     break;
                 }
+            }
+            if (acquire && !m_Blob.Mapped && !MapBlobSyncLocked(pMapDevice))
+            {
+                return STATUS_DEVICE_NOT_READY;
             }
             if (userVa == NULL)
             {
@@ -1895,9 +1896,6 @@ NTSTATUS VioGpuAllocation::EscapeResourceInfo(VIOGPU_RES_INFO_REQ *resInfo,
         }
         if (userVa == NULL)
         {
-            if (m_KmdShmem.Placed)
-            {
-            }
             // Without a mapping the UMD would fall back to D3DKMTLock,
             // which under GpuMmu hands out staging pages -- reads and
             // writes silently land in the wrong memory.  Fail loudly.
