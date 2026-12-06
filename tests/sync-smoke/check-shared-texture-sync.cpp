@@ -80,6 +80,7 @@ enum FenceControl : unsigned {
     KeyedCopyWrite = 4,
     KeyedDrawWrite = 8,
     KeyedDispatchWrite = 16,
+    LegacyShare = 32,
 };
 
 static void trace_stage(const char *stage);
@@ -325,9 +326,14 @@ static bool consume(bool keyed, bool drain_keyed, const wchar_t *dll, HANDLE sha
 {
     Graphics g;
     SharedFence sync;
-    if (!init(g, dll) ||
-        !status("Consumer open NT texture", g.device->OpenSharedResource1(shared, IID_PPV_ARGS(&g.texture))))
+    if (!init(g, dll))
         return false;
+    if (fence_control & LegacyShare) {
+        if (!status("Consumer open legacy texture", g.device->OpenSharedResource(shared, IID_PPV_ARGS(&g.texture))))
+            return false;
+    } else if (!status("Consumer open NT texture", g.device->OpenSharedResource1(shared, IID_PPV_ARGS(&g.texture)))) {
+        return false;
+    }
     trace_stage("consumer before held acquire");
     if (keyed && (!status("Consumer query keyed mutex", g.texture.As(&g.mutex)) ||
                   !status("Consumer acquire held key 1", g.mutex->AcquireSync(1, 80), WAIT_TIMEOUT)))
@@ -390,19 +396,31 @@ static bool produce(bool keyed, bool drain_keyed, bool fenced, const wchar_t *dl
     desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
     if (dispatch)
         desc.BindFlags |= D3D11_BIND_UNORDERED_ACCESS;
-    desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED_NTHANDLE |
-        (keyed ? D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX : D3D11_RESOURCE_MISC_SHARED);
-    ComPtr<IDXGIResource1> resource;
+    const bool legacy = fence_control & LegacyShare;
+    desc.MiscFlags = keyed ? D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX : D3D11_RESOURCE_MISC_SHARED;
+    if (!legacy)
+        desc.MiscFlags |= D3D11_RESOURCE_MISC_SHARED_NTHANDLE;
     SECURITY_ATTRIBUTES inherit = {sizeof(inherit), nullptr, TRUE};
     Handle exported, shared;
-    if (!status("Producer create texture", g.device->CreateTexture2D(&desc, nullptr, &g.texture)) ||
-        !status("Producer query shared resource", g.texture.As(&resource)) ||
-        !status("Producer export NT handle", resource->CreateSharedHandle(nullptr,
-                 DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE, nullptr, &exported.value)))
+    HANDLE peer_handle = nullptr;
+    if (!status("Producer create texture", g.device->CreateTexture2D(&desc, nullptr, &g.texture)))
         return false;
-    const HANDLE self = GetCurrentProcess();
-    if (!DuplicateHandle(self, exported.value, self, &shared.value, 0, TRUE, DUPLICATE_SAME_ACCESS))
-        return status("Make a transferable NT handle", HRESULT_FROM_WIN32(GetLastError()));
+    if (legacy) {
+        ComPtr<IDXGIResource> resource;
+        if (!status("Producer query legacy resource", g.texture.As(&resource)) ||
+            !status("Producer get legacy handle", resource->GetSharedHandle(&peer_handle)))
+            return false;
+    } else {
+        ComPtr<IDXGIResource1> resource;
+        if (!status("Producer query shared resource", g.texture.As(&resource)) ||
+            !status("Producer export NT handle", resource->CreateSharedHandle(nullptr,
+                     DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE, nullptr, &exported.value)))
+            return false;
+        const HANDLE self = GetCurrentProcess();
+        if (!DuplicateHandle(self, exported.value, self, &shared.value, 0, TRUE, DUPLICATE_SAME_ACCESS))
+            return status("Make a transferable NT handle", HRESULT_FROM_WIN32(GetLastError()));
+        peer_handle = shared.value;
+    }
     if (keyed && (!status("Producer query keyed mutex", g.texture.As(&g.mutex)) ||
                   !status("Producer acquire initial key 0", g.mutex->AcquireSync(0, wait_ms))))
         return false;
@@ -418,7 +436,7 @@ static bool produce(bool keyed, bool drain_keyed, bool fenced, const wchar_t *dl
     wchar_t command[3 * MAX_PATH];
     const int length = swprintf(command, ARRAYSIZE(command), L"\"%ls\" --consumer %u %u \"%ls\" %llu %llu %llu %llu %u",
         peer, unsigned(keyed), unsigned(drain_keyed), peer_dll,
-        static_cast<unsigned long long>(reinterpret_cast<UINT_PTR>(shared.value)),
+        static_cast<unsigned long long>(reinterpret_cast<UINT_PTR>(peer_handle)),
         static_cast<unsigned long long>(reinterpret_cast<UINT_PTR>(ready.value)),
         static_cast<unsigned long long>(reinterpret_cast<UINT_PTR>(release.value)),
         static_cast<unsigned long long>(reinterpret_cast<UINT_PTR>(shared_fence.value)), fence_control);
@@ -565,6 +583,35 @@ static bool keyed_draw_burst(int draws)
     return release_key(g, "Release keyed draw target", 1);
 }
 
+static bool check_get_dc()
+{
+    Graphics g;
+    if (!init(g, L"-"))
+        return false;
+
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width = desc.Height = side;
+    desc.MipLevels = desc.ArraySize = desc.SampleDesc.Count = 1;
+    desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    desc.BindFlags = D3D11_BIND_RENDER_TARGET;
+    desc.MiscFlags = D3D11_RESOURCE_MISC_GDI_COMPATIBLE;
+    ComPtr<IDXGISurface1> surface;
+    if (!status("Create GDI surface", g.device->CreateTexture2D(&desc, nullptr, &g.texture)) ||
+        !status("Query IDXGISurface1", g.texture.As(&surface)) ||
+        !paint(g, true, 0))
+        return false;
+
+    HDC dc = nullptr;
+    trace_stage("before GetDC");
+    const HRESULT hr = surface->GetDC(FALSE, &dc);
+    trace_stage("after GetDC");
+    if (!status("GetDC", hr))
+        return false;
+    const COLORREF pixel = GetPixel(dc, 0, 0);
+    printf("GetDC readback: %08lx\n", static_cast<unsigned long>(pixel));
+    return status("ReleaseDC", surface->ReleaseDC(nullptr)) && pixel == RGB(255, 0, 0);
+}
+
 int wmain(int argc, wchar_t **argv)
 {
     setvbuf(stdout, nullptr, _IONBF, 0);
@@ -575,6 +622,8 @@ int wmain(int argc, wchar_t **argv)
                        parse_handle(argv[6]), parse_handle(argv[7]), parse_handle(argv[8]),
                        static_cast<unsigned>(wcstoul(argv[9], nullptr, 10))) ? 0 : 1;
     }
+    if (argc == 2 && !wcscmp(argv[1], L"--get-dc"))
+        return check_get_dc() ? 0 : 1;
     if (argc == 2 && !wcscmp(argv[1], L"--idle-shared-draw")) {
         const bool pass = draw_with_idle_shared_texture();
         printf("PrivateDrawWithIdleSharedTexture: %s\n", pass ? "PASS" : "FAIL");
@@ -599,12 +648,14 @@ int wmain(int argc, wchar_t **argv)
     const bool cpu_wait = !wcscmp(argv[1], L"fence-cpu-wait") || !wcscmp(argv[1], L"fence-drain-cpu-wait");
     const bool drain_producer = !wcscmp(argv[1], L"fence-drain") || !wcscmp(argv[1], L"fence-drain-cpu-wait");
     const bool fenced = cpu_wait || drain_producer || !wcscmp(argv[1], L"fence");
-    const unsigned fence_control = (cpu_wait ? unsigned(FenceCpuWait) : 0) |
+    const bool legacy = !wcscmp(argv[1], L"legacy");
+    const unsigned fence_control = (legacy ? unsigned(LegacyShare) : 0) |
+                                   (cpu_wait ? unsigned(FenceCpuWait) : 0) |
                                    (drain_producer ? unsigned(FenceDrainProducer) : 0) |
                                    (keyed_copy ? unsigned(KeyedCopyWrite) : 0) |
                                    (keyed_draw ? unsigned(KeyedDrawWrite) : 0) |
                                    (keyed_dispatch ? unsigned(KeyedDispatchWrite) : 0);
-    if (!keyed && !fenced && wcscmp(argv[1], L"control"))
+    if (!keyed && !fenced && !legacy && wcscmp(argv[1], L"control"))
         return 2;
     const bool pass = produce(keyed, drain_keyed, fenced, argv[2], argv[3], argv[4], fence_control);
     const char *result_name = keyed ? "KeyedMutexRoundTrip" : fenced ? "SharedFenceRoundTrip" : "SharedTextureControl";

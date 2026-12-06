@@ -1,6 +1,7 @@
-param([switch]$RestartAdapter, [switch]$Readiness, [switch]$PrivateImport, [switch]$CheckDefault, [switch]$CompareOptIn, [switch]$CheckBindings, [switch]$SeparateWait, [switch]$CompareKeyedRelay, [switch]$KeyedScaling, [string]$DriverVersion = "1.0.26335.2468")
+param([switch]$RestartAdapter, [switch]$Readiness, [switch]$PrivateImport, [switch]$CheckDefault, [switch]$CheckDefaultHistory, [switch]$CompareOptIn, [switch]$CheckBindings, [switch]$SeparateWait, [switch]$CompareKeyedRelay, [switch]$KeyedScaling, [switch]$BoundaryOnly, [switch]$HistoryScaling, [string]$ResultDirectory, [string]$DriverVersion = "1.0.26335.2468")
 
 $ErrorActionPreference = 'Stop'
+if ($CheckDefaultHistory) { $CheckDefault = $true }
 $adapter = Get-CimInstance Win32_VideoController | Where-Object {
     $_.PNPDeviceID -like 'PCI\VEN_1AF4&DEV_1050*' -and
     $_.DriverVersion -eq $DriverVersion -and $_.ConfigManagerErrorCode -eq 0
@@ -8,15 +9,20 @@ $adapter = Get-CimInstance Win32_VideoController | Where-Object {
 if (!$adapter) { throw "Expected a healthy VirtIO GPU adapter on $DriverVersion." }
 
 $started = Get-Date
-$folder = Join-Path ([Environment]::GetFolderPath('Desktop')) ('vgpu-explicit-fence-{0:yyyyMMdd-HHmmss-fff}' -f (Get-Date))
-$null = New-Item -ItemType Directory -Path $folder
+$folder = if ($ResultDirectory) { $ResultDirectory } else {
+    Join-Path ([Environment]::GetFolderPath('Desktop')) ('vgpu-explicit-fence-{0:yyyyMMdd-HHmmss-fff}' -f (Get-Date))
+}
+$null = New-Item -ItemType Directory -Path $folder -Force
 $summary = Join-Path $folder 'summary.txt'
 "DriverVersion=$($adapter.DriverVersion)" | Set-Content -LiteralPath $summary -Encoding UTF8
 foreach ($name in 'VK_DRIVER_FILES','VK_ICD_FILENAMES','VK_ADD_DRIVER_FILES') {
     Remove-Item -LiteralPath "Env:$name" -ErrorAction SilentlyContinue
 }
 if ($CheckDefault) {
-    Remove-Item Env:VGPU_D3D11_EXPLICIT_FENCE, Env:VGPU_D3D11_SHARED_ORDER -ErrorAction SilentlyContinue
+    foreach ($name in 'VGPU_D3D11_EXPLICIT_FENCE','VGPU_D3D11_SHARED_ORDER','VGPU_D3D11_RESOLVE_HISTORY',
+        'VGPU_D3D11_RESOLVE_ORDER','VGPU_D3D11_SHARED_BINDINGS','VGPU_D3D11_SEPARATE_WAIT_CONTEXT') {
+        Remove-Item -LiteralPath "Env:$name" -ErrorAction SilentlyContinue
+    }
 } else {
     $env:VGPU_D3D11_EXPLICIT_FENCE = '1'
 }
@@ -45,7 +51,7 @@ function Start-Case([string]$Exe, [string]$Arguments, [string]$Name) {
         -WorkingDirectory $folder -RedirectStandardOutput $out -RedirectStandardError $err
 }
 
-function Run-Case([string]$Exe, [string]$Arguments, [string]$Name, [int]$TokenCount, [switch]$Keyed, [switch]$LegacyKeyed, [int]$ExpectedAcquire = $TokenCount) {
+function Run-Case([string]$Exe, [string]$Arguments, [string]$Name, [int]$TokenCount, [switch]$Keyed, [switch]$LegacyKeyed, [switch]$HistoryKeyed, [int]$ExpectedAcquire = $TokenCount, [int]$ExpectedHistoryEdges = 1) {
     $out = Join-Path $folder "$Name.out.txt"
     $err = Join-Path $folder "$Name.err.txt"
     $process = Start-Case $Exe $Arguments $Name
@@ -88,8 +94,19 @@ function Run-Case([string]$Exe, [string]$Arguments, [string]$Name, [int]$TokenCo
         $pass = $exitCode -eq 0 -and $keyedOuter -ge $TokenCount -and $keyedRelay -ge $TokenCount
         $pass = $pass -and $tokens -eq $ExpectedAcquire
     }
+    $inbound = $resolve = 0
+    if ($HistoryKeyed) {
+        if ($diagnostics) {
+            $inbound = [regex]::Matches($diagnostics, 'Triton shared history: inbound resource=').Count
+            $resolve = [regex]::Matches($diagnostics, 'Triton fence DDI: resolve resource=').Count
+        }
+        $pass = $exitCode -eq 0 -and $tokens -eq $ExpectedAcquire -and $relays -eq $TokenCount -and $private -eq $TokenCount -and
+            $inbound -eq $ExpectedHistoryEdges -and $resolve -eq $ExpectedHistoryEdges -and
+            $diagnostics -notmatch 'Triton shared order: outer wait passed|Triton shared order: inner marker relayed'
+    }
     $line = "$Name Pass=$pass ExitCode=$exitCode Acquire=$tokens FlushRelay=$relays Published=$published Expected=$TokenCount PrivateImport=$private SeparateWait=$separate"
     if ($LegacyKeyed) { $line += " KeyedOuter=$keyedOuter KeyedRelay=$keyedRelay" }
+    if ($HistoryKeyed) { $line += " HistoryInbound=$inbound Resolve=$resolve" }
     Report $line
     Get-Content -LiteralPath $out,$err | Add-Content -LiteralPath $summary -Encoding UTF8
     if ($exitCode -eq -1 -or (Select-String -LiteralPath $out -Quiet -Pattern 'Consumer did not exit|Waiting for consumer returned 258')) {
@@ -273,9 +290,14 @@ function Confirm-RegistryDefaults {
     $key = $null
     try {
         $key = $registry.OpenSubKey('SOFTWARE\vgpu')
-        foreach ($setting in 'D3D11ExplicitFence','D3D11SharedOrder') {
+        $settings = 'D3D11ExplicitFence','D3D11SharedOrder'
+        if ($CheckDefaultHistory) { $settings += 'D3D11ResolveHistory' }
+        foreach ($setting in $settings) {
             $value = if ($key) { $key.GetValue($setting, 'absent') } else { 'absent' }
             Report "$setting registry=$value"
+            if ($CheckDefaultHistory -and $value -ne 'absent') {
+                throw "Remove the $setting registry override before checking compiled defaults."
+            }
             if ($value -eq 0) { throw "$setting is disabled by the machine rollback switch." }
         }
     } finally {
@@ -284,14 +306,16 @@ function Confirm-RegistryDefaults {
     }
 }
 
-function Check-KeyedShaders {
+function Check-KeyedShaders([switch]$Legacy, [switch]$History) {
     $ok = $true
     foreach ($producer in 'x64','x86') {
         $consumer = if ($producer -eq 'x64') { 'x86' } else { 'x64' }
         $exe = Join-Path $PSScriptRoot "$producer\Check-SharedTextureSync-$producer.exe"
         $peer = Join-Path $PSScriptRoot "$consumer\Check-SharedTextureSync-$consumer.exe"
-        foreach ($mode in 'keyed-draw','keyed-dispatch') {
-            $pass = Run-Case $exe ('{0} - "{1}" -' -f $mode,$peer) "default-$producer-to-$consumer-$mode" 2 -Keyed
+        $modes = 'keyed-draw','keyed-dispatch'
+        if ($History) { $modes += 'keyed','keyed-copy' }
+        foreach ($mode in $modes) {
+            $pass = Run-Case $exe ('{0} - "{1}" -' -f $mode,$peer) "default-$producer-to-$consumer-$mode" 2 -Keyed -LegacyKeyed:$Legacy -HistoryKeyed:$History -ExpectedAcquire 0 -ExpectedHistoryEdges 3
             $ok = $ok -and $pass
         }
     }
@@ -303,13 +327,17 @@ function Compare-KeyedRelay {
     $drawCounts = if ($KeyedScaling) { 1,5,20 } else { 20 }
     foreach ($arch in 'x64','x86') {
         $exe = Join-Path $PSScriptRoot "$arch\Check-SharedTextureSync-$arch.exe"
-        $modes = if ($arch -eq 'x64') { 'keyed','explicit' } else { 'explicit','keyed' }
+        $candidate = if ($HistoryScaling) { 'history' } else { 'explicit' }
+        $modes = if ($arch -eq 'x64') { 'keyed',$candidate } else { $candidate,'keyed' }
         foreach ($draws in $drawCounts) {
             foreach ($mode in $modes) {
                 $legacy = $mode -eq 'keyed'
-                $env:VGPU_D3D11_EXPLICIT_FENCE = if ($legacy) { '0' } else { '1' }
+                $history = $mode -eq 'history'
+                $env:VGPU_D3D11_RESOLVE_HISTORY = if ($history) { '1' } else { '0' }
+                $env:VGPU_D3D11_FENCE_TRACE = if ($history) { '1' } else { '0' }
+                $env:VGPU_D3D11_EXPLICIT_FENCE = if ($mode -eq 'explicit') { '1' } else { '0' }
                 $name = "burst-$mode-$arch-$draws"
-                $pass = Run-Case $exe "--keyed-burst $draws" $name 1 -LegacyKeyed:$legacy -ExpectedAcquire 0
+                $pass = Run-Case $exe "--keyed-burst $draws" $name 1 -LegacyKeyed:$legacy -HistoryKeyed:$history -ExpectedAcquire 0
                 Get-Content -LiteralPath (Join-Path $folder "$name.out.txt") |
                     Where-Object { $_ -like 'KeyedBurst:*' } | ForEach-Object { Report "$name $_" }
                 $ok = $ok -and $pass
@@ -404,6 +432,13 @@ try {
         $env:VGPU_D3D11_SHARED_ORDER = '1'
         Remove-Item Env:VGPU_D3D11_KEEP_KEYED_RELAY, Env:VGPU_D3D11_SEPARATE_WAIT_CONTEXT -ErrorAction SilentlyContinue
     }
+    if ($BoundaryOnly) {
+        $env:VGPU_D3D11_SHARED_ORDER = '0'
+        $env:VGPU_D3D11_RESOLVE_HISTORY = '0'
+        $env:VGPU_D3D11_FENCE_TRACE = '1'
+        $env:VGPU_D3D11_SEPARATE_WAIT_CONTEXT = '0'
+        Report 'Explicit suite: per-access shared ordering disabled for the test processes.'
+    }
     if ($PrivateImport -and !$CompareKeyedRelay) {
         foreach ($arch in 'x64','x86') {
             $exe = Join-Path $PSScriptRoot "$arch\Check-ExplicitFence-$arch.exe"
@@ -417,11 +452,23 @@ try {
             throw 'The private-import preflight failed.'
         }
     }
-    if ($CheckDefault) {
+    if ($CheckDefaultHistory) {
+        $env:VGPU_D3D11_FENCE_TRACE = '1'
+        $interop = Run-Round 'default'
+        $keyed = Check-KeyedShaders -History
+        $overall = $interop -and $keyed
+    } elseif ($CheckDefault) {
         $interop = Run-Round 'default'
         $keyed = Check-KeyedShaders
         $sanity = Measure-FlushHeavyApp
         $overall = $interop -and $keyed -and $sanity
+    } elseif ($BoundaryOnly) {
+        $interop = Run-Round 'boundaries-only'
+        $env:VGPU_D3D11_EXPLICIT_FENCE = '0'
+        $env:VGPU_D3D11_SHARED_ORDER = '1'
+        Report 'Keyed suite: existing default shared ordering enabled for the test processes.'
+        $keyed = Check-KeyedShaders -Legacy
+        $overall = $interop -and $keyed
     } elseif ($CompareKeyedRelay) {
         $overall = Compare-KeyedRelay
     } elseif ($CompareOptIn -or $CheckBindings -or $SeparateWait) {

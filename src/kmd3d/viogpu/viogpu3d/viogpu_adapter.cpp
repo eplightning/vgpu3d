@@ -2165,6 +2165,16 @@ NTSTATUS VioGpuAdapter::Escape(_In_ CONST DXGKARG_ESCAPE *pEscape)
                 InterlockedIncrement64(&m_CpuRingWakes);
                 return STATUS_SUCCESS;
             }
+        case VIOGPU_VSYNC_SAMPLE:
+            {
+                const UINT size = pVioGpuEscape->DataLength;
+                if (size < FIELD_OFFSET(VIOGPU_VSYNC_SAMPLE_REQ, MissedDeadlines))
+                    return STATUS_INVALID_BUFFER_SIZE;
+                VIOGPU_VSYNC_SAMPLE_REQ sample = {};
+                vidpn.ReadVsyncSample(sample);
+                RtlCopyMemory(&pVioGpuEscape->VsyncSample, &sample, min((SIZE_T)size, sizeof(sample)));
+                return STATUS_SUCCESS;
+            }
         case VIOGPU_SYNC_TIMING:
             {
                 if (!m_SyncQpcFrequency)

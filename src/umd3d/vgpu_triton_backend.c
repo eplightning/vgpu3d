@@ -90,6 +90,28 @@ vgpuDwmFenceTraceInit(PTRITON_DEVICE device)
 }
 
 void
+vgpuD3D11TraceToken(PTRITON_DEVICE device, BOOL acquire, BOOL resource, BOOL token)
+{
+   if (device->explicitFenceTrace) {
+      LARGE_INTEGER qpc;
+      QueryPerformanceCounter(&qpc);
+      fprintf(stderr, "Triton fence DDI: %s resource=%d token=%d ctx=%p qpc=%lld\n",
+              acquire ? "acquire" : "release", resource, token, device->hKMContext, qpc.QuadPart);
+   }
+   if (!device->dwmFenceTraceId)
+      return;
+
+   const enum triton_dwm_fence_call call = acquire
+      ? (resource ? TRITON_DWM_FENCE_RESOURCE_ACQUIRE : TRITON_DWM_FENCE_ACQUIRE)
+      : (resource ? TRITON_DWM_FENCE_RESOURCE_RELEASE : TRITON_DWM_FENCE_RELEASE);
+   if (token)
+      tritonDwmFenceTraceCount(device, call);
+   if (vgpuPresentTraceEnabled())
+      vgpuPresentTrace(L"DwmFenceToken device=%ld acquire=%d resource=%d token=%d ctx=%p",
+                       device->dwmFenceTraceId, acquire, resource, token, device->hKMContext);
+}
+
+void
 vgpuDwmFenceTraceReport(PTRITON_DEVICE device)
 {
    if (!vgpuPresentTraceEnabled())
@@ -106,15 +128,19 @@ vgpuDwmFenceTraceReport(PTRITON_DEVICE device)
       calls[i] = InterlockedExchange(&device->dwmFenceTraceCalls[i], 0);
 
    vgpuPresentTrace(L"DwmFence device=%ld interval_ms=%lu explicit=%d present=%ld flush=%ld "
-                    L"acquire_anonymous=%ld acquire_resource=%ld shared_gate=%ld "
-                    L"draw=%ld draw_device=%ld draw_bound=%ld dispatch=%ld dispatch_device=%ld dispatch_bound=%ld",
+                    L"acquire_anonymous=%ld acquire_resource=%ld release_anonymous=%ld release_resource=%ld shared_gate=%ld "
+                    L"draw=%ld draw_device=%ld draw_bound=%ld dispatch=%ld dispatch_device=%ld dispatch_bound=%ld "
+                    L"history=%d history_inbound=%ld resolve=%ld",
                     device->dwmFenceTraceId, last ? now - last : 0, device->explicitFenceEnabled,
                     calls[TRITON_DWM_FENCE_PRESENT], calls[TRITON_DWM_FENCE_FLUSH],
                     calls[TRITON_DWM_FENCE_ACQUIRE], calls[TRITON_DWM_FENCE_RESOURCE_ACQUIRE],
+                    calls[TRITON_DWM_FENCE_RELEASE], calls[TRITON_DWM_FENCE_RESOURCE_RELEASE],
                     calls[TRITON_DWM_FENCE_SHARED_GATE], calls[TRITON_DWM_FENCE_DRAW],
                     calls[TRITON_DWM_FENCE_DRAW_SHARED_DEVICE], calls[TRITON_DWM_FENCE_DRAW_SHARED_BOUND],
                     calls[TRITON_DWM_FENCE_DISPATCH], calls[TRITON_DWM_FENCE_DISPATCH_SHARED_DEVICE],
-                    calls[TRITON_DWM_FENCE_DISPATCH_SHARED_BOUND]);
+                    calls[TRITON_DWM_FENCE_DISPATCH_SHARED_BOUND],
+                    device->sharedOrderResolveHistory, calls[TRITON_DWM_FENCE_HISTORY_INBOUND],
+                    calls[TRITON_DWM_FENCE_RESOLVE]);
 }
 
 BOOL WINAPI DllMain(HINSTANCE hInst, DWORD fdwReason, LPVOID lpvReserved)
@@ -904,6 +930,70 @@ vgpu_explicit_fence_outer_wait(PTRITON_DEVICE pD, HANDLE context, struct triton_
    return TRUE;
 }
 
+void
+vgpuSharedOrderMarkInbound(PTRITON_DEVICE device, PTRITON_RESOURCE resource)
+{
+   if (!device->sharedOrderResolveHistory || !resource->vgpuSharedOrder)
+      return;
+   AcquireSRWLockExclusive(&device->sharedHistoryLock);
+   if (!resource->vgpuSharedInboundPending) {
+      resource->vgpuSharedInboundNext = device->sharedHistoryPending;
+      resource->vgpuSharedInboundPending = TRUE;
+      device->sharedHistoryPending = resource;
+      InterlockedIncrement(&device->sharedHistoryCount);
+   }
+   ReleaseSRWLockExclusive(&device->sharedHistoryLock);
+}
+
+static void
+vgpu_shared_history_unlink(PTRITON_DEVICE device, PTRITON_RESOURCE *link)
+{
+   PTRITON_RESOURCE resource = *link;
+   *link = resource->vgpuSharedInboundNext;
+   resource->vgpuSharedInboundNext = NULL;
+   resource->vgpuSharedInboundPending = FALSE;
+   InterlockedDecrement(&device->sharedHistoryCount);
+}
+
+void
+vgpuSharedOrderForgetInbound(PTRITON_DEVICE device, PTRITON_RESOURCE resource)
+{
+   if (!device->sharedOrderResolveHistory)
+      return;
+   AcquireSRWLockExclusive(&device->sharedHistoryLock);
+   PTRITON_RESOURCE *link = &device->sharedHistoryPending;
+   while (*link && *link != resource)
+      link = &(*link)->vgpuSharedInboundNext;
+   if (*link)
+      vgpu_shared_history_unlink(device, link);
+   ReleaseSRWLockExclusive(&device->sharedHistoryLock);
+}
+
+BOOL
+vgpuSharedOrderFirstAccess(PTRITON_DEVICE device, ID3D11Resource *resource)
+{
+   if (device->sharedOrderFailed)
+      return FALSE;
+   if (!resource || !device->sharedHistoryCount)
+      return TRUE;
+   AcquireSRWLockExclusive(&device->sharedHistoryLock);
+   PTRITON_RESOURCE *link = &device->sharedHistoryPending;
+   while (*link && (*link)->pResource != resource)
+      link = &(*link)->vgpuSharedInboundNext;
+   BOOL ok = TRUE;
+   if (*link) {
+      ok = vgpu_explicit_fence_outer_wait(device, device->hKMContext, &device->sharedInput);
+      if (ok) {
+         if (device->explicitFenceTrace)
+            fprintf(stderr, "Triton shared history: inbound resource=%p\n", *link);
+         tritonDwmFenceTraceCount(device, TRITON_DWM_FENCE_HISTORY_INBOUND);
+         vgpu_shared_history_unlink(device, link);
+      }
+   }
+   ReleaseSRWLockExclusive(&device->sharedHistoryLock);
+   return ok;
+}
+
 static HANDLE
 vgpu_explicit_fence_wait_context(PTRITON_DEVICE pD)
 {
@@ -967,6 +1057,35 @@ vgpuExplicitFenceAcquire(PTRITON_DEVICE pD, HANDLE token, BOOL has_resource)
    }
 }
 
+void
+vgpuExplicitFenceRelease(PTRITON_DEVICE pD, HANDLE token)
+{
+   if (pD->sharedOrderFailed)
+      return;
+   if (!pD->hKMContext || !pD->KTCallbacks.pfnReleaseResourceCb) {
+      vgpu_shared_order_error(pD, "release token callback", E_NOINTERFACE);
+      return;
+   }
+
+   /* The runtime's release must follow the WDDM wait for the inner batch. */
+   if (!vgpuExplicitFenceFlush(pD))
+      return;
+
+   const D3DDDICB_SYNCTOKEN release = {
+      .hSyncToken = token,
+      .BroadcastContextCount = 1,
+      .BroadcastContextArray = &pD->hKMContext,
+   };
+   const BOOL in_callback = pD->explicitFenceCallback;
+   pD->explicitFenceCallback = TRUE;
+   const HRESULT hr = pD->KTCallbacks.pfnReleaseResourceCb(pD->hRTDevice.handle, &release);
+   pD->explicitFenceCallback = in_callback;
+   if (FAILED(hr))
+      vgpu_shared_order_error(pD, "forward release token", hr);
+   else if (pD->explicitFenceTrace)
+      fputs("Triton explicit fence: forwarded release token\n", stderr);
+}
+
 BOOL
 vgpuExplicitFenceFlush(PTRITON_DEVICE pD)
 {
@@ -1008,9 +1127,20 @@ vgpuExplicitFenceFlush(PTRITON_DEVICE pD)
    AcquireSRWLockExclusive(&relay->lock);
    const BOOL was_idle = relay->submitted == relay->published;
    relay->submitted = value;
-   /* A completion before registration leaves the auto-reset event set. */
-   if (was_idle)
+   if (was_idle) {
+      /* Late registration can miss a submission that had already completed. */
+      const UINT64 completed = relay->completed(pD->pCtx1);
+      if (pD->explicitFenceTrace)
+         fprintf(stderr, "Triton explicit fence: relay arm submitted=%llu completed=%llu\n",
+                 (unsigned long long)value, (unsigned long long)completed);
+      if (completed >= value) {
+         SetEvent(relay->completion_event);
+         if (pD->explicitFenceTrace)
+            fprintf(stderr, "Triton explicit fence: completion already ready submitted=%llu completed=%llu\n",
+                    (unsigned long long)value, (unsigned long long)completed);
+      }
       SetThreadpoolWait(relay->completion_wait, relay->completion_event, NULL);
+   }
    ReleaseSRWLockExclusive(&relay->lock);
    if (!pD->explicitFenceFlushLogged) {
       pD->explicitFenceFlushLogged = TRUE;

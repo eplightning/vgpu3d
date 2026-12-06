@@ -8,6 +8,7 @@ extern ULONG g_VioGpuRefreshRateHz;
 class VioGpuAdapter;
 class VioGpuAllocation;
 class VioGpuObj;
+struct _VIOGPU_VSYNC_SAMPLE_REQ;
 
 typedef struct _CURRENT_MODE
 {
@@ -111,7 +112,7 @@ class VioGpuVidPN
                             _In_ INT PositionX,
                             _In_ INT PositionY);
 
-    void Flip();
+    void Flip(ULONGLONG callback100ns, ULONGLONG missedDeadlines);
     static void FlipThread(void *ctx);
 
     // How long an armed flip may wait for its render dependency before it is
@@ -157,6 +158,7 @@ class VioGpuVidPN
     // timing, or 60 Hz if neither supplies a rate.
     D3DDDI_RATIONAL GetActiveRefreshRate() const;
     LONGLONG GetVsyncPeriod100ns() const;
+    void ReadVsyncSample(_VIOGPU_VSYNC_SAMPLE_REQ &sample);
     NTSTATUS GetScanLine(DXGKARG_GETSCANLINE *query);
 
   private:
@@ -298,30 +300,18 @@ class VioGpuVidPN
     // callback) so the flip thread waits on one auto-reset event per tick.
     KEVENT m_vsyncEvent;
 
-    // Periodic vsync timer.  The vsync cadence MUST be independent of the
-    // fence-completion wakes above: a single KeWaitForSingleObject with the
-    // period as a relative timeout restarts the period on EVERY wake, and
-    // present-fence completions arrive per ID3D11Fence::SetEventOnCompletion
-    // from every process -- under load their inter-arrival stays below the
-    // refresh period and the vsync interrupt stops entirely.  Per MSDN, an
-    // MMIO flip completes ONLY when the CRTC_VSYNC interrupt reports its
-    // address, so starving the tick freezes every queued flip.  A periodic
-    // timer keeps ticking no matter how often the event fires.  It is a
-    // high-resolution EX_TIMER: its period is programmed in 100 ns units
-    // and honoured to within a clock tick at the raised clock rate, whereas
-    // a KTIMER period is whole milliseconds expiring on the default ~15.6
-    // ms clock, which turns 120 Hz into 125 Hz with a tick's worth of
-    // jitter on top.
+    // Present-fence wakes must not restart the refresh interval. The flip
+    // thread arms this timer against interrupt-time deadlines and cancels it on exit.
     PEX_TIMER m_vsyncTimer = NULL;
     static EXT_CALLBACK VsyncTimerCallback;
-
-    // Period the timer is currently programmed with (100ns units), so the
-    // flip thread re-arms it only when a mode change alters the refresh
-    // rate.
     LONGLONG m_vsyncTimerPeriod100ns = 0;
-    // Both values are updated together under m_sourceLock when Flip reports vsync.
+    // The flip thread updates the scanline snapshot under m_sourceLock.
     ULONGLONG m_scanLineVsync100ns = 0;
     ULONGLONG m_scanLinePeriod100ns = 0;
+    ULONGLONG m_scanLineSequence = 0;
+    ULONGLONG m_scanLineCallback100ns = 0;
+    ULONGLONG m_scanLineMissedDeadlines = 0;
+    volatile LONG64 m_vsyncCallback100ns = 0;
 
     // Diagnostics for the bounded fallback: a flip promoted without its token
     // means a completion was lost.  Must stay zero in healthy operation.

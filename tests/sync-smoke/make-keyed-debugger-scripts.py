@@ -43,7 +43,7 @@ def emit(args):
     traced_ddi = re.compile(
         r"triton(?:Flush|ClearRenderTarget|ResourceCopy|CopyResource|ResourceMap|ResourceUnmap|"
         r"OpenResource|AcquireResource|ReleaseResource|ResourceAcquire|ResourceRelease|"
-        r"QueryEnd|QueryGetData|PresentEnsureKernelContext)"
+        r"QueryEnd|QueryGetData|PresentEnsureKernelContext|DxgiResolveSharedResource)"
     )
     for match in re.finditer(r"(?m)^([0-9a-fA-F]+) [tT] (triton[A-Z]\w*)$", symbols):
         address, name = match.groups()
@@ -73,7 +73,10 @@ def emit(args):
 
     commands = ['.printf "VGPU_TRACE_ARMED pid=%x\\n", @$tpid']
     for rva, names in names_by_rva.items():
-        text = f'.printf "UMD {"|".join(names)} pid=%x tid=%x res=%p arg3=%p\\n", @$tpid, @$tid, @rdx, @r8; gc'
+        if "tritonDxgiResolveSharedResource" in names:
+            text = '.printf "UMD tritonDxgiResolveSharedResource pid=%x tid=%x dev=%p res=%p\\n", @$tpid, @$tid, poi(@rcx), poi(@rcx+8); gc'
+        else:
+            text = f'.printf "UMD {"|".join(names)} pid=%x tid=%x res=%p arg3=%p\\n", @$tpid, @$tid, @rdx, @r8; gc'
         commands.append(breakpoint_at(f"vgpu_d3d11+0x{rva:x}", text, "bu"))
     for name in (
         "CreateContextVirtual", "CreateKeyedMutex", "CreateKeyedMutex2", "OpenKeyedMutex",

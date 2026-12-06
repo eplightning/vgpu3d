@@ -2,6 +2,7 @@
 #include <windows.h>
 #include <winternl.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include "viogpum.h"
 
@@ -186,6 +187,48 @@ static int read_cdd_routes(PFND3DKMT_ESCAPE escape, D3DKMT_HANDLE adapter)
     return 0;
 }
 
+static int read_vsync_samples(PFND3DKMT_ESCAPE escape, HMODULE gdi, D3DKMT_HANDLE adapter, unsigned seconds)
+{
+    PFND3DKMT_WAITFORVERTICALBLANKEVENT wait_vblank =
+        (void *)GetProcAddress(gdi, "D3DKMTWaitForVerticalBlankEvent");
+    const D3DKMT_WAITFORVERTICALBLANKEVENT blank = { .hAdapter = adapter };
+    VIOGPU_ESCAPE data = { .Type = VIOGPU_VSYNC_SAMPLE, .DataLength = sizeof(data.VsyncSample) };
+    D3DKMT_ESCAPE call = {
+        .hAdapter = adapter,
+        .Type = D3DKMT_ESCAPE_DRIVERPRIVATE,
+        .pPrivateDriverData = &data,
+        .PrivateDriverDataSize = sizeof(data),
+    };
+
+    puts("qpc,sequence,vsync_100ns,callback_100ns,period_100ns,missed_deadlines");
+    ULONGLONG last = 0;
+    const ULONGLONG end = GetTickCount64() + seconds * 1000ULL;
+    do {
+        const NTSTATUS status = escape(&call);
+        if (status != 0) {
+            fprintf(stderr, "VirtIO GPU VsyncSample escape failed 0x%08lx\n", (unsigned long)status);
+            return 1;
+        }
+        const VIOGPU_VSYNC_SAMPLE_REQ row = data.VsyncSample;
+        if (row.Period100ns && row.Sequence != last) {
+            LARGE_INTEGER qpc;
+            QueryPerformanceCounter(&qpc);
+            printf("%lld,%llu,%llu,%llu,%llu,%llu\n", qpc.QuadPart, row.Sequence, row.Vsync100ns,
+                   row.Callback100ns, row.Period100ns, row.MissedDeadlines);
+            fflush(stdout);
+            last = row.Sequence;
+        }
+
+        if (wait_vblank && wait_vblank(&blank) != 0) {
+            fputs("WaitForVerticalBlank unavailable. Sampling reported tick sequences periodically.\n", stderr);
+            wait_vblank = NULL;
+        }
+        if (!wait_vblank)
+            Sleep(5);
+    } while (GetTickCount64() < end);
+    return last ? 0 : 1;
+}
+
 int main(int argc, char **argv)
 {
     const int samples = argc == 2 && strcmp(argv[1], "--ring-samples") == 0;
@@ -194,7 +237,15 @@ int main(int argc, char **argv)
     const int dwm_ids = argc == 2 && strcmp(argv[1], "--dwm-observe-ids") == 0;
     const int provenance = argc == 2 && strcmp(argv[1], "--blt-provenance") == 0;
     const int cdd_routes = argc == 2 && strcmp(argv[1], "--cdd-routes") == 0;
-    if (argc != 1 && !samples && !blt_samples && !dwm_stats && !dwm_ids && !provenance && !cdd_routes)
+    unsigned vsync_seconds = 0;
+    if (argc == 3 && strcmp(argv[1], "--vsync-samples") == 0) {
+        char *end;
+        const unsigned long seconds = strtoul(argv[2], &end, 10);
+        if (*end || seconds == 0 || seconds > 120)
+            return 1;
+        vsync_seconds = (unsigned)seconds;
+    }
+    if (argc != 1 && !samples && !blt_samples && !dwm_stats && !dwm_ids && !provenance && !cdd_routes && !vsync_seconds)
         return 1;
     HMODULE gdi = LoadLibraryW(L"gdi32.dll");
     if (!gdi)
@@ -224,7 +275,9 @@ int main(int argc, char **argv)
             .PrivateDriverDataSize = sizeof(info),
         };
         if (result && query(&request) == 0 && info.IamVioGPU == VIOGPU_IAM) {
-            if (samples) {
+            if (vsync_seconds) {
+                result = read_vsync_samples(escape, gdi, request.hAdapter, vsync_seconds);
+            } else if (samples) {
                 result = read_ring_samples(escape, request.hAdapter);
             } else if (blt_samples) {
                 result = read_blt_samples(escape, request.hAdapter);

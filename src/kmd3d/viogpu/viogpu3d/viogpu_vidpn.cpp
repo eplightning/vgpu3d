@@ -2837,7 +2837,7 @@ BOOLEAN VioGpuVidPN::TryPromoteFlip()
     return TRUE;
 }
 
-void VioGpuVidPN::Flip()
+void VioGpuVidPN::Flip(ULONGLONG callback100ns, ULONGLONG missedDeadlines)
 {
     TryPromoteFlip();
 
@@ -2874,10 +2874,24 @@ void VioGpuVidPN::Flip()
         ULONGLONG qpc;
         m_scanLineVsync100ns = KeQueryInterruptTimePrecise(&qpc);
         m_scanLinePeriod100ns = m_vsyncTimerPeriod100ns;
+        m_scanLineCallback100ns = callback100ns;
+        ++m_scanLineSequence;
+        m_scanLineMissedDeadlines += missedDeadlines;
         ReleaseSourceLock(vsyncIrql);
     }
 
     m_pAdapter->NotifyInterrupt(&interrupt, true);
+}
+
+void VioGpuVidPN::ReadVsyncSample(VIOGPU_VSYNC_SAMPLE_REQ &sample)
+{
+    const KIRQL irql = AcquireSourceLock();
+    sample.Sequence = m_scanLineSequence;
+    sample.Vsync100ns = m_scanLineVsync100ns;
+    sample.Callback100ns = m_scanLineCallback100ns;
+    sample.Period100ns = m_scanLinePeriod100ns;
+    sample.MissedDeadlines = m_scanLineMissedDeadlines;
+    ReleaseSourceLock(irql);
 }
 
 NTSTATUS VioGpuVidPN::GetScanLine(DXGKARG_GETSCANLINE *query)
@@ -2947,35 +2961,18 @@ void VioGpuVidPN::FlipThread(void *ctx)
     // realtime work.
     KeSetPriorityThread(KeGetCurrentThread(), LOW_REALTIME_PRIORITY);
 
-    // Force the first loop iteration to program the timer (the thread can be
-    // restarted after ReleasePostDisplayOwnership, and the previous run
-    // cancelled it on exit).
     vidpn->m_vsyncTimerPeriod100ns = 0;
+    ULONGLONG deadline100ns = 0;
+    ULONGLONG qpc;
 
     for (;;)
     {
-        // The vsync tick comes from a PERIODIC timer, not from a wait
-        // timeout.  A relative timeout restarts the full period on every
-        // wake, and m_flipReadyEvent fires on every present-fence completion
-        // adapter-wide (one per ID3D11Fence::SetEventOnCompletion, from
-        // every process) -- under load their inter-arrival stays below the
-        // refresh period, a timeout-based tick then never fires, and per the
-        // MMIO-flip contract (DxgkDdiSetVidPnSourceAddress: completion is
-        // reported only by the CRTC_VSYNC interrupt's effective scan
-        // address) every queued flip stops completing: the screen freezes on
-        // one frame while rendering continues.  The periodic timer keeps
-        // ticking no matter how often the event fires.
-        //
-        // Re-program only when a mode change alters the refresh rate.  The
-        // period is exact in 100 ns units: dxgkrnl and DWM pace against the
-        // rate the mode advertises, and a cadence off by a few percent
-        // (120 Hz programmed as 8 ms is 125 Hz) drifts against it.  A
-        // high-resolution timer's due time must be relative.
-        LONGLONG period100ns = vidpn->GetVsyncPeriod100ns();
+        const LONGLONG period100ns = vidpn->GetVsyncPeriod100ns();
         if (period100ns != vidpn->m_vsyncTimerPeriod100ns)
         {
             vidpn->m_vsyncTimerPeriod100ns = period100ns;
-            ExSetTimer(vidpn->m_vsyncTimer, -period100ns, period100ns, NULL);
+            deadline100ns = KeQueryInterruptTimePrecise(&qpc) + period100ns;
+            ExSetTimer(vidpn->m_vsyncTimer, -period100ns, 0, NULL);
         }
 
         // Timer tick -> Flip() (vsync interrupt + promote).  Fence-retire
@@ -2998,7 +2995,20 @@ void VioGpuVidPN::FlipThread(void *ctx)
         }
         if (wait == STATUS_WAIT_0)
         {
-            vidpn->Flip();
+            const ULONGLONG now100ns = KeQueryInterruptTimePrecise(&qpc);
+            if (now100ns < deadline100ns)
+            {
+                // A callback from the previous mode can outlive its timer setting.
+                ExSetTimer(vidpn->m_vsyncTimer, -(LONGLONG)(deadline100ns - now100ns), 0, NULL);
+                continue;
+            }
+
+            // Keep the phase when an expiration is late and skip missed refreshes.
+            const ULONGLONG callback100ns = InterlockedCompareExchange64(&vidpn->m_vsyncCallback100ns, 0, 0);
+            const ULONGLONG missed = (now100ns - deadline100ns) / period100ns;
+            deadline100ns += (1 + missed) * period100ns;
+            ExSetTimer(vidpn->m_vsyncTimer, -(LONGLONG)(deadline100ns - now100ns), 0, NULL);
+            vidpn->Flip(callback100ns, missed);
         }
         else
         {
@@ -3012,13 +3022,13 @@ void VioGpuVidPN::FlipThread(void *ctx)
     vidpn->ReleaseSourceLock(irql);
 }
 
-// Runs at DISPATCH_LEVEL on every expiry of the periodic vsync timer.  It
-// only wakes the flip thread; like OnPresentTokenRetired it must stay in
-// non-paged code.
+// Runs at DISPATCH_LEVEL. The flip thread owns scheduling and scanout.
 VOID VioGpuVidPN::VsyncTimerCallback(PEX_TIMER Timer, PVOID Context)
 {
     UNREFERENCED_PARAMETER(Timer);
     VioGpuVidPN *vidpn = reinterpret_cast<VioGpuVidPN *>(Context);
+    ULONGLONG qpc;
+    InterlockedExchange64(&vidpn->m_vsyncCallback100ns, KeQueryInterruptTimePrecise(&qpc));
     KeSetEvent(&vidpn->m_vsyncEvent, IO_NO_INCREMENT, FALSE);
 }
 

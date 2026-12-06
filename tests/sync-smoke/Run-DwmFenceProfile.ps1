@@ -1,4 +1,4 @@
-param([switch]$Recorder, [string]$Directory)
+param([switch]$Recorder, [string]$Directory, [switch]$Handoffs)
 
 $ErrorActionPreference = 'Stop'
 if ($Recorder) {
@@ -61,11 +61,12 @@ if ($Recorder) {
     exit 0
 }
 
+$expectedDriver = if ($Handoffs) { '1.0.26335.2480' } else { '1.0.26335.2478' }
 $adapter = Get-CimInstance Win32_VideoController | Where-Object {
     $_.PNPDeviceID -like 'PCI\VEN_1AF4&DEV_1050*' -and
-    $_.DriverVersion -eq '1.0.26335.2478' -and $_.ConfigManagerErrorCode -eq 0
+    $_.DriverVersion -eq $expectedDriver -and $_.ConfigManagerErrorCode -eq 0
 } | Select-Object -First 1
-if (!$adapter) { throw 'Expected a healthy VirtIO GPU adapter on 1.0.26335.2478.' }
+if (!$adapter) { throw "Expected a healthy VirtIO GPU adapter on $expectedDriver." }
 $registry = [Microsoft.Win32.RegistryKey]::OpenBaseKey(
     [Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry64)
 $key = $null
@@ -116,11 +117,14 @@ try {
     $env:VGPU_D3D11_SHARED_BINDINGS = '1'
     $env:VGPU_D3D11_SEPARATE_WAIT_CONTEXT = '0'
     Report 'Drag another visible window during both samples. The DWM policy stays off.'
-    foreach ($mode in 'off','on') {
+    $modes = if ($Handoffs) { 'flip','blt' } else { 'off','on' }
+    if ($Handoffs) { $env:VGPU_D3D11_FENCE_TRACE = '1' }
+    foreach ($mode in $modes) {
         $env:VGPU_D3D11_EXPLICIT_FENCE = if ($mode -eq 'on') { '1' } else { '0' }
+        $presentArgs = if ($mode -eq 'blt') { '9 1 1 1 1 0' } else { '9 1 1 3 0 0' }
         $out = Join-Path $folder "app-$mode.out.txt"
         $err = Join-Path $folder "app-$mode.err.txt"
-        $app = Start-Process -FilePath (Join-Path $PSScriptRoot 'x64\tearcheck.exe') -ArgumentList '9 1 1 3 0 0' -NoNewWindow -PassThru -RedirectStandardOutput $out -RedirectStandardError $err
+        $app = Start-Process -FilePath (Join-Path $PSScriptRoot 'x64\tearcheck.exe') -ArgumentList $presentArgs -NoNewWindow -PassThru -RedirectStandardOutput $out -RedirectStandardError $err
         Report "AppMode=$mode ProcessId=$($app.Id) StartQpc=$([Diagnostics.Stopwatch]::GetTimestamp())"
         $null = $app.Handle
         if (!$app.WaitForExit(12000) -or $app.ExitCode -ne 0) { throw "The $mode app sample did not finish." }
@@ -135,6 +139,9 @@ try {
     $state = (Get-Content -LiteralPath $statusPath -Raw).Trim()
     Report "RecorderStatus=$state"
     if ($state -ne 'SAVED') { throw $state }
+    if ($Handoffs) {
+        & (Join-Path $PSScriptRoot 'Run-KeyedBoundary.ps1') -TraceOnly -HandoffDirectory $folder
+    }
     Write-Host "Copy the entire $folder folder to /shared."
 } catch {
     Report "FAIL: $($_.Exception.Message)"

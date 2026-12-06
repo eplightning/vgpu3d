@@ -16,7 +16,7 @@
 #define INITGUID
 #include <windows.h>
 #include <d3d11.h>
-#include <dxgi1_2.h>
+#include <dxgi1_3.h>
 #include <d3dcompiler.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -212,10 +212,38 @@ main(int argc, char **argv)
     sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
     sd.BufferCount = blt ? 1 : buffers;
     sd.SwapEffect = blt ? DXGI_SWAP_EFFECT_DISCARD : DXGI_SWAP_EFFECT_FLIP_DISCARD;
+    char waitable_override[2];
+    const BOOL waitable =
+        GetEnvironmentVariableA("VGPU_TEARCHECK_WAITABLE", waitable_override, ARRAYSIZE(waitable_override)) == 1 &&
+        waitable_override[0] == '1';
+    if (waitable) {
+        if (blt || fs == 2) {
+            puts("[FAIL] waitable pacing requires a windowed flip swap chain");
+            return 1;
+        }
+        sd.Flags |= DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+    }
     IDXGISwapChain1 *sc;
     if (FAILED(IDXGIFactory2_CreateSwapChainForHwnd(fac, (IUnknown *)dev, g_hwnd, &sd, NULL, NULL, &sc))) {
         printf("[FAIL] CreateSwapChainForHwnd\n");
         return 1;
+    }
+
+    HANDLE frame_ready = NULL;
+    if (waitable) {
+        IDXGISwapChain2 *sc2 = NULL;
+        HRESULT hr = IDXGISwapChain1_QueryInterface(sc, &IID_IDXGISwapChain2, (void **)&sc2);
+        if (SUCCEEDED(hr)) {
+            hr = IDXGISwapChain2_SetMaximumFrameLatency(sc2, 1);
+            if (SUCCEEDED(hr))
+                frame_ready = IDXGISwapChain2_GetFrameLatencyWaitableObject(sc2);
+            IDXGISwapChain2_Release(sc2);
+        }
+        if (!frame_ready) {
+            printf("[FAIL] waitable swap chain: 0x%08lx\n", (unsigned long)hr);
+            return 1;
+        }
+        puts("waitable swap chain: maximum frame latency 1");
     }
 
     if (fs == 2) {
@@ -306,8 +334,23 @@ main(int argc, char **argv)
         ? CreateThread(NULL, 0, capture_thread, NULL, 0, NULL) : NULL;
     const ULONGLONG start = GetTickCount64(), end = start + (ULONGLONG)seconds * 1000;
     UINT frame = 0;
+    UINT waits = 0;
+    LONGLONG wait_ticks = 0;
+    LARGE_INTEGER wait_frequency;
+    if (waitable)
+        QueryPerformanceFrequency(&wait_frequency);
     MSG msg;
     while (!g_stop && (paced.hz ? frame < paced.target + paced.warmup : GetTickCount64() < end)) {
+        if (waitable) {
+            const LONGLONG wait_start = paced_ticks();
+            const DWORD result = WaitForSingleObject(frame_ready, 2000);
+            if (result != WAIT_OBJECT_0) {
+                printf("[FAIL] frame latency wait: 0x%08lx\n", (unsigned long)result);
+                return 1;
+            }
+            wait_ticks += paced_ticks() - wait_start;
+            ++waits;
+        }
         const LONGLONG frame_start = paced.hz ? paced_ticks() : 0;
         while (PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE)) {
             TranslateMessage(&msg);
@@ -383,6 +426,11 @@ main(int argc, char **argv)
     printf("frames %u (%.1f fps, %u shader loops, interval %u, %u buffers, %s)\n", frame, frame / secs, loops, interval,
            buffers, blt ? "blt model" : "flip model");
     printf("fs %d\n", fs);
+    if (waits)
+        printf("Frame readiness: waits=%u mean_ms=%.3f\n", waits,
+               (1000.0 * wait_ticks) / (wait_frequency.QuadPart * (double)waits));
+    if (frame_ready)
+        CloseHandle(frame_ready);
     if (cap) {
         printf("captures %ld: red %ld, blue %ld, mixed %ld, mostly-other %ld\n", g_captures, g_red, g_blue,
                g_mixed, g_other);
