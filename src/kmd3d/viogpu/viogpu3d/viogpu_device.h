@@ -45,6 +45,18 @@ class VioGpuContext
     UINT m_Capset;
 };
 
+struct VioGpuQueueEvent
+{
+    PKEVENT Event;
+    PKEVENT GuardEvent;
+    volatile LONG References;
+    volatile LONG Failed;
+    volatile LONGLONG Retired;
+
+    void Notify();
+    void Release();
+};
+
 // Class that represents DXGKRNL Context, often passed as hContext
 class VioGpuDevice final : public HandleBase<"VIOGDEVI"_M, VioGpuDevice>
 {
@@ -66,6 +78,8 @@ class VioGpuDevice final : public HandleBase<"VIOGDEVI"_M, VioGpuDevice>
     CtrlQueue *GetCtrlQueue();
 
     PEPROCESS GetProcess() const { return m_Process; }
+    NTSTATUS ConfigureQueueEvent(const VIOGPU_QUEUE_EVENT_REQ &request, VIOGPU_UM_HANDLE guardHandle);
+    VioGpuQueueEvent *ReferenceQueueEvent(ULONG ringIdx);
 
     VioGpuContext m_Context;
     VioGpuContext m_Virgl;
@@ -73,6 +87,8 @@ class VioGpuDevice final : public HandleBase<"VIOGDEVI"_M, VioGpuDevice>
   protected:
     VioGpuAdapter *m_pAdapter;
     PEPROCESS m_Process;
+    KSPIN_LOCK m_QueueEventLock;
+    VioGpuQueueEvent *m_QueueEvents[64];
 };
 
 class VioGpuDeviceAllocation final : public HandleBase<"VIOGDEAL"_M, VioGpuDeviceAllocation>

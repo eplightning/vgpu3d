@@ -8,18 +8,29 @@ enum : UINT
 {
     VIOGPU_GRAPHICS_NODE = 0,
     VIOGPU_VIDEO_PROCESS_NODE = 1,
-    VIOGPU_MAX_ENGINE_NODES = 2,
+    VIOGPU_MAX_ENGINE_NODES = 4,
 };
 
 extern BOOLEAN g_VioGpuVideoProcessNodeEnabled;
 extern BOOLEAN g_VioGpuParkTerminalWaits;
-extern BOOLEAN g_VioGpuParkBltCopies;
+extern BOOLEAN g_VioGpuSameNodeGateBypass;
 extern BOOLEAN g_VioGpuRingFenceEnabled;
 extern BOOLEAN g_VioGpuSyncTiming;
+extern BOOLEAN g_VioGpuBltCopyNodeEnabled;
+
+inline UINT VioGpuBltCopyNode()
+{
+    return 1 + (g_VioGpuVideoProcessNodeEnabled ? 1 : 0) + (g_VioGpuRingFenceEnabled ? 1 : 0);
+}
 
 inline UINT VioGpuEngineNodeCount()
 {
-    return g_VioGpuVideoProcessNodeEnabled ? VIOGPU_MAX_ENGINE_NODES : 1;
+    return VioGpuBltCopyNode() + (g_VioGpuBltCopyNodeEnabled ? 1 : 0);
+}
+
+inline UINT VioGpuMarkerNode()
+{
+    return g_VioGpuVideoProcessNodeEnabled ? 2 : 1;
 }
 
 class VioGpuAdapter;
@@ -106,6 +117,7 @@ class VioGpuCommand final : public HandleBase<"VIOGCOMM"_M, VioGpuCommand>
     void RecoverMirroredBody(const void *pPrivateData, ULONG privateDataSize);
     void QueueRunning();
     static void QueueRunningCb(void *cmd, void *, void *);
+    static void QueueRingFenceCb(void *cmd, void *request, void *response);
 
     // Fire the DXGK DMA_COMPLETED interrupt for this command's fence and
     // advance m_LastCompletedFenceId. Once-guarded (m_notified) so it runs
@@ -158,6 +170,8 @@ class VioGpuCommand final : public HandleBase<"VIOGCOMM"_M, VioGpuCommand>
     VioGpuDevice *m_pDevice;
 
     VioGpuBltShadow *m_BltShadow = NULL;
+    VIOGPU_SYNC_BLT_SAMPLE_REQ m_BltTiming = {};
+    VIOGPU_CDD_ROUTE_REQ m_CddPresent = {};
     VioGpuAllocation **m_allocations;
     UINT m_allocationsLength;
 
@@ -188,6 +202,7 @@ class VioGpuCommand final : public HandleBase<"VIOGCOMM"_M, VioGpuCommand>
     BOOLEAN m_NullRendering;
     BOOLEAN m_KmdAuthored;
     BOOLEAN m_ParkedForCompletion = FALSE;
+    BOOLEAN m_ParkedRingFence = FALSE;
 
     // Outstanding async submissions where `this` is the complete_ctx.
     // Tracked so the dtor can assert no callback is still pending.
@@ -197,6 +212,7 @@ class VioGpuCommand final : public HandleBase<"VIOGCOMM"_M, VioGpuCommand>
     // exactly once per command even though both the DPC completion path and the
     // Run() epilogue can reach it.
     volatile LONG m_notified;
+    NTSTATUS m_RingFenceStatus;
 
     void AddPending();
     // Returns the post-decrement count so callers can re-queue the command
@@ -237,7 +253,8 @@ class VioGpuCommander
     NTSTATUS Start();
     void Stop();
 
-    void ParkTerminalWait(VioGpuCommand *command);
+    enum class ParkedWait { Node, ContextGate, RingFence };
+    void ParkTerminalWait(VioGpuCommand *command, ParkedWait kind = ParkedWait::Node);
     void CommandFinished(VioGpuCommand *command);
 
     NTSTATUS Patch(const DXGKARG_PATCH *pPatch);
@@ -282,6 +299,9 @@ class VioGpuCommander
     static void ThreadWork(PVOID Context);
     void ThreadWorkRoutine(void);
     VioGpuCommand *DequeueRunning(bool parkedOnly);
+    bool FitsFenceWindow(const VioGpuCommand *command) const;
+    bool IsVenusTransport(const VioGpuCommand *command) const;
+    bool IsContextGateProbeKick(const VioGpuCommand *command) const;
 
     VioGpuAdapter *m_pAdapter;
 
@@ -308,6 +328,8 @@ class VioGpuCommander
     {
         BOOLEAN PreemptHold;
         BOOLEAN Parked; // worker-owned, like m_parked
+        UINT ParkedRingFences; // worker-owned
+        VioGpuCommand *ParkedContextGate; // worker-owned
         UINT LastDequeuedFenceId;
         BOOLEAN DropActive;
         UINT DropThroughFenceId;

@@ -83,6 +83,88 @@ Build the runner's EXE from the source worktree with:
 
 ```sh
 x86_64-w64-mingw32-g++ -std=c++20 -Wall -Wextra -Werror -O2 -municode -static -s \
+  -isystem out/winddk -include vgpu_mingw_ddk.h \
   -I upstream/triton/mesa/include tests/sync-ring-fence/check-ring-fence.cpp \
-  -o out/sync-ring-fence/Check-RingFence.exe
+  -ldxguid -luuid -o out/sync-ring-fence/Check-RingFence.exe
 ```
+
+## Context progress on .2413
+
+With .2413 active, run the bundled Run-DirectFenceProgress.cmd. Keep the
+host sync-file workaround and close other D3D12 workloads for the short
+check. The runner uses a private x64 ICD and saves a desktop summary.
+
+The probe uses the same shared fence and Venus GPU signal entry points
+as Triton. A second graphics context queues a GPU wait and a trailing
+signal. A third submits a Vulkan fill and its own WDDM signal while the
+producer is held. The log records independent submission, GPU
+readback, and WDDM completion separately. It also records whether an
+ordinary producer release sufficed before trying the out-of-band wake.
+
+Exit code 0 means the GPU dependency was enforced, the independent
+context completed while the producer was held, and ordinary release
+sufficed. Exit code 2 means the dependency was enforced but independent
+progress or ordinary release was blocked. The log reports KMD paging
+write attribution separately.
+
+
+## Shared D3D12 fence on .2421
+
+Run the bundled Run-D3D12FenceInterop.cmd with .2421 installed. The
+probe creates the system D3D12 device through the same default-adapter
+entry point as tearcheck, then reuses the installed x64 Venus ICD that
+D3D12 loaded. It checks the adapter LUID and public Vulkan timeline
+import capabilities. The private Venus GPU signal is tested against a
+shared NT fence created by system D3D12. The probe holds the Vulkan
+producer, checks that the dependent D3D12 completion stays pending,
+then releases the producer and verifies the Vulkan fill and D3D12 copy.
+The Windows desktop summary records the loaded ICD path. Public Vulkan
+imports and D3D12-to-Vulkan GPU waits remain open.
+
+If Venus rejects the D3D12 handle, the probe reports its NT object type,
+tries monitored-fence open flags on the matching WDDM device, and opens
+a WDDM-created control fence through the same Venus entry point. It then
+logs Vulkan and D3D12 teardown in order. Exit code 2 identifies a blocked
+import with successful cleanup.
+## Validating the reverse bridge
+
+On driver `1.0.26335.2430`, run `Run-BridgeRecovery.cmd` as Administrator. The
+suite exercises the private Venus shared-fence wait on x64 and x86, including
+completion above 32 bits, waiting on an already completed fence, timeout,
+and explicit cancellation. The reverse check arms a higher fence target before
+a lower target on the same import. It verifies that the lower dependency
+completes with the higher target still held. It then closes the bridge with two
+other targets pending. The cross-process round trip waits and signals through
+the same import in the Vulkan child.
+
+The runner also enables the experimental Vulkan import endpoints for two probe
+processes. They import a D3D12 NT fence into a timeline semaphore, close the
+original handle, then exercise `vkQueueSubmit`, `vkQueueSubmit2`, counter
+queries, mixed host waits, and `vkSignalSemaphore` on x64 and x86. Both
+submission APIs also signal the same imported semaphore twice, with the second
+batch waiting on the first signal and a D3D12 queue waiting on the final value.
+Separate export cases ask native D3D12 to open a Vulkan-created fence, exchange
+GPU signals in both directions, and reopen a retained NT handle after Vulkan
+destroys its semaphore. If D3D12 rejects the handle, the probe tries native
+D3D12 and raw WDDM control handles on the same adapter. Named handles, sparse
+submission remain outside the experimental path.
+
+The vkd3d cases create devices from the installed vkd3d core, verify Vulkan
+creation, export, and import in the Venus log, and round trip an
+`ID3D12Fence` through two queues after re-exporting the imported handle. A short
+regular-versus-shared comparison reports 128 queue-signal-to-event samples
+and process CPU time per case and architecture.
+
+Run `Run-Vkd3dFenceTiming.cmd` in a normal Windows session on the same driver
+to compare a native WDDM completion event with vkd3d's completion event for
+the same shared fence. It measures GPU queue signals and direct CPU signals
+under the default timer resolution and with a process-local 1 ms request.
+It also calibrates the thread-pool timer and reports signal API time
+separately. Copy the full Desktop `vgpu-vkd3d-fence-timing-*/summary.txt` to
+`/shared`.
+
+The suite restarts the adapter once with public GPU signals held on x64. The
+old Vulkan wait must return `VK_ERROR_DEVICE_LOST` with the D3D12 fence
+unchanged. After the adapter is healthy, the runner verifies a
+fresh cross-process round trip on both architectures even if the old wait
+failed. All logs are collected in one Desktop folder.

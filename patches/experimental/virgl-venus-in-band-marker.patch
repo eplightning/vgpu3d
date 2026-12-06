@@ -1,0 +1,362 @@
+diff --git a/src/venus/venus-protocol/vn_protocol_renderer_defines.h b/src/venus/venus-protocol/vn_protocol_renderer_defines.h
+index 866bba2..3c14220 100644
+--- a/src/venus/venus-protocol/vn_protocol_renderer_defines.h
++++ b/src/venus/venus-protocol/vn_protocol_renderer_defines.h
+@@ -2963,6 +2963,7 @@ struct vn_command_vkCopyMemoryToImageMESA {
+ struct vn_dispatch_context {
+     void *data;
+     void (*debug_log)(struct vn_dispatch_context *ctx, const char *msg);
++    bool (*dispatch_private)(struct vn_dispatch_context *ctx, uint32_t type, uint32_t flags);
+ 
+     struct vn_cs_encoder *encoder;
+     struct vn_cs_decoder *decoder;
+diff --git a/src/venus/venus-protocol/vn_protocol_renderer_dispatches.h b/src/venus/venus-protocol/vn_protocol_renderer_dispatches.h
+index e138f6d..7d23fb6 100644
+--- a/src/venus/venus-protocol/vn_protocol_renderer_dispatches.h
++++ b/src/venus/venus-protocol/vn_protocol_renderer_dispatches.h
+@@ -711,7 +711,7 @@ static inline void vn_dispatch_command(struct vn_dispatch_context *ctx)
+     {
+         if (cmd_type < 335 && vn_dispatch_table[cmd_type])
+             vn_dispatch_table[cmd_type](ctx, cmd_flags);
+-        else
++        else if (!ctx->dispatch_private || !ctx->dispatch_private(ctx, cmd_type, cmd_flags))
+             vn_cs_decoder_set_fatal(ctx->decoder);
+     }
+ 
+diff --git a/src/venus/vkr_context.c b/src/venus/vkr_context.c
+index 4bf526a..71bab62 100644
+--- a/src/venus/vkr_context.c
++++ b/src/venus/vkr_context.c
+@@ -153,6 +153,15 @@ vkr_context_submit_fence(struct vkr_context *ctx,
+    /* always merge fences */
+    assert(!(flags & ~VIRGL_RENDERER_FENCE_FLAG_MERGEABLE));
+    flags = VIRGL_RENDERER_FENCE_FLAG_MERGEABLE;
++   if (ctx->selected_marker_tag && ctx->selected_marker_ring_idx == ring_idx) {
++      const uint64_t tag = ctx->selected_marker_tag;
++      ctx->selected_marker_tag = 0;
++      if (vkr_queue_marker_bind(ctx->sync_queues[ring_idx], tag, fence_id))
++         return true;
++      vkr_log("no prepared queue marker for tag %" PRIu64 " on ring %u", tag, ring_idx);
++      vkr_context_set_fatal(ctx);
++      return false;
++   }
+    bool ok = vkr_queue_sync_submit(ctx->sync_queues[ring_idx], flags, ring_idx, fence_id);
+ 
+    return ok;
+diff --git a/src/venus/vkr_context.h b/src/venus/vkr_context.h
+index 12541a7..bf6167f 100644
+--- a/src/venus/vkr_context.h
++++ b/src/venus/vkr_context.h
+@@ -97,6 +97,8 @@ struct vkr_context {
+    struct vn_global_proc_table proc_table;
+ 
+    struct vkr_queue *sync_queues[64];
++   uint64_t selected_marker_tag;
++   uint32_t selected_marker_ring_idx;
+ 
+    struct vkr_instance *instance;
+    char *instance_name;
+diff --git a/src/venus/vkr_queue.c b/src/venus/vkr_queue.c
+index 4bc4ed8..0c1eb9d 100644
+--- a/src/venus/vkr_queue.c
++++ b/src/venus/vkr_queue.c
+@@ -60,6 +60,7 @@ vkr_device_alloc_queue_sync(struct vkr_device *dev,
+    sync->flags = fence_flags;
+    sync->ring_idx = ring_idx;
+    sync->fence_id = fence_id;
++   sync->marker_tag = 0;
+ 
+    return sync;
+ }
+@@ -80,11 +81,9 @@ vkr_queue_sync_retire(struct vkr_queue *queue, struct vkr_queue_sync *sync)
+    vkr_device_free_queue_sync(queue->device, sync);
+ }
+ 
+-bool
+-vkr_queue_sync_submit(struct vkr_queue *queue,
+-                      uint32_t flags,
+-                      uint32_t ring_idx,
+-                      uint64_t fence_id)
++static bool
++vkr_queue_sync_submit_internal(struct vkr_queue *queue, uint32_t flags,
++                               uint32_t ring_idx, uint64_t fence_id, uint64_t tag)
+ {
+    TRACE_FUNC();
+    struct vkr_device *dev = queue->device;
+@@ -94,6 +93,7 @@ vkr_queue_sync_submit(struct vkr_queue *queue,
+       vkr_device_alloc_queue_sync(dev, flags, ring_idx, fence_id);
+    if (!sync)
+       return false;
++   sync->marker_tag = tag;
+ 
+    mtx_lock(&queue->vk_mutex);
+    VkResult result = vk->QueueSubmit(queue->base.handle.queue, 0, NULL, sync->fence);
+@@ -109,13 +109,68 @@ vkr_queue_sync_submit(struct vkr_queue *queue,
+    }
+ 
+    mtx_lock(&queue->sync_thread.mutex);
+-   list_addtail(&sync->head, &queue->sync_thread.syncs);
+-   cnd_signal(&queue->sync_thread.cond);
++   if (tag) {
++      list_addtail(&sync->head, &queue->sync_thread.pending_markers);
++   } else {
++      list_addtail(&sync->head, &queue->sync_thread.syncs);
++      cnd_signal(&queue->sync_thread.cond);
++   }
+    mtx_unlock(&queue->sync_thread.mutex);
+ 
+    return true;
+ }
+ 
++bool
++vkr_queue_sync_submit(struct vkr_queue *queue, uint32_t flags,
++                      uint32_t ring_idx, uint64_t fence_id)
++{
++   return vkr_queue_sync_submit_internal(queue, flags, ring_idx, fence_id, 0);
++}
++
++bool
++vkr_queue_marker_prepare(struct vkr_queue *queue, uint64_t tag)
++{
++   if (!tag || !queue->device->physical_device->KHR_external_fence_fd)
++      return false;
++
++   mtx_lock(&queue->sync_thread.mutex);
++   const bool valid = queue->sync_thread.marker_count < 256 &&
++                      tag > queue->sync_thread.last_marker_tag;
++   if (valid) {
++      queue->sync_thread.last_marker_tag = tag;
++      queue->sync_thread.marker_count++;
++   }
++   mtx_unlock(&queue->sync_thread.mutex);
++   if (!valid)
++      return false;
++   if (vkr_queue_sync_submit_internal(queue, 0, queue->ring_idx, 0, tag))
++      return true;
++   mtx_lock(&queue->sync_thread.mutex);
++   queue->sync_thread.marker_count--;
++   mtx_unlock(&queue->sync_thread.mutex);
++   return false;
++}
++
++bool
++vkr_queue_marker_bind(struct vkr_queue *queue, uint64_t tag, uint64_t fence_id)
++{
++   bool bound = false;
++   mtx_lock(&queue->sync_thread.mutex);
++   list_for_each_entry(struct vkr_queue_sync, sync, &queue->sync_thread.pending_markers, head) {
++      if (sync->marker_tag == tag) {
++         sync->fence_id = fence_id;
++         list_del(&sync->head);
++         /* The render server retires virtio fence IDs in registration order. */
++         list_addtail(&sync->head, &queue->sync_thread.syncs);
++         cnd_signal(&queue->sync_thread.cond);
++         bound = true;
++         break;
++      }
++   }
++   mtx_unlock(&queue->sync_thread.mutex);
++   return bound;
++}
++
+ static void
+ vkr_queue_sync_thread_fini(struct vkr_queue *queue)
+ {
+@@ -127,8 +182,18 @@ vkr_queue_sync_thread_fini(struct vkr_queue *queue)
+ 
+    thrd_join(queue->sync_thread.thread, NULL);
+ 
+-   list_for_each_entry_safe (struct vkr_queue_sync, sync, &queue->sync_thread.syncs, head)
+-      vkr_queue_sync_retire(queue, sync);
++   list_for_each_entry_safe (struct vkr_queue_sync, sync, &queue->sync_thread.syncs, head) {
++      if (sync->marker_tag || queue->sync_thread.marker_failed) {
++         list_del(&sync->head);
++         vkr_device_free_queue_sync(queue->device, sync);
++      } else {
++         vkr_queue_sync_retire(queue, sync);
++      }
++   }
++   list_for_each_entry_safe (struct vkr_queue_sync, sync, &queue->sync_thread.pending_markers, head) {
++      list_del(&sync->head);
++      vkr_device_free_queue_sync(queue->device, sync);
++   }
+ 
+    mtx_destroy(&queue->sync_thread.mutex);
+    cnd_destroy(&queue->sync_thread.cond);
+@@ -252,7 +317,9 @@ vkr_queue_thread(void *arg)
+             }
+          }
+ #endif
+-         if (wait_on_fence)
++         if (sync->marker_tag && wait_on_fence)
++            result = VK_ERROR_DEVICE_LOST;
++         else if (wait_on_fence)
+             result = vk->WaitForFences(dev->base.handle.device, 1, &sync->fence, true,
+                                        ns_per_sec * 3);
+       }
+@@ -264,7 +331,17 @@ vkr_queue_thread(void *arg)
+ 
+       list_del(&sync->head);
+ 
+-      vkr_queue_sync_retire(queue, sync);
++      if (sync->marker_tag)
++         queue->sync_thread.marker_count--;
++      if (sync->marker_tag && result != VK_SUCCESS) {
++         vkr_context_set_fatal(ctx);
++         vkr_device_free_queue_sync(dev, sync);
++         /* A later timeline notification would also retire the failed marker. */
++         queue->sync_thread.marker_failed = true;
++         break;
++      } else {
++         vkr_queue_sync_retire(queue, sync);
++      }
+    }
+    mtx_unlock(&queue->sync_thread.mutex);
+ 
+@@ -290,6 +367,7 @@ vkr_queue_sync_thread_init(struct vkr_queue *queue)
+       goto fail_cnd_init;
+ 
+    list_inithead(&queue->sync_thread.syncs);
++   list_inithead(&queue->sync_thread.pending_markers);
+ 
+    ret = thrd_create(&queue->sync_thread.thread, vkr_queue_thread, queue);
+    if (ret != thrd_success)
+diff --git a/src/venus/vkr_queue.h b/src/venus/vkr_queue.h
+index 6cbb420..83d2c0c 100644
+--- a/src/venus/vkr_queue.h
++++ b/src/venus/vkr_queue.h
+@@ -15,6 +15,7 @@ struct vkr_queue_sync {
+    uint32_t flags;
+    uint32_t ring_idx;
+    uint64_t fence_id;
++   uint64_t marker_tag;
+ 
+    struct list_head head;
+ };
+@@ -45,8 +46,12 @@ struct vkr_queue {
+       mtx_t mutex;
+       cnd_t cond;
+       struct list_head syncs;
++      struct list_head pending_markers;
+       thrd_t thread;
+       bool join;
++      unsigned marker_count;
++      uint64_t last_marker_tag;
++      bool marker_failed;
+    } sync_thread;
+ };
+ VKR_DEFINE_OBJECT_CAST(queue, VK_OBJECT_TYPE_QUEUE, VkQueue)
+@@ -95,4 +100,10 @@ vkr_queue_sync_submit(struct vkr_queue *queue,
+                       uint32_t ring_idx,
+                       uint64_t fence_id);
+ 
++bool
++vkr_queue_marker_prepare(struct vkr_queue *queue, uint64_t tag);
++
++bool
++vkr_queue_marker_bind(struct vkr_queue *queue, uint64_t tag, uint64_t fence_id);
++
+ #endif /* VKR_QUEUE_H */
+diff --git a/src/venus/vkr_renderer.c b/src/venus/vkr_renderer.c
+index c43a96e..e5284de 100644
+--- a/src/venus/vkr_renderer.c
++++ b/src/venus/vkr_renderer.c
+@@ -52,6 +52,10 @@ vkr_get_capset(void *capset, uint32_t flags)
+       c->supports_multiple_timelines = 1;
+ 
+       c->use_guest_vram = (bool)(flags & VIRGL_RENDERER_USE_GUEST_VRAM);
++#ifdef __linux__
++      const char *sync_fd = getenv("VIRGL_VENUS_SYNC_FD");
++      c->supports_vgpu_queue_markers = sync_fd && !strcmp(sync_fd, "1");
++#endif
+    }
+ 
+    return sizeof(*c);
+diff --git a/src/venus/vkr_transport.c b/src/venus/vkr_transport.c
+index 85c0294..3f60663 100644
+--- a/src/venus/vkr_transport.c
++++ b/src/venus/vkr_transport.c
+@@ -7,8 +7,10 @@
+ 
+ #include "venus-protocol/vn_protocol_renderer_dispatches.h"
+ #include "venus-protocol/vn_protocol_renderer_transport.h"
++#include "venus_hw.h"
+ 
+ #include "vkr_context.h"
++#include "vkr_queue.h"
+ #include "vkr_ring.h"
+ 
+ static void
+@@ -395,10 +397,51 @@ vkr_dispatch_vkWaitRingSeqnoMESA(struct vn_dispatch_context *dispatch,
+       vkr_context_set_fatal(ctx);
+ }
+ 
++static bool
++vkr_dispatch_private(struct vn_dispatch_context *dispatch, uint32_t type, uint32_t flags)
++{
++   if (type != VENUS_VGPU_QUEUE_MARKER_CMD || flags)
++      return false;
++
++   struct vkr_context *ctx = dispatch->data;
++   uint32_t ring_idx;
++   uint64_t tag;
++   vn_decode_uint32_t(dispatch->decoder, &ring_idx);
++   vn_decode_uint64_t(dispatch->decoder, &tag);
++   if (vn_cs_decoder_get_fatal(dispatch->decoder) || !tag ||
++       !ring_idx || ring_idx >= ARRAY_SIZE(ctx->sync_queues) || !ctx->sync_queues[ring_idx])
++      return false;
++
++   if (!is_dispatched_from_vkr_context(dispatch))
++      return vkr_queue_marker_prepare(ctx->sync_queues[ring_idx], tag);
++
++   uint64_t ring_id;
++   uint32_t seqno;
++   vn_decode_uint64_t(dispatch->decoder, &ring_id);
++   vn_decode_uint32_t(dispatch->decoder, &seqno);
++   if (vn_cs_decoder_get_fatal(dispatch->decoder) || ctx->selected_marker_tag)
++      return false;
++
++   struct vkr_ring *ring = lookup_ring(ctx, ring_id);
++   if (!ring)
++      return false;
++   vkr_ring_notify(ring);
++   /* Wait only for command decode, so GPU work queued after the marker
++    * cannot change the fence bound by the next virtio request.
++    */
++   if (!vkr_context_wait_ring_seqno(ctx, ring, seqno))
++      return false;
++
++   ctx->selected_marker_ring_idx = ring_idx;
++   ctx->selected_marker_tag = tag;
++   return true;
++}
++
+ void
+ vkr_context_init_transport_dispatch(struct vkr_context *ctx)
+ {
+    struct vn_dispatch_context *dispatch = &ctx->dispatch;
++   dispatch->dispatch_private = vkr_dispatch_private;
+ 
+    dispatch->dispatch_vkSetReplyCommandStreamMESA =
+       vkr_dispatch_vkSetReplyCommandStreamMESA;
+diff --git a/src/venus_hw.h b/src/venus_hw.h
+index 3ef774b..13dcb43 100644
+--- a/src/venus_hw.h
++++ b/src/venus_hw.h
+@@ -26,6 +26,8 @@
+ 
+ #include <stdint.h>
+ 
++#define VENUS_VGPU_QUEUE_MARKER_CMD 0x56475001u
++
+ struct virgl_renderer_capset_venus {
+    uint32_t wire_format_version;
+    uint32_t vk_xml_version;
+@@ -69,6 +71,7 @@ struct virgl_renderer_capset_venus {
+     * dedicated heap (Host visible memory).
+     */
+    uint32_t use_guest_vram;
++   uint32_t supports_vgpu_queue_markers;
+ };
+ 
+ #endif /* VENUS_HW_H */

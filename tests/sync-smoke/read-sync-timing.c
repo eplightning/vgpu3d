@@ -37,10 +37,164 @@ static int read_ring_samples(PFND3DKMT_ESCAPE escape, D3DKMT_HANDLE adapter)
     return 0;
 }
 
+static int read_blt_samples(PFND3DKMT_ESCAPE escape, D3DKMT_HANDLE adapter)
+{
+    puts("node,fence,parked,build_qpc,submit_qpc,defer_qpc,copy_start_qpc,copy_end_qpc,complete_qpc,"
+         "reader_at_defer,reader_at_copy,reader_done_at_copy,release_flags,reader_ack_frame,reader_ack_qpc,"
+         "dst_resource_id,observed_frame,observed_paths");
+    for (UINT index = 0; index < VIOGPU_SYNC_BLT_SAMPLE_COUNT; ++index) {
+        VIOGPU_ESCAPE data = {
+            .Type = VIOGPU_SYNC_BLT_SAMPLE,
+            .DataLength = sizeof(VIOGPU_SYNC_BLT_SAMPLE_REQ),
+            .SyncBltSample.Index = index,
+        };
+        D3DKMT_ESCAPE call = {
+            .hAdapter = adapter,
+            .Type = D3DKMT_ESCAPE_DRIVERPRIVATE,
+            .pPrivateDriverData = &data,
+            .PrivateDriverDataSize = sizeof(data),
+        };
+        const NTSTATUS status = escape(&call);
+        if (status != 0) {
+            fprintf(stderr, "VirtIO GPU SyncBltSample escape failed 0x%08lx\n", (unsigned long)status);
+            return 1;
+        }
+        const VIOGPU_SYNC_BLT_SAMPLE_REQ item = data.SyncBltSample;
+        if (!item.CompleteQpc)
+            break;
+        printf("%lu,%lu,%lu,%llu,%llu,%llu,%llu,%llu,%llu,%lu,%lu,%lu,%lu,%lu,%llu,%lu,%lu,%lu\n",
+               item.Node, item.Fence, item.Parked, item.BuildQpc, item.SubmitQpc, item.DeferQpc,
+               item.CopyStartQpc, item.CopyEndQpc, item.CompleteQpc, item.ReaderAtDefer,
+               item.ReaderAtCopy, item.ReaderDoneAtCopy, item.ReleaseFlags, item.ReaderAckFrame, item.ReaderAckQpc,
+               item.DstResourceId, item.ObservedFrame, item.ObservedPaths);
+    }
+    return 0;
+}
+
+static int read_dwm_stats(PFND3DKMT_ESCAPE escape, D3DKMT_HANDLE adapter)
+{
+    VIOGPU_ESCAPE data = { .Type = VIOGPU_DWM_OBSERVE_STATS, .DataLength = sizeof(data.DwmObserveStats) };
+    D3DKMT_ESCAPE call = {
+        .hAdapter = adapter,
+        .Type = D3DKMT_ESCAPE_DRIVERPRIVATE,
+        .pPrivateDriverData = &data,
+        .PrivateDriverDataSize = sizeof(data),
+    };
+    const NTSTATUS status = escape(&call);
+    if (status != 0) {
+        fprintf(stderr, "VirtIO GPU DwmObserveStats escape failed 0x%08lx\n", (unsigned long)status);
+        return 1;
+    }
+    const VIOGPU_DWM_OBSERVE_STATS_REQ stats = data.DwmObserveStats;
+    printf("DwmObservation: batches=%llu accepted=%llu rejected=%llu outside_frame=%llu "
+           "exact=%llu same_resource=%llu not_open=%llu handle_mismatch=%llu ambiguous=%llu\n",
+           stats.Batches, stats.Reads, stats.Rejected, stats.OutsideFrame, stats.Exact, stats.SameResource,
+           stats.NotOpen, stats.HandleMismatch, stats.Ambiguous);
+    return 0;
+}
+
+static int read_dwm_ids(PFND3DKMT_ESCAPE escape, D3DKMT_HANDLE adapter)
+{
+    puts("resource_id,paths,last_frame,exact,same_resource,not_open,handle_mismatch,ambiguous");
+    for (UINT index = 0; index < VIOGPU_DWM_OBSERVE_ID_COUNT; ++index) {
+        VIOGPU_ESCAPE data = {
+            .Type = VIOGPU_DWM_OBSERVE_ID,
+            .DataLength = sizeof(VIOGPU_DWM_OBSERVE_ID_REQ),
+            .DwmObserveId.Index = index,
+        };
+        D3DKMT_ESCAPE call = {
+            .hAdapter = adapter,
+            .Type = D3DKMT_ESCAPE_DRIVERPRIVATE,
+            .pPrivateDriverData = &data,
+            .PrivateDriverDataSize = sizeof(data),
+        };
+        const NTSTATUS status = escape(&call);
+        if (status != 0) {
+            fprintf(stderr, "VirtIO GPU DwmObserveId escape failed 0x%08lx\n", (unsigned long)status);
+            return 1;
+        }
+        const VIOGPU_DWM_OBSERVE_ID_REQ id = data.DwmObserveId;
+        if (id.ResourceId) {
+            printf("%lu,%lu,%lu,%llu,%llu,%llu,%llu,%llu\n", id.ResourceId, id.Paths, id.LastFrame,
+                   id.Exact, id.SameResource, id.NotOpen, id.HandleMismatch, id.Ambiguous);
+        }
+    }
+    return 0;
+}
+
+static int read_blt_provenance(PFND3DKMT_ESCAPE escape, D3DKMT_HANDLE adapter)
+{
+    puts("allocation_id,resource_id,resource_type,standard_type,roles,create_pid,first_open_pid,last_open_pid,"
+         "dwm_open_pid,open_count,backing_pages,width,height,backing_tag,create_qpc,backing_qpc,backing_end_qpc,destroy_qpc");
+    for (UINT index = 0; index < VIOGPU_BLT_PROVENANCE_COUNT; ++index) {
+        VIOGPU_ESCAPE data = {
+            .Type = VIOGPU_BLT_PROVENANCE,
+            .DataLength = sizeof(VIOGPU_BLT_PROVENANCE_REQ),
+            .BltProvenance.Index = index,
+        };
+        D3DKMT_ESCAPE call = {
+            .hAdapter = adapter,
+            .Type = D3DKMT_ESCAPE_DRIVERPRIVATE,
+            .pPrivateDriverData = &data,
+            .PrivateDriverDataSize = sizeof(data),
+        };
+        const NTSTATUS status = escape(&call);
+        if (status != 0) {
+            fprintf(stderr, "VirtIO GPU BltProvenance escape failed 0x%08lx\n", (unsigned long)status);
+            return 1;
+        }
+        const VIOGPU_BLT_PROVENANCE_REQ row = data.BltProvenance;
+        if (row.AllocationId) {
+            printf("%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%llu,%llu,%llu,%llu,%llu\n",
+                   row.AllocationId, row.ResourceId, row.ResourceType, row.StandardType, row.Roles,
+                   row.CreatePid, row.FirstOpenPid, row.LastOpenPid, row.DwmOpenPid, row.OpenCount,
+                   row.BackingPages, row.Width, row.Height, row.BackingTag, row.CreateQpc,
+                   row.BackingQpc, row.BackingEndQpc, row.DestroyQpc);
+        }
+    }
+    return 0;
+}
+
+static int read_cdd_routes(PFND3DKMT_ESCAPE escape, D3DKMT_HANDLE adapter)
+{
+    puts("kind,pid,owner_pid,standard_type,surface_type,format,width,height,pitch,status,flags,resource_id,"
+         "has_destination,blob,coherent,source_standard_type,source_surface_type,source_resource_id,"
+         "source_flags,qpc,present_qpc,fence");
+    for (UINT index = 0; index < VIOGPU_CDD_ROUTE_COUNT; ++index) {
+        VIOGPU_ESCAPE data = {
+            .Type = VIOGPU_CDD_ROUTE, .DataLength = sizeof(VIOGPU_CDD_ROUTE_REQ), .CddRoute.Index = index,
+        };
+        D3DKMT_ESCAPE call = {
+            .hAdapter = adapter, .Type = D3DKMT_ESCAPE_DRIVERPRIVATE,
+            .pPrivateDriverData = &data, .PrivateDriverDataSize = sizeof(data),
+        };
+        const NTSTATUS status = escape(&call);
+        if (status != 0) {
+            fprintf(stderr, "VirtIO GPU CddRoute escape failed 0x%08lx\n", (unsigned long)status);
+            return 1;
+        }
+        const VIOGPU_CDD_ROUTE_REQ r = data.CddRoute;
+        if (r.Qpc) {
+            printf("%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,0x%08lx,0x%08lx,%lu,%lu,%lu,%lu,"
+                   "%lu,%lu,%lu,0x%lx,%llu,%llu,%lu\n",
+                   r.Kind, r.ProcessId, r.OwnerPid, r.StandardType, r.SurfaceType, r.Format,
+                   r.Width, r.Height, r.Pitch, r.Status, r.PresentFlags, r.ResourceId,
+                   r.HasDestination, r.Blob, r.Coherent, r.SourceStandardType, r.SourceSurfaceType,
+                   r.SourceResourceId, r.SourceFlags, r.Qpc, r.PresentQpc, r.Index);
+        }
+    }
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     const int samples = argc == 2 && strcmp(argv[1], "--ring-samples") == 0;
-    if (argc != 1 && !samples)
+    const int blt_samples = argc == 2 && strcmp(argv[1], "--blt-samples") == 0;
+    const int dwm_stats = argc == 2 && strcmp(argv[1], "--dwm-observe-stats") == 0;
+    const int dwm_ids = argc == 2 && strcmp(argv[1], "--dwm-observe-ids") == 0;
+    const int provenance = argc == 2 && strcmp(argv[1], "--blt-provenance") == 0;
+    const int cdd_routes = argc == 2 && strcmp(argv[1], "--cdd-routes") == 0;
+    if (argc != 1 && !samples && !blt_samples && !dwm_stats && !dwm_ids && !provenance && !cdd_routes)
         return 1;
     HMODULE gdi = LoadLibraryW(L"gdi32.dll");
     if (!gdi)
@@ -72,6 +226,16 @@ int main(int argc, char **argv)
         if (result && query(&request) == 0 && info.IamVioGPU == VIOGPU_IAM) {
             if (samples) {
                 result = read_ring_samples(escape, request.hAdapter);
+            } else if (blt_samples) {
+                result = read_blt_samples(escape, request.hAdapter);
+            } else if (dwm_stats) {
+                result = read_dwm_stats(escape, request.hAdapter);
+            } else if (dwm_ids) {
+                result = read_dwm_ids(escape, request.hAdapter);
+            } else if (cdd_routes) {
+                result = read_cdd_routes(escape, request.hAdapter);
+            } else if (provenance) {
+                result = read_blt_provenance(escape, request.hAdapter);
             } else {
                 VIOGPU_ESCAPE data = { .Type = VIOGPU_SYNC_TIMING, .DataLength = sizeof(VIOGPU_SYNC_TIMING_REQ) };
                 D3DKMT_ESCAPE call = {

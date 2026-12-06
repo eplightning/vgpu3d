@@ -194,6 +194,10 @@ class VioGpuAllocation final : public HandleBase<"VIOGALLO"_M, VioGpuAllocation>
     NTSTATUS PublishBltShadow(const VIOGPU_BLT_SHADOW_REQ &request);
     VioGpuBltShadow *TakeBltShadow();
     BOOLEAN AcceptsCpuBlt() const;
+    BOOLEAN IsStandardStaging() const { return m_StandardAllocationType == D3DKMDT_STANDARDALLOCATION_STAGINGSURFACE; }
+    ULONG StandardType() const { return m_StandardAllocationType; }
+    ULONG GdiSurfaceType() const { return m_GdiSurfaceType; }
+    void RecordBltProvenance(ULONG role = 0, ULONG openPid = 0);
     BOOLEAN CpuBltFrom(const VioGpuBltShadow *shadow, const RECT *rects, UINT count, INT dx, INT dy);
     BOOLEAN CpuBltTo(VioGpuAllocation *dst, const RECT *rects, UINT count, INT dx, INT dy);
     // The static part of CpuBltTo's checks (formats, sizes, no blobs): whether a copy can be deferred.
@@ -202,7 +206,8 @@ class VioGpuAllocation final : public HandleBase<"VIOGALLO"_M, VioGpuAllocation>
 
     void FlushToScreen(UINT scan_id);
 
-    static NTSTATUS GetStandardAllocationDriverData(DXGKARG_GETSTANDARDALLOCATIONDRIVERDATA *pStandardAllocation);
+    static NTSTATUS GetStandardAllocationDriverData(DXGKARG_GETSTANDARDALLOCATIONDRIVERDATA *pStandardAllocation,
+                                                    bool cddProbeEnabled);
     static NTSTATUS DxgkCreateAllocation(VioGpuAdapter *adapter, DXGKARG_CREATEALLOCATION *pCreateAllocation);
 
     NTSTATUS DescribeAllocation(DXGKARG_DESCRIBEALLOCATION *pDescribeAllocation);
@@ -350,6 +355,13 @@ class VioGpuAllocation final : public HandleBase<"VIOGALLO"_M, VioGpuAllocation>
     // every page is known and detached the moment any page is invalidated.
     static constexpr ULONGLONG GPUMMU_PAGE_UNFILLED = ~0ull;
     ULONGLONG *m_GpummuPages = NULL;
+    VIOGPU_BLT_PROVENANCE_REQ m_BltProvenance = {};
+    ULONG m_StandardAllocationType = 0;
+    ULONG m_GdiSurfaceType = 0;
+    volatile LONG m_BltProvenanceRoles = 0;
+    ULONGLONG m_BltBackingHash = 0;
+    void NoteBltBackingLocked(const GPU_MEM_ENTRY *entries, UINT count);
+    void EndBltBackingLocked();
     size_t m_GpummuFilled = 0;
 
     LONG m_BltShadowNeeded = 0;

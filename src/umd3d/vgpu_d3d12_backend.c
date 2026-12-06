@@ -9,6 +9,8 @@
 #define COBJMACROS
 #include <windows.h>
 #include <d3d12.h>
+#include <winternl.h>
+#include <d3dkmthk.h>
 #include <stdint.h>
 #include <vulkan/vulkan_core.h>
 
@@ -41,231 +43,212 @@ static const GUID vgpu_IID_ID3D12DXVKInteropDevice = {
    0x39da4e09, 0xbd1c, 0x4198, {0x9f, 0xae, 0x86, 0xbb, 0xe3, 0xbe, 0x41, 0xfd},
 };
 
-typedef LONG (WINAPI *vgpu_arm_queue_fence)(VkQueue, HANDLE, uint32_t *, uint32_t *, uint32_t *);
+typedef LONG (WINAPI *vgpu_open_queue_fence)(VkQueue, HANDLE, uint32_t *);
+typedef LONG (WINAPI *vgpu_close_queue_fence)(VkQueue, uint32_t);
+typedef LONG (WINAPI *vgpu_signal_queue_fence)(VkQueue, uint32_t, uint64_t);
 
-struct vgpu_scheduler_timing {
-   UINT count;
-   LONGLONG total;
-   LONGLONG max;
-};
+typedef HRESULT (WINAPI *vgpu_cancel_fence_event)(ID3D12Fence *, HANDLE);
 
-static LONGLONG
-vgpuSchedulerWaitTicks(void)
-{
-   LARGE_INTEGER ticks;
-   QueryPerformanceCounter(&ticks);
-   return ticks.QuadPart;
-}
-
-static void
-vgpuSchedulerTimingAdd(struct vgpu_scheduler_timing *timing, LONGLONG elapsed)
-{
-   timing->count++;
-   timing->total += elapsed;
-   if (elapsed > timing->max)
-      timing->max = elapsed;
-}
-
-static void
-vgpuSchedulerTimingPrint(const char *name, const struct vgpu_scheduler_timing *timing, double us)
-{
-   const double mean = timing->count ? timing->total * us / timing->count : 0.0;
-   fprintf(stderr, "Triton scheduler timing: %s count=%u mean_us=%.1f max_us=%.1f\n",
-           name, timing->count, mean, timing->max * us);
-}
-
-#define VGPU_SCHEDULER_MARKERS 8
-
-struct vgpu_scheduler_wait;
-
-struct vgpu_scheduler_marker {
-   struct vgpu_scheduler_wait *relay;
+struct vgpu_scheduler_slot {
+   struct vgpu_scheduler_wait *owner;
+   PTP_WAIT callback;
    HANDLE event;
-   PTP_WAIT wait;
    UINT64 value;
-   LONGLONG start;
-   LONGLONG registered;
    BOOL busy;
 };
 
-struct vgpu_scheduler_wait {
+struct vgpu_scheduler_relay {
    PTRITON12_QUEUE queue;
-   vgpu_vk_interop *interop;
-   VkQueue vk_queue;
-   vgpu_arm_queue_fence arm;
-   D3DKMT_HANDLE fence;
+   vgpu_cancel_fence_event cancel;
    SRWLOCK lock;
    UINT64 published;
-   UINT64 last_wait;
-   UINT marker_count;
-   struct vgpu_scheduler_marker markers[VGPU_SCHEDULER_MARKERS];
-   BOOL disabled;
-   BOOL timing_enabled;
-   BOOL async_present;
-   UINT present_batches;
-   UINT pending;
-   UINT peak_pending;
-   UINT queued;
-   UINT completed;
-   UINT fallback_busy;
-   UINT fallback_disabled;
-   UINT fallback_failed;
-   UINT timeout_count;
-   struct vgpu_scheduler_timing queue_lock;
-   struct vgpu_scheduler_timing marker_submit;
-   struct vgpu_scheduler_timing queue_unlock;
-   struct vgpu_scheduler_timing scheduler_wait;
-   struct vgpu_scheduler_timing marker_to_callback;
-   struct vgpu_scheduler_timing registration_to_callback;
-   struct vgpu_scheduler_timing signal;
+   UINT queued, delivered, busy, failed;
+   struct vgpu_scheduler_slot slots[8];
 };
 
-/* The host retires markers in order on this queue. Their Windows callbacks
- * can run out of order, so serialize publication and skip older values. */
-static HRESULT
-vgpuSchedulerWaitSignal(struct vgpu_scheduler_wait *relay, UINT64 value)
-{
-   if (value <= relay->published)
-      return S_OK;
-
-   PTRITON12_DEVICE device = relay->queue->pDev;
-   const D3DDDICB_SIGNALSYNCHRONIZATIONOBJECTFROMCPU signal = {
-      .ObjectCount = 1,
-      .ObjectHandleArray = &relay->fence,
-      .FenceValueArray = &value,
-   };
-   const LONGLONG start = relay->timing_enabled ? vgpuSchedulerWaitTicks() : 0;
-   const HRESULT hr = device->KTCallbacks.pfnSignalSynchronizationObjectFromCpuCb(device->hRTDevice.handle,
-                                                                                 &signal);
-   if (relay->timing_enabled)
-      vgpuSchedulerTimingAdd(&relay->signal, vgpuSchedulerWaitTicks() - start);
-   if (SUCCEEDED(hr))
-      relay->published = value;
-   return hr;
-}
-
-void
-vgpuSchedulerWaitNativeComplete(PTRITON12_QUEUE q, UINT64 completed)
-{
-   struct vgpu_scheduler_wait *relay = q->SchedulerWait;
-   if (!relay)
-      return;
-
-   AcquireSRWLockExclusive(&relay->lock);
-   /* The synchronous path can also satisfy already queued WDDM waits if
-    * their callbacks have been delayed or their marker was lost. */
-   if (relay->disabled && completed != UINT64_MAX)
-      vgpuSchedulerWaitSignal(relay, completed < relay->last_wait ? completed : relay->last_wait);
-   ReleaseSRWLockExclusive(&relay->lock);
-}
-
-BOOL
-vgpuSchedulerWaitPresentBoundary(PTRITON12_QUEUE q)
-{
-   struct vgpu_scheduler_wait *relay = q->SchedulerWait;
-   if (!relay)
-      return TRUE;
-
-   if (relay->timing_enabled) {
-      AcquireSRWLockExclusive(&relay->lock);
-      relay->present_batches++;
-      ReleaseSRWLockExclusive(&relay->lock);
-   }
-   return !relay->async_present;
-}
+struct vgpu_scheduler_wait {
+   struct vgpu_scheduler_relay *relay;
+   vgpu_vk_interop *interop;
+   VkQueue queue;
+   vgpu_close_queue_fence close;
+   vgpu_signal_queue_fence signal;
+   D3DKMT_HANDLE consumer_fence;
+   uint32_t producer_fence;
+   LONG disabled;
+   LONG submitted;
+   BOOL log;
+   BOOL async_present;
+};
 
 static VOID CALLBACK
-vgpuSchedulerWaitComplete(PTP_CALLBACK_INSTANCE instance, PVOID context, PTP_WAIT wait, TP_WAIT_RESULT result)
+vgpuSchedulerRelayComplete(PTP_CALLBACK_INSTANCE instance, PVOID data,
+                           PTP_WAIT callback, TP_WAIT_RESULT result)
 {
-   (void)instance;
-   (void)wait;
-   struct vgpu_scheduler_marker *marker = context;
-   struct vgpu_scheduler_wait *relay = marker->relay;
-   const LONGLONG entry = relay->timing_enabled ? vgpuSchedulerWaitTicks() : 0;
-   const UINT64 reached = result != WAIT_OBJECT_0 ?
-      ID3D12Fence_GetCompletedValue(relay->queue->pDrainFence) : 0;
-   AcquireSRWLockExclusive(&relay->lock);
+   struct vgpu_scheduler_slot *slot = data;
+   struct vgpu_scheduler_wait *wait = slot->owner;
+   struct vgpu_scheduler_relay *relay = wait->relay;
+   PTRITON12_DEVICE device = relay->queue->pDev;
+   const UINT64 completed = ID3D12Fence_GetCompletedValue(relay->queue->pDrainFence);
 
-   if (result == WAIT_OBJECT_0) {
-      if (relay->timing_enabled) {
-         vgpuSchedulerTimingAdd(&relay->marker_to_callback, entry - marker->start);
-         vgpuSchedulerTimingAdd(&relay->registration_to_callback, entry - marker->registered);
+   AcquireSRWLockExclusive(&relay->lock);
+   if (result == WAIT_OBJECT_0 && completed != UINT64_MAX && completed >= slot->value) {
+      if (slot->value > relay->published) {
+         const D3DDDICB_SIGNALSYNCHRONIZATIONOBJECTFROMCPU signal = {
+            .ObjectCount = 1,
+            .ObjectHandleArray = &wait->consumer_fence,
+            .FenceValueArray = &slot->value,
+         };
+         const HRESULT hr = device->KTCallbacks.pfnSignalSynchronizationObjectFromCpuCb(
+            device->hRTDevice.handle, &signal);
+         if (SUCCEEDED(hr)) {
+            relay->published = slot->value;
+            if (++relay->delivered == 1 && wait->log)
+               fputs("Triton scheduler wait: first inner drain fence relayed\n", stderr);
+         } else {
+            relay->failed++;
+            InterlockedExchange(&wait->disabled, TRUE);
+            if (wait->log)
+               fprintf(stderr, "Triton scheduler wait: relay signal failed hr=0x%08lx\n", (unsigned long)hr);
+         }
       }
-      const HRESULT hr = vgpuSchedulerWaitSignal(relay, marker->value);
-      if (SUCCEEDED(hr)) {
-         if (++relay->completed == 1 && relay->timing_enabled)
-            fputs("Triton scheduler wait: first host marker relayed\n", stderr);
-      } else {
-         relay->disabled = TRUE;
-         fprintf(stderr, "Triton scheduler wait: WDDM signal failed 0x%08lx\n", (unsigned long)hr);
-      }
-      marker->busy = FALSE;
-      relay->pending--;
    } else {
-      relay->timeout_count++;
-      relay->disabled = TRUE;
-      if (reached != UINT64_MAX && reached >= marker->value)
-         vgpuSchedulerWaitSignal(relay, marker->value);
-      else if (marker->value > relay->published)
-         fputs("Triton scheduler wait: host marker and native fence did not complete\n", stderr);
-      /* A late host response may still set this event. */
+      relay->failed++;
+      InterlockedExchange(&wait->disabled, TRUE);
+   }
+   slot->busy = FALSE;
+   ReleaseSRWLockExclusive(&relay->lock);
+}
+
+static void
+vgpuSchedulerRelayDestroy(struct vgpu_scheduler_wait *wait)
+{
+   struct vgpu_scheduler_relay *relay = wait->relay;
+   for (UINT i = 0; i < ARRAYSIZE(relay->slots); ++i) {
+      struct vgpu_scheduler_slot *slot = &relay->slots[i];
+      if (slot->callback)
+         SetThreadpoolWait(slot->callback, NULL, NULL);
+   }
+   for (UINT i = 0; i < ARRAYSIZE(relay->slots); ++i) {
+      struct vgpu_scheduler_slot *slot = &relay->slots[i];
+      if (slot->callback) {
+         WaitForThreadpoolWaitCallbacks(slot->callback, TRUE);
+         CloseThreadpoolWait(slot->callback);
+      }
+      if (slot->event) {
+         /* A copied HANDLE is still used by vkd3d until retirement or cancellation. */
+         const HRESULT hr = relay->cancel(relay->queue->pDrainFence, slot->event);
+         if (SUCCEEDED(hr))
+            CloseHandle(slot->event);
+         else
+            TR_LOG("12.SchedulerWait: event cancellation failed hr=0x%08lx", (unsigned long)hr);
+      }
+   }
+   if (wait->log)
+      fprintf(stderr, "Triton scheduler relay: queued=%u published=%u busy=%u failed=%u\n",
+              relay->queued, relay->delivered, relay->busy, relay->failed);
+   HeapFree(GetProcessHeap(), 0, relay);
+}
+
+static BOOL
+vgpuSchedulerRelayInit(PTRITON12_QUEUE q, struct vgpu_scheduler_wait *wait)
+{
+#ifdef _WIN64
+   HMODULE core = GetModuleHandleW(L"vkd3d_d3d12core.dll");
+#else
+   HMODULE core = GetModuleHandleW(L"vkd3d32_d3d12core.dll");
+#endif
+   vgpu_cancel_fence_event cancel = core ?
+      (void *)GetProcAddress(core, "vkd3d_vgpu_cancel_fence_event") : NULL;
+   PTRITON12_DEVICE device = q->pDev;
+   if (!cancel || !device->KTCallbacks.pfnSignalSynchronizationObjectFromCpuCb)
+      return FALSE;
+
+   struct vgpu_scheduler_relay *relay = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*relay));
+   if (!relay)
+      return FALSE;
+   wait->relay = relay;
+   relay->queue = q;
+   relay->cancel = cancel;
+   InitializeSRWLock(&relay->lock);
+   for (UINT i = 0; i < ARRAYSIZE(relay->slots); ++i) {
+      struct vgpu_scheduler_slot *slot = &relay->slots[i];
+      slot->owner = wait;
+      slot->event = CreateEventW(NULL, FALSE, FALSE, NULL);
+      if (!slot->event)
+         return FALSE;
+      slot->callback = CreateThreadpoolWait(vgpuSchedulerRelayComplete, slot, NULL);
+      if (!slot->callback)
+         return FALSE;
    }
 
+   D3DDDICB_CREATESYNCHRONIZATIONOBJECT2 create = { .Info.Type = D3DDDI_MONITORED_FENCE };
+   if (FAILED(device->KTCallbacks.pfnCreateSynchronizationObject2Cb(device->hRTDevice.handle, &create)))
+      return FALSE;
+   wait->consumer_fence = create.hSyncObject;
+   return TRUE;
+}
+
+static BOOL
+vgpuSchedulerRelayArm(struct vgpu_scheduler_wait *wait, UINT64 value)
+{
+   struct vgpu_scheduler_relay *relay = wait->relay;
+   AcquireSRWLockExclusive(&relay->lock);
+   struct vgpu_scheduler_slot *slot = NULL;
+   for (UINT i = 0; i < ARRAYSIZE(relay->slots); ++i) {
+      if (!relay->slots[i].busy) {
+         slot = &relay->slots[i];
+         break;
+      }
+   }
+   if (!slot) {
+      relay->busy++;
+      ReleaseSRWLockExclusive(&relay->lock);
+      return FALSE;
+   }
+   const HRESULT hr = ID3D12Fence_SetEventOnCompletion(relay->queue->pDrainFence, value, slot->event);
+   if (FAILED(hr)) {
+      relay->failed++;
+      InterlockedExchange(&wait->disabled, TRUE);
+      ReleaseSRWLockExclusive(&relay->lock);
+      return FALSE;
+   }
+   slot->value = value;
+   slot->busy = TRUE;
+   relay->queued++;
+   SetThreadpoolWait(slot->callback, slot->event, NULL);
    ReleaseSRWLockExclusive(&relay->lock);
+   return TRUE;
 }
 
 void
 vgpuSchedulerWaitDestroy(PTRITON12_QUEUE q)
 {
-   struct vgpu_scheduler_wait *relay = q->SchedulerWait;
-   if (!relay)
+   struct vgpu_scheduler_wait *wait = q->SchedulerWait;
+   if (!wait)
       return;
 
-   for (UINT i = 0; i < ARRAYSIZE(relay->markers); i++) {
-      if (relay->markers[i].wait)
-         SetThreadpoolWait(relay->markers[i].wait, NULL, NULL);
-   }
-   for (UINT i = 0; i < ARRAYSIZE(relay->markers); i++) {
-      struct vgpu_scheduler_marker *marker = &relay->markers[i];
-      if (marker->wait) {
-         WaitForThreadpoolWaitCallbacks(marker->wait, TRUE);
-         CloseThreadpoolWait(marker->wait);
-      }
-      if (marker->event)
-         CloseHandle(marker->event);
-   }
-
-   if (relay->timing_enabled) {
-      LARGE_INTEGER frequency;
-      QueryPerformanceFrequency(&frequency);
-      const double us = 1e6 / frequency.QuadPart;
-      fprintf(stderr, "Triton scheduler timing: queued=%u relayed=%u fallback_busy=%u "
-                      "fallback_disabled=%u fallback_failed=%u timeouts=%u native_signals=0 relay=threadpool\n",
-              relay->queued, relay->completed, relay->fallback_busy, relay->fallback_disabled,
-              relay->fallback_failed, relay->timeout_count);
-      fprintf(stderr, "Triton scheduler timing: marker_slots=%u peak_pending=%u\n",
-              relay->marker_count, relay->peak_pending);
-      fprintf(stderr, "Triton scheduler timing: present_batches=%u present_copy=%s\n",
-              relay->present_batches, relay->async_present ? "relay" : "drain");
-      vgpuSchedulerTimingPrint("queue_lock", &relay->queue_lock, us);
-      vgpuSchedulerTimingPrint("marker_submit", &relay->marker_submit, us);
-      vgpuSchedulerTimingPrint("queue_unlock", &relay->queue_unlock, us);
-      vgpuSchedulerTimingPrint("scheduler_wait", &relay->scheduler_wait, us);
-      vgpuSchedulerTimingPrint("marker_to_callback", &relay->marker_to_callback, us);
-      vgpuSchedulerTimingPrint("registration_to_callback", &relay->registration_to_callback, us);
-      vgpuSchedulerTimingPrint("signal_wddm", &relay->signal, us);
-   }
-   if (relay->fence) {
+   if (wait->relay)
+      vgpuSchedulerRelayDestroy(wait);
+   if (wait->producer_fence)
+      wait->close(wait->queue, wait->producer_fence);
+   if (wait->consumer_fence) {
       PTRITON12_DEVICE device = q->pDev;
-      D3DDDICB_DESTROYSYNCHRONIZATIONOBJECT destroy = { .hSyncObject = relay->fence };
+      D3DDDICB_DESTROYSYNCHRONIZATIONOBJECT destroy = { .hSyncObject = wait->consumer_fence };
       const HRESULT hr = device->KTCallbacks.pfnDestroySynchronizationObjectCb(device->hRTDevice.handle, &destroy);
       if (FAILED(hr))
-         TR_LOG("12.SchedulerWait: WDDM fence destroy failed 0x%08lx", (unsigned long)hr);
+         TR_LOG("12.SchedulerWait: shared fence destroy failed hr=0x%08lx", (unsigned long)hr);
    }
-   if (relay->interop)
-      relay->interop->lpVtbl->Release(relay->interop);
-   HeapFree(GetProcessHeap(), 0, relay);
+   if (wait->interop)
+      wait->interop->lpVtbl->Release(wait->interop);
+   HeapFree(GetProcessHeap(), 0, wait);
    q->SchedulerWait = NULL;
+}
+
+static FARPROC
+vgpuSchedulerFenceExport(HMODULE module, const char *name, const char *decorated)
+{
+   FARPROC entry = GetProcAddress(module, name);
+   return entry ? entry : GetProcAddress(module, decorated);
 }
 
 void
@@ -278,25 +261,39 @@ vgpuSchedulerWaitInit(PTRITON12_QUEUE q)
    if (disabled || !q->hKMContext ||
        !device->KTCallbacks.pfnCreateSynchronizationObject2Cb ||
        !device->KTCallbacks.pfnDestroySynchronizationObjectCb ||
-       !device->KTCallbacks.pfnWaitForSynchronizationObjectFromGpuCb ||
-       !device->KTCallbacks.pfnSignalSynchronizationObjectFromCpuCb)
+       !device->KTCallbacks.pfnWaitForSynchronizationObjectFromGpuCb)
       return;
 
-   struct vgpu_scheduler_wait *relay = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*relay));
-   if (!relay)
+   struct vgpu_scheduler_wait *wait = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*wait));
+   if (!wait)
       return;
-   q->SchedulerWait = relay;
-   relay->queue = q;
+   q->SchedulerWait = wait;
+   wait->log = GetEnvironmentVariableW(L"VGPU_D3D12_SCHEDULER_TIMING", option,
+                                       ARRAYSIZE(option)) == 1 && option[0] == L'1';
+   wait->async_present = GetEnvironmentVariableW(L"VGPU_D3D12_ASYNC_PRESENT_COPY", option,
+                                                 ARRAYSIZE(option)) == 1 && option[0] == L'1';
+   const BOOL packet_signal = GetEnvironmentVariableW(L"VGPU_D3D12_DRAIN_FENCE_RELAY", option,
+                                                      ARRAYSIZE(option)) == 1 && option[0] == L'0';
+   if (!packet_signal) {
+      if (vgpuSchedulerRelayInit(q, wait))
+         return;
+      goto unavailable;
+   }
+
+   HMODULE gdi = GetModuleHandleW(L"gdi32.dll");
+   PFND3DKMT_SHAREOBJECTS share = gdi ? (void *)GetProcAddress(gdi, "D3DKMTShareObjects") : NULL;
+   if (!share)
+      goto unavailable;
    if (FAILED(ID3D12Device_QueryInterface(device->pDev, &vgpu_IID_ID3D12DXVKInteropDevice,
-                                          (void **)&relay->interop)))
+                                         (void **)&wait->interop)))
       goto unavailable;
 
    VkInstance instance;
    VkPhysicalDevice physical;
    VkDevice vk_device;
    UINT32 family;
-   if (FAILED(relay->interop->lpVtbl->GetVulkanHandles(relay->interop, &instance, &physical, &vk_device)) ||
-       FAILED(relay->interop->lpVtbl->GetVulkanQueueInfo(relay->interop, q->pQueue, &relay->vk_queue, &family)))
+   if (FAILED(wait->interop->lpVtbl->GetVulkanHandles(wait->interop, &instance, &physical, &vk_device)) ||
+       FAILED(wait->interop->lpVtbl->GetVulkanQueueInfo(wait->interop, q->pQueue, &wait->queue, &family)))
       goto unavailable;
 
    HMODULE loader = GetModuleHandleW(L"vulkan-1.dll");
@@ -304,130 +301,103 @@ vgpuSchedulerWaitInit(PTRITON12_QUEUE q)
    PFN_vkGetDeviceProcAddr gdpa = gipa ? (void *)gipa(instance, "vkGetDeviceProcAddr") : NULL;
    PFN_vkVoidFunction submit = gdpa ? gdpa(vk_device, "vkQueueSubmit") : NULL;
    HMODULE icd;
-   /* Only pass the queue to the module that vkd3d actually dispatches to. */
+   /* The VkQueue handle is private to the ICD that owns the device. */
    if (!submit || !GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
                                      GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                                      (LPCWSTR)submit, &icd))
       goto unavailable;
-   relay->arm = (void *)GetProcAddress(icd, "vgpuVenusArmQueueFence");
-#ifndef _WIN64
-   if (!relay->arm)
-      relay->arm = (void *)GetProcAddress(icd, "vgpuVenusArmQueueFence@20");
-#endif
-   if (!relay->arm)
+
+   vgpu_open_queue_fence open = (void *)vgpuSchedulerFenceExport(
+      icd, "vgpuVenusOpenQueueFence", "vgpuVenusOpenQueueFence@12");
+   wait->close = (void *)vgpuSchedulerFenceExport(
+      icd, "vgpuVenusCloseQueueFence", "vgpuVenusCloseQueueFence@8");
+   wait->signal = (void *)vgpuSchedulerFenceExport(
+      icd, "vgpuVenusSignalQueueFence", "vgpuVenusSignalQueueFence@16");
+   if (!open || !wait->close || !wait->signal)
       goto unavailable;
 
-   InitializeSRWLock(&relay->lock);
-   relay->marker_count =
-      GetEnvironmentVariableW(L"VGPU_D3D12_SCHEDULER_SINGLE_MARKER", option, ARRAYSIZE(option)) == 1 &&
-      option[0] == L'1' ? 1 : ARRAYSIZE(relay->markers);
-   for (UINT i = 0; i < relay->marker_count; i++) {
-      struct vgpu_scheduler_marker *marker = &relay->markers[i];
-      marker->relay = relay;
-      marker->event = CreateEventW(NULL, FALSE, FALSE, NULL);
-      if (!marker->event)
-         goto unavailable;
-      marker->wait = CreateThreadpoolWait(vgpuSchedulerWaitComplete, marker, NULL);
-      if (!marker->wait)
-         goto unavailable;
-   }
-   D3DDDICB_CREATESYNCHRONIZATIONOBJECT2 create = { .Info.Type = D3DDDI_MONITORED_FENCE };
-   if (FAILED(device->KTCallbacks.pfnCreateSynchronizationObject2Cb(device->hRTDevice.handle, &create)))
+   /* dxgkrnl owns both device-local handles and the backing fence storage. */
+   D3DDDICB_CREATESYNCHRONIZATIONOBJECT2 create = {
+      .Info.Type = D3DDDI_MONITORED_FENCE,
+      .Info.Flags.Shared = 1,
+      .Info.Flags.NtSecuritySharing = 1,
+   };
+   HRESULT hr = device->KTCallbacks.pfnCreateSynchronizationObject2Cb(device->hRTDevice.handle, &create);
+   if (FAILED(hr)) {
+      if (wait->log)
+         fprintf(stderr, "Triton scheduler wait: create fence failed 0x%08lx\n", (unsigned long)hr);
       goto unavailable;
-   relay->fence = create.hSyncObject;
-   relay->timing_enabled = GetEnvironmentVariableW(L"VGPU_D3D12_SCHEDULER_TIMING", option, ARRAYSIZE(option)) == 1 &&
-                           option[0] == L'1';
-   relay->async_present = GetEnvironmentVariableW(L"VGPU_D3D12_ASYNC_PRESENT_COPY", option,
-                                                  ARRAYSIZE(option)) == 1 &&
-                          option[0] == L'1';
-   TR_LOG("12.SchedulerWait: enabled");
+   }
+   wait->consumer_fence = create.hSyncObject;
+   HANDLE shared = NULL;
+   OBJECT_ATTRIBUTES attributes = { .Length = sizeof(attributes) };
+   LONG status = share(1, &wait->consumer_fence, &attributes,
+                       STANDARD_RIGHTS_READ | D3DDDI_SYNC_OBJECT_SIGNAL, &shared);
+   if (status != 0) {
+      if (wait->log)
+         fprintf(stderr, "Triton scheduler wait: share fence failed 0x%08lx\n", (unsigned long)status);
+      goto unavailable;
+   }
+   status = open(wait->queue, shared, &wait->producer_fence);
+   CloseHandle(shared);
+   if (status != 0) {
+      if (wait->log)
+         fprintf(stderr, "Triton scheduler wait: open producer fence failed 0x%08lx\n", (unsigned long)status);
+      goto unavailable;
+   }
    return;
 
 unavailable:
-   fputs("Triton scheduler wait: bridge unavailable, using synchronous drain\n", stderr);
+   if (wait->log)
+      fputs("Triton scheduler wait: shared GPU fence unavailable, using synchronous drain\n", stderr);
    vgpuSchedulerWaitDestroy(q);
+}
+
+BOOL
+vgpuSchedulerWaitPresentBoundary(PTRITON12_QUEUE q)
+{
+   return !q->SchedulerWait || !q->SchedulerWait->async_present;
 }
 
 BOOL
 vgpuSchedulerWaitSubmit(PTRITON12_QUEUE q, UINT64 value)
 {
-   struct vgpu_scheduler_wait *relay = q->SchedulerWait;
-   if (!relay)
+   struct vgpu_scheduler_wait *wait = q->SchedulerWait;
+   if (!wait || InterlockedCompareExchange(&wait->disabled, 0, 0))
       return FALSE;
-   AcquireSRWLockExclusive(&relay->lock);
-   if (relay->disabled) {
-      relay->fallback_disabled++;
-      ReleaseSRWLockExclusive(&relay->lock);
-      return FALSE;
-   }
 
-   struct vgpu_scheduler_marker *marker = NULL;
-   for (UINT i = 0; i < relay->marker_count; i++) {
-      if (!relay->markers[i].busy) {
-         marker = &relay->markers[i];
-         break;
-      }
-   }
-   if (!marker) {
-      relay->fallback_busy++;
-      ReleaseSRWLockExclusive(&relay->lock);
-      return FALSE;
-   }
+   if (wait->relay) {
+      if (!vgpuSchedulerRelayArm(wait, value))
+         return FALSE;
+   } else {
+      vgpu_vk_interop *interop = wait->interop;
+      if (FAILED(interop->lpVtbl->LockCommandQueue(interop, q->pQueue)))
+         goto unavailable;
 
-   marker->busy = TRUE;
-   marker->value = value;
-   if (++relay->pending > relay->peak_pending)
-      relay->peak_pending = relay->pending;
-   ReleaseSRWLockExclusive(&relay->lock);
-
-   vgpu_vk_interop *interop = relay->interop;
-   const LONGLONG lock_start = relay->timing_enabled ? vgpuSchedulerWaitTicks() : 0;
-   const HRESULT locked = interop->lpVtbl->LockCommandQueue(interop, q->pQueue);
-   if (FAILED(locked))
-      goto unavailable;
-   const LONGLONG marker_start = relay->timing_enabled ? vgpuSchedulerWaitTicks() : 0;
-   const LONG armed = relay->arm(relay->vk_queue, marker->event, NULL, NULL, NULL);
-   const LONGLONG unlock_start = relay->timing_enabled ? vgpuSchedulerWaitTicks() : 0;
-   const HRESULT unlocked = interop->lpVtbl->UnlockCommandQueue(interop, q->pQueue);
-   const LONGLONG unlock_end = relay->timing_enabled ? vgpuSchedulerWaitTicks() : 0;
-   if (armed != 0 || FAILED(unlocked))
-      goto unavailable;
+      const LONG status = wait->signal(wait->queue, wait->producer_fence, value);
+      const HRESULT unlocked = interop->lpVtbl->UnlockCommandQueue(interop, q->pQueue);
+      if (status != 0 || FAILED(unlocked))
+         goto unavailable;
+   }
 
    PTRITON12_DEVICE device = q->pDev;
-   const D3DDDICB_WAITFORSYNCHRONIZATIONOBJECTFROMGPU wait = {
+   const D3DDDICB_WAITFORSYNCHRONIZATIONOBJECTFROMGPU dependency = {
       .hContext = q->hKMContext,
       .ObjectCount = 1,
-      .ObjectHandleArray = &relay->fence,
-      .MonitoredFenceValueArray = &marker->value,
+      .ObjectHandleArray = &wait->consumer_fence,
+      .MonitoredFenceValueArray = &value,
    };
-   const LONGLONG wait_start = relay->timing_enabled ? vgpuSchedulerWaitTicks() : 0;
-   if (FAILED(device->KTCallbacks.pfnWaitForSynchronizationObjectFromGpuCb(device->hRTDevice.handle, &wait)))
+   if (FAILED(device->KTCallbacks.pfnWaitForSynchronizationObjectFromGpuCb(device->hRTDevice.handle,
+                                                                         &dependency)))
       goto unavailable;
-   const LONGLONG registered = relay->timing_enabled ? vgpuSchedulerWaitTicks() : 0;
-   AcquireSRWLockExclusive(&relay->lock);
-   if (relay->timing_enabled) {
-      marker->start = marker_start;
-      marker->registered = registered;
-      vgpuSchedulerTimingAdd(&relay->queue_lock, marker_start - lock_start);
-      vgpuSchedulerTimingAdd(&relay->marker_submit, unlock_start - marker_start);
-      vgpuSchedulerTimingAdd(&relay->queue_unlock, unlock_end - unlock_start);
-      vgpuSchedulerTimingAdd(&relay->scheduler_wait, registered - wait_start);
-   }
-   relay->queued++;
-   if (value > relay->last_wait)
-      relay->last_wait = value;
-   const LARGE_INTEGER timeout = { .QuadPart = -50000000LL };
-   FILETIME due = { timeout.LowPart, (DWORD)timeout.HighPart };
-   SetThreadpoolWait(marker->wait, marker->event, &due);
-   ReleaseSRWLockExclusive(&relay->lock);
+   if (!wait->relay && wait->log && InterlockedIncrement(&wait->submitted) == 1)
+      fputs("Triton scheduler wait: first direct GPU fence queued\n", stderr);
    return TRUE;
 
 unavailable:
-   AcquireSRWLockExclusive(&relay->lock);
-   relay->fallback_failed++;
-   relay->disabled = TRUE;
-   fputs("Triton scheduler wait: arm or WDDM wait failed, using synchronous drain\n", stderr);
-   ReleaseSRWLockExclusive(&relay->lock);
+   InterlockedExchange(&wait->disabled, TRUE);
+   if (wait->log)
+      fputs("Triton scheduler wait: GPU signal or wait failed, using synchronous drain\n", stderr);
    return FALSE;
 }
 

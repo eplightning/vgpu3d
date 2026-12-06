@@ -103,7 +103,7 @@ struct FENCE_REPORT_CONTEXT
     LIST_ENTRY Ready;
 };
 
-static void MFenceDeferWriteReadyLocked(VioGpuAdapter::FENCE_NODE_STATE &state, LIST_ENTRY *done);
+static void MFenceDeferWriteReadyLocked(VioGpuAdapter::FENCE_NODE_STATE &state, FENCE_REPORT_CONTEXT *ctx);
 static void PreemptAckLocked(VioGpuAdapter::FENCE_NODE_STATE &state, FENCE_REPORT_CONTEXT *ctx);
 
 static BOOLEAN ReportCompletedSyncRoutine(PVOID ctx_void)
@@ -170,7 +170,7 @@ static BOOLEAN ReportCompletedSyncRoutine(PVOID ctx_void)
     // Publish every fence value the new watermark covers BEFORE telling
     // dxgkrnl the packet completed: the DPC the interrupt queues can wake
     // a waiter that reads the fence memory immediately.
-    MFenceDeferWriteReadyLocked(state, &ctx->Ready);
+    MFenceDeferWriteReadyLocked(state, ctx);
 
     DXGKARGCB_NOTIFY_INTERRUPT_DATA interrupt = {};
     interrupt.InterruptType = DXGK_INTERRUPT_DMA_COMPLETED;
@@ -217,7 +217,7 @@ static void PreemptAckLocked(VioGpuAdapter::FENCE_NODE_STATE &state, FENCE_REPOR
     }
     // Nothing above the target ever ran, so no deferred write is newer than
     // the watermark; this only publishes leftovers of the completed set.
-    MFenceDeferWriteReadyLocked(state, &ctx->Ready);
+    MFenceDeferWriteReadyLocked(state, ctx);
 
     DXGKARGCB_NOTIFY_INTERRUPT_DATA interrupt = {};
     interrupt.InterruptType = DXGK_INTERRUPT_DMA_PREEMPTED;
@@ -345,6 +345,21 @@ BOOLEAN VioGpuAdapter::ReportDmaCompleted(UINT fenceId, UINT node, UINT engine)
     return ctx.Raised;
 }
 
+void VioGpuAdapter::ReportDmaFault(UINT fenceId, UINT node, UINT engine, NTSTATUS status)
+{
+    DXGKARGCB_NOTIFY_INTERRUPT_DATA interrupt = {};
+    interrupt.InterruptType = DXGK_INTERRUPT_DMA_FAULTED;
+    interrupt.DmaFaulted.FaultedFenceId = fenceId;
+    interrupt.DmaFaulted.NodeOrdinal = node;
+    interrupt.DmaFaulted.EngineOrdinal = engine;
+    interrupt.DmaFaulted.Status = status;
+
+    NOTIFY_CONTEXT context = {&m_DxgkInterface, &interrupt, TRUE};
+    BOOLEAN synchronized;
+    m_DxgkInterface.DxgkCbSynchronizeExecution(m_DxgkInterface.DeviceHandle,
+                                               NotifyRoutine, &context, 0, &synchronized);
+}
+
 void VioGpuAdapter::ReportDmaPreempted(UINT preemptFenceId, UINT node, UINT engine)
 {
     // Hold the commander first, so no further packet starts executing
@@ -440,14 +455,8 @@ VioGpuAdapter::VioGpuAdapter(_In_ DEVICE_OBJECT *pPhysicalDeviceObject)
         m_SyncQpcFrequency = frequency.QuadPart;
     }
     KeInitializeSpinLock(&m_SyncRingSampleLock);
-    KeInitializeMutex(&m_BltLock, 0);
-    InitializeListHead(&m_BltPending);
-    KeInitializeEvent(&m_BltEvent, SynchronizationEvent, FALSE);
-    m_pBltThread = NULL;
-    m_bStopBltThread = FALSE;
-    m_DwmFrameBegun = 0;
-    m_DwmFrameDone = 0;
-    m_DwmFrameStart = 0;
+    KeInitializeSpinLock(&m_SyncBltSampleLock);
+    ExInitializeFastMutex(&m_BltProvenanceLock);
     m_CursorShown = FALSE;
     m_CursorHotX = m_CursorHotY = m_CursorX = m_CursorY = 0;
     DbgPrint(TRACE_LEVEL_VERBOSE, ("<--- %s\n", __FUNCTION__));
@@ -612,6 +621,18 @@ NTSTATUS VioGpuAdapter::StartDevice(_In_ DXGK_START_INFO *pDxgkStartInfo,
         VIOGPU_LOG_ASSERTION1("DxgkCbGetDeviceInformation failed with status 0x%X\n", Status);
         return Status;
     }
+
+    ULONG probe = 0, defaultProbe = 0;
+    RTL_QUERY_REGISTRY_TABLE probeQuery[2] = {};
+    probeQuery[0].Flags = RTL_QUERY_REGISTRY_DIRECT | RTL_QUERY_REGISTRY_TYPECHECK;
+    probeQuery[0].Name = (PWSTR)L"CddDwmProbe";
+    probeQuery[0].EntryContext = &probe;
+    probeQuery[0].DefaultType = (REG_DWORD << RTL_QUERY_REGISTRY_TYPECHECK_SHIFT) | REG_DWORD;
+    probeQuery[0].DefaultData = &defaultProbe;
+    probeQuery[0].DefaultLength = sizeof(defaultProbe);
+    m_CddProbeEnabled = NT_SUCCESS(RtlQueryRegistryValues(RTL_REGISTRY_SERVICES | RTL_REGISTRY_OPTIONAL,
+                                                         L"VioGpu3D\\Parameters", probeQuery, NULL, NULL)) &&
+                        probe == 1;
 
     if (!CheckHardware())
     {
@@ -1105,6 +1126,18 @@ NTSTATUS VioGpuAdapter::QueryAdapterInfo(_In_ CONST DXGKARG_QUERYADAPTERINFO *pQ
                 pDriverCaps->MemoryManagementCaps.SectionBackedPrimary = TRUE;
 
                 pDriverCaps->SupportDirectFlip = 0;
+                if (CddProbeEnabled())
+                {
+                    pDriverCaps->PresentationCaps.DriverSupportsCddDwmInterop = 1;
+                    pDriverCaps->PresentationCaps.AlignmentShift = 2;
+                    pDriverCaps->PresentationCaps.MaxTextureWidthShift = VIOGPU_CDD_TEXTURE_SHIFT;
+                    pDriverCaps->PresentationCaps.MaxTextureHeightShift = VIOGPU_CDD_TEXTURE_SHIFT;
+                    pDriverCaps->PresentationCaps.NoOverlapScreenBlt = 1;
+                    pDriverCaps->PresentationCaps.NoSameBitmapBitBlt = 1;
+                    pDriverCaps->PresentationCaps.NoSameBitmapAlphaBlend = 1;
+                    pDriverCaps->PresentationCaps.NoSameBitmapStretchBlt = 1;
+                    pDriverCaps->PresentationCaps.NoSameBitmapTransparentBlt = 1;
+                }
                 pDriverCaps->SchedulingCaps.MultiEngineAware = 1;
                 pDriverCaps->SchedulingCaps.PreemptionAware = 1;
 
@@ -1408,6 +1441,12 @@ NTSTATUS VioGpuAdapter::QueryAdapterInfo(_In_ CONST DXGKARG_QUERYADAPTERINFO *pQ
 // Defined in the non-paged section below; runs at DISPATCH from the completion DPC.
 static void PresentFenceCb(void *ctx, void *unused1, void *unused2);
 static void RingFenceCb(void *event, void *command, void *response);
+struct QueueMarker
+{
+    VioGpuQueueEvent *State;
+    LONGLONG Sequence;
+};
+static void QueueMarkerCb(void *context, void *command, void *response);
 
 NTSTATUS VioGpuAdapter::Escape(_In_ CONST DXGKARG_ESCAPE *pEscape)
 {
@@ -1574,16 +1613,37 @@ NTSTATUS VioGpuAdapter::Escape(_In_ CONST DXGKARG_ESCAPE *pEscape)
                 status = vidpn.PresentToFrameBuffer(&pVioGpuEscape->FbPresent);
                 break;
             }
-        case VIOGPU_DWM_FRAME:
+        case VIOGPU_BLT_COPY_NODE:
             {
+                if (!g_VioGpuBltCopyNodeEnabled)
+                    return STATUS_NOT_SUPPORTED;
                 if (pVioGpuEscape->DataLength < sizeof(pVioGpuEscape->Id))
-                {
                     return STATUS_INVALID_BUFFER_SIZE;
-                }
-                ULONG frameId = pVioGpuEscape->Id;
-                DwmFrame(&frameId);
-                pVioGpuEscape->Id = frameId;
-                break;
+                pVioGpuEscape->Id = VioGpuBltCopyNode();
+                return STATUS_SUCCESS;
+            }
+        case VIOGPU_BLT_PROVENANCE:
+            if (pVioGpuEscape->DataLength < sizeof(VIOGPU_BLT_PROVENANCE_REQ) ||
+                pVioGpuEscape->BltProvenance.Index >= VIOGPU_BLT_PROVENANCE_COUNT)
+                return STATUS_INVALID_PARAMETER;
+            ExAcquireFastMutex(&m_BltProvenanceLock);
+            pVioGpuEscape->BltProvenance = m_BltProvenance[pVioGpuEscape->BltProvenance.Index].Sample;
+            ExReleaseFastMutex(&m_BltProvenanceLock);
+            return STATUS_SUCCESS;
+        case VIOGPU_CDD_ROUTE:
+            {
+                if (!CddProbeEnabled())
+                    return STATUS_NOT_SUPPORTED;
+                auto &route = pVioGpuEscape->CddRoute;
+                if (pVioGpuEscape->DataLength < sizeof(route) || route.Index >= VIOGPU_CDD_ROUTE_COUNT)
+                    return STATUS_INVALID_PARAMETER;
+                constexpr UINT count = VIOGPU_CDD_ROUTE_COUNT / 3;
+                const UINT lane = route.Index / count;
+                KIRQL irql;
+                KeAcquireSpinLock(&m_SyncBltSampleLock, &irql);
+                route = m_CddRoutes[lane * count + (m_CddRouteNext[lane] + count - 1 - route.Index % count) % count];
+                KeReleaseSpinLock(&m_SyncBltSampleLock, irql);
+                return STATUS_SUCCESS;
             }
         case VIOGPU_RES_INFO:
         case VIOGPU_RES_QUERY_INFO:
@@ -1944,8 +2004,6 @@ NTSTATUS VioGpuAdapter::Escape(_In_ CONST DXGKARG_ESCAPE *pEscape)
                 {
                     timing->Adapter = this;
                     timing->Event = event;
-                    timing->BltEpoch = InterlockedCompareExchange(&m_SyncBltEpoch, 0, 0);
-                    timing->BltPending = InterlockedCompareExchange(&m_SyncBltInFlight, 0, 0) != 0;
                     timing->StartQpc = KeQueryPerformanceCounter(NULL).QuadPart;
                     timing->PublishQpc = 0;
                 }
@@ -1959,6 +2017,152 @@ NTSTATUS VioGpuAdapter::Escape(_In_ CONST DXGKARG_ESCAPE *pEscape)
                     ObDereferenceObject(event);
                     return STATUS_INSUFFICIENT_RESOURCES;
                 }
+                return STATUS_SUCCESS;
+            }
+        case VIOGPU_VENUS_QUEUE_EVENT:
+        case VIOGPU_VENUS_QUEUE_EVENT_PAIR:
+        case VIOGPU_VENUS_QUEUE_STATUS:
+        case VIOGPU_VENUS_QUEUE_MARKER:
+            {
+                if (!g_VioGpuRingFenceEnabled ||
+                    !virtio_is_feature_enabled(m_u64GuestFeatures, VIRTIO_GPU_F_CONTEXT_INIT))
+                    return STATUS_NOT_SUPPORTED;
+                auto *device = VioGpuDevice::FromHandle(pEscape->hDevice);
+                if (!device || device->m_Context.IsEmpty() ||
+                    device->m_Context.GetCapset() != VIRTIO_GPU_CAPSET_VENUS ||
+                    device->GetProcess() != PsGetCurrentProcess())
+                    return STATUS_INVALID_PARAMETER;
+
+                if (pVioGpuEscape->Type == VIOGPU_VENUS_QUEUE_EVENT_PAIR)
+                {
+                    if (pVioGpuEscape->DataLength < sizeof(VIOGPU_QUEUE_EVENT_PAIR_REQ))
+                        return STATUS_INVALID_BUFFER_SIZE;
+                    const auto &events = pVioGpuEscape->QueueEventPair;
+                    if (!events.Event.RingIdx || events.Event.RingIdx >= 64 ||
+                        !events.Event.EventUM || !events.GuardEventUM)
+                        return STATUS_INVALID_PARAMETER;
+                    return device->ConfigureQueueEvent(events.Event, events.GuardEventUM);
+                }
+                if (pVioGpuEscape->Type != VIOGPU_VENUS_QUEUE_MARKER)
+                {
+                    if (pVioGpuEscape->DataLength < sizeof(VIOGPU_QUEUE_EVENT_REQ))
+                        return STATUS_INVALID_BUFFER_SIZE;
+                    auto &event = pVioGpuEscape->QueueEvent;
+                    if (!event.RingIdx || event.RingIdx >= 64)
+                        return STATUS_INVALID_PARAMETER;
+                    if (pVioGpuEscape->Type == VIOGPU_VENUS_QUEUE_EVENT)
+                        return device->ConfigureQueueEvent(event, 0);
+                    auto *state = device->ReferenceQueueEvent(event.RingIdx);
+                    if (!state)
+                        return STATUS_NOT_FOUND;
+                    event.Retired = InterlockedCompareExchange64(&state->Retired, 0, 0);
+                    event.Failed = InterlockedCompareExchange(&state->Failed, 0, 0);
+                    state->Release();
+                    return STATUS_SUCCESS;
+                }
+
+                if (pVioGpuEscape->DataLength < sizeof(VIOGPU_QUEUE_MARKER_REQ))
+                    return STATUS_INVALID_BUFFER_SIZE;
+                const auto &request = pVioGpuEscape->QueueMarker;
+                if (!request.RingIdx || request.RingIdx >= 64 ||
+                    request.Sequence > MAXLONGLONG || !request.CommandSize ||
+                    request.CommandSize > sizeof(request.Command))
+                    return STATUS_INVALID_PARAMETER;
+                auto *state = device->ReferenceQueueEvent(request.RingIdx);
+                if (!state)
+                    return STATUS_NOT_FOUND;
+                auto *marker = new (NonPagedPoolNx) QueueMarker{state, (LONGLONG)request.Sequence};
+                auto *commands = new (NonPagedPoolNx) BYTE[request.CommandSize];
+                if (marker && commands)
+                {
+                    RtlCopyMemory(commands, request.Command, request.CommandSize);
+                    if (ctrlQueue.SubmitCommand(commands, request.CommandSize, device->m_Context.GetId(),
+                                                TRUE, request.RingIdx, QueueMarkerCb, marker, TRUE))
+                        return STATUS_SUCCESS;
+                }
+                delete[] commands;
+                delete marker;
+                state->Release();
+                return STATUS_INSUFFICIENT_RESOURCES;
+            }
+        case VIOGPU_CONTEXT_GATE_PROBE:
+            {
+                if (pVioGpuEscape->DataLength < FIELD_OFFSET(VIOGPU_CONTEXT_GATE_PROBE_REQ, WindowRejected))
+                    return STATUS_INVALID_BUFFER_SIZE;
+                auto &probe = pVioGpuEscape->ContextGateProbe;
+                probe.Parked = InterlockedCompareExchange64(&m_ContextGatesParked, 0, 0);
+                probe.Admitted = InterlockedCompareExchange64(&m_ContextGateAdmitted, 0, 0);
+                probe.SameContextBlocked = InterlockedCompareExchange64(&m_ContextGateSameBlocked, 0, 0);
+                if (pVioGpuEscape->DataLength >= sizeof(probe))
+                {
+                    probe.WindowRejected = InterlockedCompareExchange64(&m_ContextGateWindowReject, 0, 0);
+                    probe.BodyRejected = InterlockedCompareExchange64(&m_ContextGateBodyReject, 0, 0);
+                    probe.KicksSubmitted = InterlockedCompareExchange64(&m_ContextGateProbeSubmitted, 0, 0);
+                    probe.KicksDispatched = InterlockedCompareExchange64(&m_ContextGateProbeDispatched, 0, 0);
+                }
+                return STATUS_SUCCESS;
+            }
+        case VIOGPU_DIRECT_FENCE_PROBE:
+            {
+                if (!g_VioGpuRingFenceEnabled)
+                    return STATUS_NOT_SUPPORTED;
+                if (pVioGpuEscape->DataLength < FIELD_OFFSET(VIOGPU_DIRECT_FENCE_PROBE_REQ, AdmittedBehindMarker))
+                    return STATUS_INVALID_BUFFER_SIZE;
+                auto &probe = pVioGpuEscape->DirectFenceProbe;
+                probe.MarkersRetired = InterlockedCompareExchange64(&m_DirectFenceMarkers, 0, 0);
+                probe.PagingSignals = InterlockedCompareExchange64(&m_DirectFencePagingSignals, 0, 0);
+                probe.PagingWrites = InterlockedCompareExchange64(&m_DirectFencePagingWrites, 0, 0);
+                if (pVioGpuEscape->DataLength >= FIELD_OFFSET(VIOGPU_DIRECT_FENCE_PROBE_REQ, Flags))
+                {
+                    probe.AdmittedBehindMarker = InterlockedCompareExchange64(&m_AdmittedBehindMarker, 0, 0);
+                    probe.BlockedBehindMarker = InterlockedCompareExchange64(&m_BlockedBehindMarker, 0, 0);
+                }
+                if (pVioGpuEscape->DataLength >= FIELD_OFFSET(VIOGPU_DIRECT_FENCE_PROBE_REQ, MarkerNode))
+                {
+                    probe.Flags = VIOGPU_DIRECT_FENCE_CPU_WAKE;
+                    probe.CpuRingWakes = InterlockedCompareExchange64(&m_CpuRingWakes, 0, 0);
+                }
+                if (pVioGpuEscape->DataLength >= sizeof(probe))
+                {
+                    probe.Flags |= VIOGPU_DIRECT_FENCE_MARKER_NODE;
+                    probe.MarkerNode = VioGpuMarkerNode();
+                    probe.Reserved = 0;
+                    probe.DedicatedNodeRetirements = InterlockedCompareExchange64(&m_DedicatedNodeRetirements, 0, 0);
+                }
+                return STATUS_SUCCESS;
+            }
+        case VIOGPU_VENUS_RING_WAKE:
+            {
+                if (!g_VioGpuRingFenceEnabled)
+                    return STATUS_NOT_SUPPORTED;
+                if (pVioGpuEscape->DataLength < sizeof(VIOGPU_VENUS_RING_WAKE_REQ))
+                    return STATUS_INVALID_BUFFER_SIZE;
+
+                auto *device = VioGpuDevice::FromHandle(pEscape->hDevice);
+                const auto &wake = pVioGpuEscape->VenusRingWake;
+                if (!device || device->m_Context.IsEmpty() ||
+                    device->m_Context.GetCapset() != VIRTIO_GPU_CAPSET_VENUS || !wake.RingId)
+                    return STATUS_INVALID_PARAMETER;
+
+                // Encode vkNotifyRingMESA for the caller's own Venus context.
+                // A decoder wake must reach the host even if dxgkrnl is
+                // holding later DMA from this context behind its marker.
+                const ULONG notify[] = {
+                    VIOGPU_VENUS_NOTIFY_RING_OPCODE, 0,
+                    (ULONG)wake.RingId, (ULONG)(wake.RingId >> 32), wake.Sequence, 0,
+                };
+                auto *commands = new (NonPagedPoolNx) BYTE[sizeof(notify)];
+                if (!commands)
+                    return STATUS_INSUFFICIENT_RESOURCES;
+                RtlCopyMemory(commands, notify, sizeof(notify));
+                if (!ctrlQueue.SubmitCommand(commands, sizeof(notify), device->m_Context.GetId(),
+                                             FALSE, 0, NULL, NULL))
+                {
+                    delete[] commands;
+                    return STATUS_INSUFFICIENT_RESOURCES;
+                }
+
+                InterlockedIncrement64(&m_CpuRingWakes);
                 return STATUS_SUCCESS;
             }
         case VIOGPU_SYNC_TIMING:
@@ -1976,12 +2180,12 @@ NTSTATUS VioGpuAdapter::Escape(_In_ CONST DXGKARG_ESCAPE *pEscape)
                 timing.RingCount = InterlockedCompareExchange64(&m_SyncRingCount, 0, 0);
                 timing.RingTicks = InterlockedCompareExchange64(&m_SyncRingTicks, 0, 0);
                 timing.SlowRingCount = InterlockedCompareExchange64(&m_SyncSlowRingCount, 0, 0);
-                timing.RingWithBltCount = InterlockedCompareExchange64(&m_SyncRingWithBltCount, 0, 0);
-                timing.SlowRingWithoutBltCount = InterlockedCompareExchange64(&m_SyncSlowRingWithoutBltCount, 0, 0);
+                timing.RingWithBltCount = 0;
+                timing.SlowRingWithoutBltCount = timing.SlowRingCount;
                 timing.BltCount = InterlockedCompareExchange64(&m_SyncBltCount, 0, 0);
                 timing.BltTicks = InterlockedCompareExchange64(&m_SyncBltTicks, 0, 0);
                 timing.SlowBltCount = InterlockedCompareExchange64(&m_SyncSlowBltCount, 0, 0);
-                timing.BltParkedCount = InterlockedCompareExchange64(&m_SyncBltParkedCount, 0, 0);
+                timing.BltParkedCount = 0;
                 timing.RingPublishTicks = InterlockedCompareExchange64(&m_SyncRingPublishTicks, 0, 0);
                 timing.RingIrqSamples = InterlockedCompareExchange64(&m_SyncRingIrqSamples, 0, 0);
                 timing.RingIrqToReplyTicks = InterlockedCompareExchange64(&m_SyncRingIrqToReplyTicks, 0, 0);
@@ -2005,6 +2209,16 @@ NTSTATUS VioGpuAdapter::Escape(_In_ CONST DXGKARG_ESCAPE *pEscape)
                                   % VIOGPU_SYNC_RING_SAMPLE_COUNT;
                 sample = m_SyncRingSamples[slot];
                 KeReleaseSpinLock(&m_SyncRingSampleLock, oldIrql);
+                return STATUS_SUCCESS;
+            }
+        case VIOGPU_SYNC_BLT_SAMPLE:
+            {
+                if (!m_SyncQpcFrequency)
+                    return STATUS_NOT_SUPPORTED;
+                if (pVioGpuEscape->DataLength < sizeof(VIOGPU_SYNC_BLT_SAMPLE_REQ) ||
+                    pVioGpuEscape->SyncBltSample.Index >= VIOGPU_SYNC_BLT_SAMPLE_COUNT)
+                    return STATUS_INVALID_PARAMETER;
+                ReadBltTiming(pVioGpuEscape->SyncBltSample);
                 return STATUS_SUCCESS;
             }
         case VIOGPU_PRESENT_GATE_HINT:
@@ -2064,8 +2278,41 @@ static bool RingFenceSucceeded(void *command, void *response)
 {
     const auto *request = static_cast<const GPU_CTRL_HDR *>(command);
     const auto *reply = static_cast<const GPU_CTRL_HDR *>(response);
-    return reply && reply->type == VIRTIO_GPU_RESP_OK_NODATA && (reply->flags & VIRTIO_GPU_FLAG_FENCE) &&
+    return request && reply && reply->type == VIRTIO_GPU_RESP_OK_NODATA && (reply->flags & VIRTIO_GPU_FLAG_FENCE) &&
            reply->fence_id == request->fence_id;
+}
+
+static void QueueMarkerCb(void *context, void *command, void *response)
+{
+    auto *marker = static_cast<QueueMarker *>(context);
+    auto *state = marker->State;
+    if (!marker->Sequence)
+    {
+        // A wake-only marker neither advances nor invalidates the guard serial.
+        if (RingFenceSucceeded(command, response))
+            KeSetEvent(state->Event, IO_NO_INCREMENT, FALSE);
+        state->Release();
+        delete marker;
+        return;
+    }
+    if (RingFenceSucceeded(command, response))
+    {
+        LONGLONG retired = InterlockedCompareExchange64(&state->Retired, 0, 0);
+        while (retired < marker->Sequence)
+        {
+            const LONGLONG previous = InterlockedCompareExchange64(&state->Retired, marker->Sequence, retired);
+            if (previous == retired)
+                break;
+            retired = previous;
+        }
+    }
+    else
+    {
+        InterlockedExchange(&state->Failed, TRUE);
+    }
+    state->Notify();
+    state->Release();
+    delete marker;
 }
 
 static void RingFenceCb(void *context, void *command, void *response)
@@ -2097,13 +2344,7 @@ void VioGpuAdapter::TimedRingFenceCb(void *context, void *command, void *respons
                 InterlockedIncrement64(&adapter->m_SyncRingIrqSamples);
             }
         }
-        const bool withBlt = timing->BltPending ||
-            timing->BltEpoch != InterlockedCompareExchange(&adapter->m_SyncBltEpoch, 0, 0);
         InterlockedAdd64(&adapter->m_SyncRingTicks, elapsed);
-        if (withBlt)
-        {
-            InterlockedIncrement64(&adapter->m_SyncRingWithBltCount);
-        }
         if (elapsed >= adapter->m_SyncQpcFrequency / 250)
         {
             const LONG64 slowCount = InterlockedIncrement64(&adapter->m_SyncSlowRingCount);
@@ -2126,10 +2367,6 @@ void VioGpuAdapter::TimedRingFenceCb(void *context, void *command, void *respons
                 adapter->m_SyncRingSamples[next] = sample;
                 next = (next + 1) % VIOGPU_SYNC_RING_SAMPLE_COUNT;
                 KeReleaseSpinLock(&adapter->m_SyncRingSampleLock, oldIrql);
-            }
-            if (!withBlt)
-            {
-                InterlockedIncrement64(&adapter->m_SyncSlowRingWithoutBltCount);
             }
         }
         InterlockedIncrement64(&adapter->m_SyncRingCount);
@@ -2560,7 +2797,7 @@ static BOOLEAN MFenceDeferReadyLocked(const VioGpuAdapter::FENCE_NODE_STATE &sta
 // through KVAs pinned at build time -- no lock, no mapping call, no
 // allocation.  Written entries move to `done` for the caller to unpin
 // and free outside the lock.
-static void MFenceDeferWriteReadyLocked(VioGpuAdapter::FENCE_NODE_STATE &state, LIST_ENTRY *done)
+static void MFenceDeferWriteReadyLocked(VioGpuAdapter::FENCE_NODE_STATE &state, FENCE_REPORT_CONTEXT *ctx)
 {
     for (LIST_ENTRY *e = state.MFenceDeferList.Flink; e != &state.MFenceDeferList;)
     {
@@ -2571,7 +2808,8 @@ static void MFenceDeferWriteReadyLocked(VioGpuAdapter::FENCE_NODE_STATE &state, 
             *d->Kva = d->Value;
             KeMemoryBarrier();
             RemoveEntryList(&d->Entry);
-            InsertTailList(done, &d->Entry);
+            ctx->pAdapter->NoteDirectFencePagingWrite(d->Value);
+            InsertTailList(&ctx->Ready, &d->Entry);
         }
     }
 }
@@ -2913,6 +3151,7 @@ void VioGpuAdapter::MFenceDeferOrWrite(UINT node, UINT fenceId, volatile UINT64 
     {
         *kva = value;
         KeMemoryBarrier();
+        NoteDirectFencePagingWrite(value);
         MFenceMapUnpin(phys);
         delete d;
     }
@@ -3487,8 +3726,6 @@ void VioGpuAdapter::VioGpuAdapterClose()
         m_CursorQueue.Close();
         virtio_device_shutdown(&m_VioDev);
         vidpn.Powerdown();
-        // Waiting blt copies: complete their packets (the copy is moot now).
-        BltFlush(FALSE, TRUE);
         // The reset destroyed the host cursor resource; the next
         // SetPointerShape (dxgkrnl re-sends it after D0) creates a new one.
         DropCursor();
@@ -3717,21 +3954,6 @@ NTSTATUS VioGpuAdapter::HWInit(PCM_RESOURCE_LIST pResList)
         return status;
     }
 
-    // Deferred blt-present copies; without the thread blt presents copy at once.
-    m_bStopBltThread = FALSE;
-    if (NT_SUCCESS(PsCreateSystemThread(&threadHandle, (ACCESS_MASK)0, NULL, (HANDLE)0, NULL, VioGpuAdapter::BltThread,
-                                        this)))
-    {
-        if (!NT_SUCCESS(ObReferenceObjectByHandle(threadHandle, THREAD_ALL_ACCESS, NULL, KernelMode,
-                                                  (PVOID *)&m_pBltThread, NULL)))
-        {
-            m_pBltThread = NULL;
-            m_bStopBltThread = TRUE;
-            KeSetEvent(&m_BltEvent, IO_NO_INCREMENT, FALSE);
-        }
-        ZwClose(threadHandle);
-    }
-
     // FIXME: bar 0 is not required to be present
     PHYSICAL_ADDRESS fb_pa = m_PciResources.GetPciBar(0)->GetPA();
     // The framebuffer segment is described with 32-bit sizes; clamp instead of
@@ -3825,15 +4047,6 @@ NTSTATUS VioGpuAdapter::HWClose(void)
         m_pWorkThread = NULL;
     }
 
-    if (m_pBltThread != NULL)
-    {
-        m_bStopBltThread = TRUE;
-        KeSetEvent(&m_BltEvent, IO_NO_INCREMENT, FALSE);
-        KeWaitForSingleObject(m_pBltThread, Executive, KernelMode, FALSE, NULL);
-        ObDereferenceObject(m_pBltThread);
-        m_pBltThread = NULL;
-    }
-    BltFlush(FALSE, TRUE);
     frameSegment.Close();
     DropCursor();
     m_CursorSegment.Close();
@@ -4105,174 +4318,93 @@ NTSTATUS VioGpuAdapter::SetPointerPosition(_In_ CONST DXGKARG_SETPOINTERPOSITION
 
 
 // ---------------------------------------------------------------------------
-// Deferred blt-present copies (see m_BltPending)
+// CPU copy runs in the present packet before its DMA fence is reported.
 // ---------------------------------------------------------------------------
 
-BOOLEAN VioGpuAdapter::BltCopyOrDefer(VioGpuAllocation *src, VioGpuAllocation *dst,
-                                     const VioGpuBltShadow *shadow, const VIOGPU_BLT_CPU_COPY_CMD *body,
-                                     void (*cb)(void *, void *, void *), void *ctx)
+void VioGpuAdapter::CopyBlt(VioGpuAllocation *src, VioGpuAllocation *dst, const VioGpuBltShadow *shadow,
+                            const VIOGPU_BLT_CPU_COPY_CMD &body, VIOGPU_SYNC_BLT_SAMPLE_REQ *timing)
 {
     PAGED_CODE();
 
-    KeWaitForSingleObject(&m_BltLock, Executive, KernelMode, FALSE, NULL);
-    const ULONGLONG now = KeQueryInterruptTime();
-    BLT_DEFER *d = NULL;
-    if (m_pBltThread != NULL && !m_bStopBltThread && DwmComposing(now, vidpn.GetVsyncPeriod100ns()))
+    if (timing)
     {
-        d = new (NonPagedPoolNx) BLT_DEFER;
+        dst->RecordBltProvenance(VIOGPU_BLT_PROVENANCE_DST);
+        timing->DstResourceId = dst->GetId();
+        if (dst->IsStandardStaging())
+            timing->ReleaseFlags = VIOGPU_SYNC_BLT_STAGING_IMMEDIATE;
+        timing->CopyStartQpc = KeQueryPerformanceCounter(NULL).QuadPart;
     }
-    const BOOLEAN deferred = d != NULL;
-    if (deferred)
-    {
-        d->Src = src;
-        d->Dst = dst;
-        d->Shadow = shadow;
-        d->Body = *body;
-        d->Cb = cb;
-        d->Ctx = ctx;
-        d->Queued = now;
-        d->StartQpc = 0;
-        if (m_SyncQpcFrequency)
-        {
-            InterlockedIncrement(&m_SyncBltEpoch);
-            InterlockedIncrement(&m_SyncBltInFlight);
-            d->StartQpc = KeQueryPerformanceCounter(NULL).QuadPart;
-        }
-        InsertTailList(&m_BltPending, &d->Entry);
-    }
-    else if (!(shadow ? dst->CpuBltFrom(shadow, body->rects, body->count, body->dx, body->dy)
-                      : src->CpuBltTo(dst, body->rects, body->count, body->dx, body->dy)))
-    {
+
+    if (!(shadow ? dst->CpuBltFrom(shadow, body.rects, body.count, body.dx, body.dy)
+                 : src->CpuBltTo(dst, body.rects, body.count, body.dx, body.dy)))
         DbgPrint(TRACE_LEVEL_ERROR, ("%s inline blt copy failed\n", __FUNCTION__));
-    }
-    KeReleaseMutex(&m_BltLock, FALSE);
-    if (deferred)
+
+    if (timing && m_SyncQpcFrequency)
     {
-        KeSetEvent(&m_BltEvent, IO_NO_INCREMENT, FALSE);
-    }
-    return deferred;
-}
-
-void VioGpuAdapter::RecordBltParked()
-{
-    if (m_SyncQpcFrequency)
-    {
-        InterlockedIncrement64(&m_SyncBltParkedCount);
+        timing->CopyEndQpc = KeQueryPerformanceCounter(NULL).QuadPart;
+        const LONGLONG elapsed = timing->CopyEndQpc - timing->CopyStartQpc;
+        InterlockedAdd64(&m_SyncBltTicks, elapsed);
+        InterlockedIncrement64(&m_SyncBltCount);
+        if (elapsed >= m_SyncQpcFrequency / 250)
+            InterlockedIncrement64(&m_SyncSlowBltCount);
     }
 }
 
-BOOLEAN VioGpuAdapter::DwmComposing(ULONGLONG now, ULONGLONG maxHold) const
-{
-    return m_DwmFrameBegun != m_DwmFrameDone && now - m_DwmFrameStart < maxHold;
-}
-
-void VioGpuAdapter::DwmFrame(ULONG *frameId)
+void VioGpuAdapter::PublishBltProvenance(VIOGPU_BLT_PROVENANCE_REQ &sample, ULONGLONG backingHash)
 {
     PAGED_CODE();
-
-    KeWaitForSingleObject(&m_BltLock, Executive, KernelMode, FALSE, NULL);
-    BOOLEAN retired = FALSE;
-    if (*frameId == 0)
+    ExAcquireFastMutex(&m_BltProvenanceLock);
+    if (sample.BackingPages && !sample.BackingTag)
     {
-        if (++m_DwmFrameBegun == 0)
+        for (const auto &entry : m_BltProvenance)
         {
-            ++m_DwmFrameBegun;
-        }
-        m_DwmFrameStart = KeQueryInterruptTime();
-        *frameId = m_DwmFrameBegun;
-    }
-    else if ((LONG)(*frameId - m_DwmFrameDone) > 0 && (LONG)(m_DwmFrameBegun - *frameId) >= 0)
-    {
-        m_DwmFrameDone = *frameId;
-        retired = TRUE;
-    }
-    KeReleaseMutex(&m_BltLock, FALSE);
-    if (retired)
-    {
-        KeSetEvent(&m_BltEvent, IO_NO_INCREMENT, FALSE);
-    }
-}
-
-void VioGpuAdapter::BltFlush(BOOLEAN copy, BOOLEAN all)
-{
-    PAGED_CODE();
-    LIST_ENTRY due;
-    InitializeListHead(&due);
-
-    KeWaitForSingleObject(&m_BltLock, Executive, KernelMode, FALSE, NULL);
-    const ULONGLONG now = KeQueryInterruptTime();
-    const ULONGLONG maxHold = vidpn.GetVsyncPeriod100ns();
-    const BOOLEAN composing = DwmComposing(now, maxHold);
-    while (!IsListEmpty(&m_BltPending))
-    {
-        BLT_DEFER *p = CONTAINING_RECORD(m_BltPending.Flink, BLT_DEFER, Entry);
-        if (!all && composing && now - p->Queued < maxHold)
-        {
-            break;
-        }
-        RemoveEntryList(&p->Entry);
-        InsertTailList(&due, &p->Entry);
-        if (copy && !(p->Shadow ? p->Dst->CpuBltFrom(p->Shadow, p->Body.rects, p->Body.count, p->Body.dx, p->Body.dy)
-                                : p->Src->CpuBltTo(p->Dst, p->Body.rects, p->Body.count, p->Body.dx, p->Body.dy)))
-        {
-            DbgPrint(TRACE_LEVEL_ERROR, ("%s deferred blt copy failed\n", __FUNCTION__));
-        }
-    }
-    KeReleaseMutex(&m_BltLock, FALSE);
-
-    while (!IsListEmpty(&due))
-    {
-        BLT_DEFER *p = CONTAINING_RECORD(RemoveHeadList(&due), BLT_DEFER, Entry);
-        if (p->StartQpc)
-        {
-            const LONGLONG elapsed = KeQueryPerformanceCounter(NULL).QuadPart - p->StartQpc;
-            InterlockedDecrement(&m_SyncBltInFlight);
-            if (copy)
+            if (entry.Sample.BackingPages == sample.BackingPages && entry.BackingHash == backingHash)
             {
-                InterlockedAdd64(&m_SyncBltTicks, elapsed);
-                if (elapsed >= m_SyncQpcFrequency / 250)
-                {
-                    InterlockedIncrement64(&m_SyncSlowBltCount);
-                }
-                InterlockedIncrement64(&m_SyncBltCount);
+                sample.BackingTag = entry.Sample.BackingTag;
+                break;
             }
         }
-        p->Cb(p->Ctx, NULL, NULL);
-        delete p;
+        if (!sample.BackingTag)
+            sample.BackingTag = ++m_BltBackingTag;
     }
+    auto &entry = m_BltProvenance[sample.AllocationId % VIOGPU_BLT_PROVENANCE_COUNT];
+    entry.Sample = sample;
+    entry.BackingHash = backingHash;
+    ExReleaseFastMutex(&m_BltProvenanceLock);
 }
 
-void VioGpuAdapter::BltThread(PVOID ctx)
+void VioGpuAdapter::ReadBltTiming(VIOGPU_SYNC_BLT_SAMPLE_REQ &sample)
 {
-    ((VioGpuAdapter *)ctx)->BltThreadRoutine();
+    KIRQL oldIrql;
+    KeAcquireSpinLock(&m_SyncBltSampleLock, &oldIrql);
+    const UINT slot = (m_SyncBltSampleNext + VIOGPU_SYNC_BLT_SAMPLE_COUNT - 1 - sample.Index)
+                      % VIOGPU_SYNC_BLT_SAMPLE_COUNT;
+    sample = m_SyncBltSamples[slot];
+    KeReleaseSpinLock(&m_SyncBltSampleLock, oldIrql);
 }
 
-void VioGpuAdapter::BltThreadRoutine(void)
+void VioGpuAdapter::RecordCddRoute(VIOGPU_CDD_ROUTE_REQ &route)
 {
-    KeSetPriorityThread(KeGetCurrentThread(), LOW_REALTIME_PRIORITY);
-    while (!m_bStopBltThread)
-    {
-        BltFlush(TRUE, FALSE);
-
-        LARGE_INTEGER delay;
-        LARGE_INTEGER *timeout = NULL;
-        KeWaitForSingleObject(&m_BltLock, Executive, KernelMode, FALSE, NULL);
-        if (!IsListEmpty(&m_BltPending))
-        {
-            const BLT_DEFER *first = CONTAINING_RECORD(m_BltPending.Flink, BLT_DEFER, Entry);
-            const ULONGLONG now = KeQueryInterruptTime();
-            const ULONGLONG maxHold = vidpn.GetVsyncPeriod100ns();
-            const ULONGLONG elapsed = max(now - first->Queued, now - m_DwmFrameStart);
-            delay.QuadPart = elapsed < maxHold ? -(LONGLONG)(maxHold - elapsed) : 0;
-            timeout = &delay;
-        }
-        KeReleaseMutex(&m_BltLock, FALSE);
-        KeWaitForSingleObject(&m_BltEvent, Executive, KernelMode, FALSE, timeout);
-    }
-    PsTerminateSystemThread(STATUS_SUCCESS);
+    if (route.Kind != VIOGPU_CDD_ROUTE_COMPLETE)
+        route.ProcessId = HandleToULong(PsGetCurrentProcessId());
+    route.Qpc = KeQueryPerformanceCounter(NULL).QuadPart;
+    constexpr UINT count = VIOGPU_CDD_ROUTE_COUNT / 3;
+    const UINT lane = route.Kind - 1;
+    KIRQL irql;
+    KeAcquireSpinLock(&m_SyncBltSampleLock, &irql);
+    m_CddRoutes[lane * count + m_CddRouteNext[lane]] = route;
+    m_CddRouteNext[lane] = (m_CddRouteNext[lane] + 1) % count;
+    KeReleaseSpinLock(&m_SyncBltSampleLock, irql);
 }
 
-PAGED_CODE_SEG_END
+void VioGpuAdapter::RecordBltTiming(const VIOGPU_SYNC_BLT_SAMPLE_REQ &timing)
+{
+    KIRQL oldIrql;
+    KeAcquireSpinLock(&m_SyncBltSampleLock, &oldIrql);
+    m_SyncBltSamples[m_SyncBltSampleNext] = timing;
+    m_SyncBltSampleNext = (m_SyncBltSampleNext + 1) % VIOGPU_SYNC_BLT_SAMPLE_COUNT;
+    KeReleaseSpinLock(&m_SyncBltSampleLock, oldIrql);
+}
 
 BOOLEAN VioGpuAdapter::InterruptRoutine(_In_ ULONG MessageNumber)
 {

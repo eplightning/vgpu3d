@@ -64,6 +64,59 @@ vgpuPresentTrace(const WCHAR *format, ...)
       EventWriteString(present_trace_provider, 4, 0, text);
 }
 
+static INIT_ONCE dwm_fence_trace_once = INIT_ONCE_STATIC_INIT;
+static BOOL dwm_fence_trace_process;
+static LONG dwm_fence_trace_next_id;
+
+static BOOL CALLBACK
+vgpu_detect_dwm(PINIT_ONCE once, PVOID param, PVOID *context)
+{
+   WCHAR path[MAX_PATH];
+   const DWORD size = GetModuleFileNameW(NULL, path, ARRAYSIZE(path));
+   if (size && size < ARRAYSIZE(path)) {
+      const WCHAR *name = wcsrchr(path, L'\\');
+      dwm_fence_trace_process = _wcsicmp(name ? name + 1 : path, L"dwm.exe") == 0;
+   }
+   return TRUE;
+}
+
+void
+vgpuDwmFenceTraceInit(PTRITON_DEVICE device)
+{
+   if (InitOnceExecuteOnce(&dwm_fence_trace_once, vgpu_detect_dwm, NULL, NULL) && dwm_fence_trace_process) {
+      device->dwmFenceTraceId = InterlockedIncrement(&dwm_fence_trace_next_id);
+      vgpuPresentTraceEnabled();
+   }
+}
+
+void
+vgpuDwmFenceTraceReport(PTRITON_DEVICE device)
+{
+   if (!vgpuPresentTraceEnabled())
+      return;
+
+   const DWORD now = GetTickCount();
+   const DWORD last = InterlockedCompareExchange(&device->dwmFenceTraceLast, 0, 0);
+   if (now - last < 1000 ||
+       (DWORD)InterlockedCompareExchange(&device->dwmFenceTraceLast, now, last) != last)
+      return;
+
+   LONG calls[TRITON_DWM_FENCE_CALL_COUNT];
+   for (unsigned i = 0; i < ARRAYSIZE(calls); ++i)
+      calls[i] = InterlockedExchange(&device->dwmFenceTraceCalls[i], 0);
+
+   vgpuPresentTrace(L"DwmFence device=%ld interval_ms=%lu explicit=%d present=%ld flush=%ld "
+                    L"acquire_anonymous=%ld acquire_resource=%ld shared_gate=%ld "
+                    L"draw=%ld draw_device=%ld draw_bound=%ld dispatch=%ld dispatch_device=%ld dispatch_bound=%ld",
+                    device->dwmFenceTraceId, last ? now - last : 0, device->explicitFenceEnabled,
+                    calls[TRITON_DWM_FENCE_PRESENT], calls[TRITON_DWM_FENCE_FLUSH],
+                    calls[TRITON_DWM_FENCE_ACQUIRE], calls[TRITON_DWM_FENCE_RESOURCE_ACQUIRE],
+                    calls[TRITON_DWM_FENCE_SHARED_GATE], calls[TRITON_DWM_FENCE_DRAW],
+                    calls[TRITON_DWM_FENCE_DRAW_SHARED_DEVICE], calls[TRITON_DWM_FENCE_DRAW_SHARED_BOUND],
+                    calls[TRITON_DWM_FENCE_DISPATCH], calls[TRITON_DWM_FENCE_DISPATCH_SHARED_DEVICE],
+                    calls[TRITON_DWM_FENCE_DISPATCH_SHARED_BOUND]);
+}
+
 BOOL WINAPI DllMain(HINSTANCE hInst, DWORD fdwReason, LPVOID lpvReserved)
 {
    if (fdwReason == DLL_PROCESS_ATTACH) {
@@ -303,12 +356,12 @@ struct vgpu_interop_vtbl {
    HRESULT(STDMETHODCALLTYPE *QueryInterface)(vgpu_interop *, REFIID, void **);
    ULONG(STDMETHODCALLTYPE *AddRef)(vgpu_interop *);
    ULONG(STDMETHODCALLTYPE *Release)(vgpu_interop *);
-   void *GetVulkanHandles;
-   void *GetSubmissionQueue;
+   void (STDMETHODCALLTYPE *GetVulkanHandles)(vgpu_interop *, VkInstance *, VkPhysicalDevice *, VkDevice *);
+   void (STDMETHODCALLTYPE *GetSubmissionQueue)(vgpu_interop *, VkQueue *, uint32_t *);
    void *TransitionSurfaceLayout;
-   void *FlushRenderingCommands;
-   void *LockSubmissionQueue;
-   void *ReleaseSubmissionQueue;
+   void (STDMETHODCALLTYPE *FlushRenderingCommands)(vgpu_interop *);
+   void (STDMETHODCALLTYPE *LockSubmissionQueue)(vgpu_interop *);
+   void (STDMETHODCALLTYPE *ReleaseSubmissionQueue)(vgpu_interop *);
    void *GetSubmissionQueue1;
    void *CreateTexture2DFromVkImage;
    HRESULT(STDMETHODCALLTYPE *CreateTexture2DFromSharedHandle)(vgpu_interop *,
@@ -318,6 +371,653 @@ struct vgpu_interop_vtbl {
 struct vgpu_interop {
    const struct vgpu_interop_vtbl *lpVtbl;
 };
+
+/* The keyed mutex's WDDM signal and wait sit on hKMContext. DXVK records
+ * accesses on another queue, so each participating access needs both edges. */
+struct vgpu_shared_order {
+   vgpu_interop *interop;
+   VkQueue queue;
+   D3DKMT_HANDLE outer;
+   uint32_t inner;
+   UINT64 value;
+   LONG (WINAPI *close)(VkQueue, uint32_t);
+   LONG (WINAPI *signal)(VkQueue, uint32_t, uint64_t);
+};
+
+#define VGPU_SHARED_ORDER_WAIT_MS 3000
+
+static BOOL vgpu_explicit_fence_outer_wait(PTRITON_DEVICE pD, HANDLE context, struct triton_fence_input *input);
+
+static BOOL
+vgpu_shared_order_error(PTRITON_DEVICE pD, const char *stage, HRESULT hr)
+{
+   if (!pD->sharedOrderFailed)
+      fprintf(stderr, "Triton shared order: %s failed hr=0x%08lx\n", stage, hr);
+   pD->sharedOrderFailed = TRUE;
+   tritonSetError(pD, D3DDDIERR_DEVICEREMOVED);
+   return FALSE;
+}
+
+BOOL
+vgpuSharedOrderBegin(PTRITON_DEVICE pD)
+{
+   tritonDwmFenceTraceCount(pD, TRITON_DWM_FENCE_SHARED_GATE);
+   if (pD->sharedOrderFailed)
+      return FALSE;
+   if (pD->explicitFenceEnabled)
+      return vgpu_explicit_fence_outer_wait(pD, pD->hKMContext, &pD->sharedInput);
+   if (!pD->hKMContext || !pD->KTCallbacks.pfnSignalSynchronizationObjectFromGpu2Cb)
+      return vgpu_shared_order_error(pD, "outer context", E_NOINTERFACE);
+
+   HANDLE event = CreateEventW(NULL, FALSE, FALSE, NULL);
+   if (!event)
+      return vgpu_shared_order_error(pD, "outer event", HRESULT_FROM_WIN32(GetLastError()));
+
+   D3DDDICB_SIGNALSYNCHRONIZATIONOBJECTFROMGPU2 signal = {
+      .Flags.EnqueueCpuEvent = 1,
+      .BroadcastContextCount = 1,
+      .BroadcastContextArray = &pD->hKMContext,
+      .CpuEventHandle = event,
+   };
+   EnterCriticalSection(&pD->kmCtxLock);
+   HRESULT hr = pD->KTCallbacks.pfnSignalSynchronizationObjectFromGpu2Cb(pD->hRTDevice.handle, &signal);
+   LeaveCriticalSection(&pD->kmCtxLock);
+
+   if (SUCCEEDED(hr)) {
+      const DWORD waited = WaitForSingleObject(event, VGPU_SHARED_ORDER_WAIT_MS);
+      if (waited == WAIT_TIMEOUT)
+         hr = HRESULT_FROM_WIN32(WAIT_TIMEOUT);
+      else if (waited != WAIT_OBJECT_0)
+         hr = HRESULT_FROM_WIN32(GetLastError());
+   }
+   CloseHandle(event);
+   if (SUCCEEDED(hr))
+      hr = ID3D11Device1_GetDeviceRemovedReason(pD->pDev1);
+   if (FAILED(hr))
+      return vgpu_shared_order_error(pD, "outer wait", hr);
+   if (!pD->sharedOrderOuterLogged) {
+      pD->sharedOrderOuterLogged = TRUE;
+      fputs("Triton shared order: outer wait passed\n", stderr);
+   }
+   return TRUE;
+}
+
+void
+vgpuSharedOrderDestroy(PTRITON_DEVICE pD)
+{
+   struct vgpu_shared_order *order = pD->sharedOrder;
+   if (!order)
+      return;
+   pD->sharedOrder = NULL;
+   if (order->inner)
+      order->close(order->queue, order->inner);
+   if (order->outer) {
+      D3DDDICB_DESTROYSYNCHRONIZATIONOBJECT destroy = { .hSyncObject = order->outer };
+      const HRESULT hr = pD->KTCallbacks.pfnDestroySynchronizationObjectCb(pD->hRTDevice.handle, &destroy);
+      if (FAILED(hr))
+         TR_LOG("shared order: destroy fence failed 0x%08lx", hr);
+   }
+   if (order->interop)
+      order->interop->lpVtbl->Release(order->interop);
+   HeapFree(GetProcessHeap(), 0, order);
+}
+
+static FARPROC
+vgpu_shared_order_export(HMODULE module, const char *name, const char *x86_name)
+{
+   FARPROC proc = GetProcAddress(module, name);
+   return proc ? proc : GetProcAddress(module, x86_name);
+}
+
+static BOOL
+vgpu_shared_order_init(PTRITON_DEVICE pD)
+{
+   pD->sharedOrderRelayTried = TRUE;
+   HMODULE gdi = GetModuleHandleW(L"gdi32.dll");
+   PFND3DKMT_SHAREOBJECTS share = gdi ? (void *)GetProcAddress(gdi, "D3DKMTShareObjects") : NULL;
+   if (!share || !pD->KTCallbacks.pfnCreateSynchronizationObject2Cb ||
+       !pD->KTCallbacks.pfnDestroySynchronizationObjectCb ||
+       !pD->KTCallbacks.pfnWaitForSynchronizationObjectFromGpuCb)
+      return FALSE;
+
+   struct vgpu_shared_order *order = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*order));
+   if (!order)
+      return FALSE;
+   pD->sharedOrder = order;
+
+   if (FAILED(ID3D11Device1_QueryInterface(pD->pDev1, &vgpu_IID_IDXGIVkInteropDevice1, (void **)&order->interop)))
+      goto fail;
+   VkInstance instance;
+   VkPhysicalDevice physical;
+   VkDevice device;
+   uint32_t family;
+   order->interop->lpVtbl->GetVulkanHandles(order->interop, &instance, &physical, &device);
+   order->interop->lpVtbl->GetSubmissionQueue(order->interop, &order->queue, &family);
+   if (!order->queue)
+      goto fail;
+
+   HMODULE loader = GetModuleHandleW(L"vulkan-1.dll"), icd;
+   PFN_vkGetInstanceProcAddr gipa = loader ? (void *)GetProcAddress(loader, "vkGetInstanceProcAddr") : NULL;
+   PFN_vkGetDeviceProcAddr gdpa = gipa ? (void *)gipa(instance, "vkGetDeviceProcAddr") : NULL;
+   PFN_vkVoidFunction submit = gdpa ? gdpa(device, "vkQueueSubmit") : NULL;
+   if (!submit || !GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                     GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                     (LPCWSTR)submit, &icd))
+      goto fail;
+
+   LONG (WINAPI *open)(VkQueue, HANDLE, uint32_t *) =
+      (void *)vgpu_shared_order_export(icd, "vgpuVenusOpenQueueFence", "vgpuVenusOpenQueueFence@12");
+   order->close = (void *)vgpu_shared_order_export(icd, "vgpuVenusCloseQueueFence", "vgpuVenusCloseQueueFence@8");
+   order->signal = (void *)vgpu_shared_order_export(icd, "vgpuVenusSignalQueueFence", "vgpuVenusSignalQueueFence@16");
+   if (!open || !order->close || !order->signal)
+      goto fail;
+
+   D3DDDICB_CREATESYNCHRONIZATIONOBJECT2 create = {
+      .Info.Type = D3DDDI_MONITORED_FENCE,
+      .Info.Flags.Shared = 1,
+      .Info.Flags.NtSecuritySharing = 1,
+   };
+   if (FAILED(pD->KTCallbacks.pfnCreateSynchronizationObject2Cb(pD->hRTDevice.handle, &create)))
+      goto fail;
+   order->outer = create.hSyncObject;
+
+   HANDLE shared = NULL;
+   OBJECT_ATTRIBUTES attributes = { .Length = sizeof(attributes) };
+   if (share(1, &order->outer, &attributes, STANDARD_RIGHTS_READ | D3DDDI_SYNC_OBJECT_SIGNAL, &shared))
+      goto fail;
+   const LONG status = open(order->queue, shared, &order->inner);
+   CloseHandle(shared);
+   if (!status)
+      return TRUE;
+fail:
+   vgpuSharedOrderDestroy(pD);
+   return FALSE;
+}
+
+static BOOL
+vgpu_shared_order_relay(PTRITON_DEVICE pD)
+{
+   if (!pD->sharedOrderRelayTried && !vgpu_shared_order_init(pD))
+      return FALSE;
+   struct vgpu_shared_order *order = pD->sharedOrder;
+   if (!order)
+      return FALSE;
+
+   const UINT64 value = ++order->value;
+   order->interop->lpVtbl->FlushRenderingCommands(order->interop);
+   order->interop->lpVtbl->LockSubmissionQueue(order->interop);
+   const LONG status = order->signal(order->queue, order->inner, value);
+   order->interop->lpVtbl->ReleaseSubmissionQueue(order->interop);
+   if (status) {
+      fprintf(stderr, "Triton shared order: relay signal failed status=0x%08lx\n", status);
+      return FALSE;
+   }
+
+   D3DDDICB_WAITFORSYNCHRONIZATIONOBJECTFROMGPU wait = {
+      .hContext = pD->hKMContext,
+      .ObjectCount = 1,
+      .ObjectHandleArray = &order->outer,
+      .MonitoredFenceValueArray = &value,
+   };
+   EnterCriticalSection(&pD->kmCtxLock);
+   HRESULT hr = pD->KTCallbacks.pfnWaitForSynchronizationObjectFromGpuCb(pD->hRTDevice.handle, &wait);
+   LeaveCriticalSection(&pD->kmCtxLock);
+   if (FAILED(hr)) {
+      fprintf(stderr, "Triton shared order: relay wait failed hr=0x%08lx\n", hr);
+      return FALSE;
+   }
+   if (value == 1)
+      fputs("Triton shared order: inner marker relayed\n", stderr);
+   return TRUE;
+}
+
+void
+vgpuSharedOrderEnd(PTRITON_DEVICE pD)
+{
+   if (pD->sharedOrderFailed)
+      return;
+   if (pD->explicitFenceEnabled) {
+      vgpuExplicitFenceFlush(pD);
+      return;
+   }
+   if (!pD->sharedOrderRelayDisabled && vgpu_shared_order_relay(pD))
+      return;
+   if (!pD->sharedOrderRelayDisabled) {
+      pD->sharedOrderRelayDisabled = TRUE;
+      fputs("Triton shared order: using bounded inner GPU drain\n", stderr);
+   }
+
+   D3D11_QUERY_DESC desc = { .Query = D3D11_QUERY_EVENT };
+   ID3D11Query *query = NULL;
+   HRESULT hr = ID3D11Device1_CreateQuery(pD->pDev1, &desc, &query);
+   if (SUCCEEDED(hr)) {
+      ID3D11DeviceContext1_End(pD->pCtx1, (ID3D11Asynchronous *)query);
+      ID3D11DeviceContext1_Flush(pD->pCtx1);
+      const ULONGLONG deadline = GetTickCount64() + VGPU_SHARED_ORDER_WAIT_MS;
+      do {
+         hr = ID3D11DeviceContext1_GetData(pD->pCtx1, (ID3D11Asynchronous *)query, NULL, 0,
+                                          D3D11_ASYNC_GETDATA_DONOTFLUSH);
+         if (hr != S_FALSE)
+            break;
+         Sleep(1);
+      } while (GetTickCount64() < deadline);
+      ID3D11Query_Release(query);
+   }
+   if (hr != S_OK)
+      vgpu_shared_order_error(pD, "inner drain", hr);
+}
+
+struct vgpu_explicit_fence_relay {
+   PTRITON_DEVICE device;
+   SRWLOCK lock;
+   HANDLE completion_event;
+   PTP_WAIT completion_wait;
+   HRESULT (WINAPI *set_event)(ID3D11DeviceContext1 *, HANDLE);
+   UINT64 (WINAPI *flush)(ID3D11DeviceContext1 *);
+   UINT64 (WINAPI *completed)(ID3D11DeviceContext1 *);
+   D3DKMT_HANDLE outer;
+   UINT64 submitted;
+   UINT64 published;
+   HRESULT status;
+   BOOL stopping;
+   BOOL event_registered;
+};
+
+static VOID CALLBACK
+vgpu_explicit_relay_complete(PTP_CALLBACK_INSTANCE instance, PVOID data,
+                             PTP_WAIT wait, TP_WAIT_RESULT result)
+{
+   struct vgpu_explicit_fence_relay *relay = data;
+   PTRITON_DEVICE pD = relay->device;
+   AcquireSRWLockExclusive(&relay->lock);
+   if (result == WAIT_OBJECT_0 && !relay->stopping &&
+       SUCCEEDED(relay->status) && relay->published < relay->submitted) {
+      const UINT64 completed = relay->completed(pD->pCtx1);
+      relay->status = ID3D11Device1_GetDeviceRemovedReason(pD->pDev1);
+      if (SUCCEEDED(relay->status) && completed > relay->published) {
+         const UINT64 value = min(completed, relay->submitted);
+         const D3DDDICB_SIGNALSYNCHRONIZATIONOBJECTFROMCPU signal = {
+            .ObjectCount = 1,
+            .ObjectHandleArray = &relay->outer,
+            .FenceValueArray = &value,
+         };
+         relay->status = pD->KTCallbacks.pfnSignalSynchronizationObjectFromCpuCb(pD->hRTDevice.handle, &signal);
+         if (SUCCEEDED(relay->status)) {
+            if (!relay->published)
+               fputs("Triton explicit fence: inner completion published\n", stderr);
+            relay->published = value;
+         }
+      }
+      if (FAILED(relay->status))
+         fprintf(stderr, "Triton explicit fence: publish inner completion failed hr=0x%08lx\n", relay->status);
+      else if (relay->published < relay->submitted)
+         SetThreadpoolWait(relay->completion_wait, relay->completion_event, NULL);
+   }
+   ReleaseSRWLockExclusive(&relay->lock);
+}
+
+static void
+vgpu_explicit_relay_destroy(struct vgpu_explicit_fence_relay *relay)
+{
+   if (!relay)
+      return;
+   PTRITON_DEVICE pD = relay->device;
+   if (relay->completion_wait) {
+      AcquireSRWLockExclusive(&relay->lock);
+      relay->stopping = TRUE;
+      SetThreadpoolWait(relay->completion_wait, NULL, NULL);
+      ReleaseSRWLockExclusive(&relay->lock);
+      WaitForThreadpoolWaitCallbacks(relay->completion_wait, TRUE);
+      CloseThreadpoolWait(relay->completion_wait);
+   }
+   if (relay->event_registered)
+      relay->set_event(pD->pCtx1, NULL);
+   if (relay->completion_event)
+      CloseHandle(relay->completion_event);
+   if (relay->outer) {
+      const D3DDDICB_DESTROYSYNCHRONIZATIONOBJECT destroy = { .hSyncObject = relay->outer };
+      pD->KTCallbacks.pfnDestroySynchronizationObjectCb(pD->hRTDevice.handle, &destroy);
+   }
+   HeapFree(GetProcessHeap(), 0, relay);
+}
+
+static HRESULT
+vgpu_explicit_relay_init(PTRITON_DEVICE pD)
+{
+   if (!pD->KTCallbacks.pfnCreateSynchronizationObject2Cb ||
+       !pD->KTCallbacks.pfnDestroySynchronizationObjectCb ||
+       !pD->KTCallbacks.pfnSignalSynchronizationObjectFromCpuCb ||
+       !pD->KTCallbacks.pfnWaitForSynchronizationObjectFromGpuCb)
+      return E_NOINTERFACE;
+
+   struct vgpu_explicit_fence_relay *relay = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*relay));
+   if (!relay)
+      return E_OUTOFMEMORY;
+   relay->device = pD;
+   InitializeSRWLock(&relay->lock);
+
+   HMODULE dxvk = GetModuleHandleW(VGPU_DXVK_D3D11);
+   if (dxvk) {
+      relay->flush = (void *)vgpu_shared_order_export(dxvk, "vgpuDxvkFlushSubmission", "vgpuDxvkFlushSubmission@4");
+      relay->completed = (void *)vgpu_shared_order_export(dxvk, "vgpuDxvkCompletedSubmission", "vgpuDxvkCompletedSubmission@4");
+      relay->set_event = (void *)vgpu_shared_order_export(dxvk, "vgpuDxvkSetSubmissionEvent", "vgpuDxvkSetSubmissionEvent@8");
+   }
+   HRESULT hr = relay->flush && relay->completed && relay->set_event ? S_OK : E_NOINTERFACE;
+   if (SUCCEEDED(hr)) {
+      D3DDDICB_CREATESYNCHRONIZATIONOBJECT2 create = {
+         .Info.Type = D3DDDI_MONITORED_FENCE,
+         .Info.Flags.NoGPUAccess = 1,
+      };
+      hr = pD->KTCallbacks.pfnCreateSynchronizationObject2Cb(pD->hRTDevice.handle, &create);
+      if (SUCCEEDED(hr))
+         relay->outer = create.hSyncObject;
+   }
+   if (SUCCEEDED(hr)) {
+      relay->completion_event = CreateEventW(NULL, FALSE, FALSE, NULL);
+      if (!relay->completion_event)
+         hr = HRESULT_FROM_WIN32(GetLastError());
+   }
+   if (SUCCEEDED(hr)) {
+      relay->completion_wait = CreateThreadpoolWait(vgpu_explicit_relay_complete, relay, NULL);
+      if (!relay->completion_wait)
+         hr = HRESULT_FROM_WIN32(GetLastError());
+   }
+   if (SUCCEEDED(hr)) {
+      hr = relay->set_event(pD->pCtx1, relay->completion_event);
+      relay->event_registered = SUCCEEDED(hr);
+   }
+   if (FAILED(hr))
+      vgpu_explicit_relay_destroy(relay);
+   else
+      pD->explicitOutgoing = relay;
+   return hr;
+}
+
+static void
+vgpu_explicit_fence_destroy_input(PTRITON_DEVICE pD, struct triton_fence_input *input)
+{
+   if (input->inner) {
+      ID3D11Fence_Release(input->inner);
+      input->inner = NULL;
+   }
+   if (input->outer) {
+      const D3DDDICB_DESTROYSYNCHRONIZATIONOBJECT destroy = { .hSyncObject = input->outer };
+      const HRESULT hr = pD->KTCallbacks.pfnDestroySynchronizationObjectCb(pD->hRTDevice.handle, &destroy);
+      if (FAILED(hr))
+         TR_LOG("explicit fence: destroy incoming fence failed 0x%08lx", hr);
+      input->outer = 0;
+   }
+}
+
+void
+vgpuExplicitFenceDestroy(PTRITON_DEVICE pD)
+{
+   vgpu_explicit_relay_destroy(pD->explicitOutgoing);
+   pD->explicitOutgoing = NULL;
+   if (pD->hExplicitWaitContext) {
+      D3DDDICB_DESTROYCONTEXT context = { .hContext = pD->hExplicitWaitContext };
+      EnterCriticalSection(&pD->kmCtxLock);
+      pD->KTCallbacks.pfnDestroyContextCb(pD->hRTDevice.handle, &context);
+      LeaveCriticalSection(&pD->kmCtxLock);
+      pD->hExplicitWaitContext = NULL;
+   }
+   vgpu_explicit_fence_destroy_input(pD, &pD->queueInput);
+   vgpu_explicit_fence_destroy_input(pD, &pD->sharedInput);
+   if (pD->pExplicitContext) {
+      ID3D11DeviceContext4_Release(pD->pExplicitContext);
+      pD->pExplicitContext = NULL;
+   }
+}
+
+static HRESULT
+vgpu_explicit_fence_import(PTRITON_DEVICE pD, ID3D11Fence *fence, HANDLE shared)
+{
+   vgpu_interop *interop = NULL;
+   HRESULT hr = ID3D11Device1_QueryInterface(pD->pDev1, &vgpu_IID_IDXGIVkInteropDevice1, (void **)&interop);
+   if (FAILED(hr))
+      return hr;
+   VkInstance instance;
+   VkPhysicalDevice physical;
+   VkDevice device;
+   VkQueue queue;
+   uint32_t family;
+   interop->lpVtbl->GetVulkanHandles(interop, &instance, &physical, &device);
+   interop->lpVtbl->GetSubmissionQueue(interop, &queue, &family);
+   interop->lpVtbl->Release(interop);
+
+   HMODULE loader = GetModuleHandleW(L"vulkan-1.dll"), icd;
+   PFN_vkGetInstanceProcAddr gipa = loader ? (void *)GetProcAddress(loader, "vkGetInstanceProcAddr") : NULL;
+   PFN_vkGetDeviceProcAddr gdpa = gipa ? (void *)gipa(instance, "vkGetDeviceProcAddr") : NULL;
+   PFN_vkVoidFunction submit = gdpa ? gdpa(device, "vkQueueSubmit") : NULL;
+   if (!queue || !submit || !GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                               GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                               (LPCWSTR)submit, &icd))
+      return E_NOINTERFACE;
+
+   HMODULE dxvk = GetModuleHandleW(VGPU_DXVK_D3D11);
+   if (!dxvk)
+      return E_NOINTERFACE;
+   VkSemaphore (WINAPI *get_semaphore)(ID3D11Fence *) =
+      (void *)vgpu_shared_order_export(dxvk, "vgpuDxvkFenceSemaphore", "vgpuDxvkFenceSemaphore@4");
+   VkResult (WINAPI *import_wait)(VkQueue, VkSemaphore, HANDLE) =
+      (void *)vgpu_shared_order_export(icd, "vgpuVenusImportQueueWait", "vgpuVenusImportQueueWait@16");
+   if (!get_semaphore || !import_wait)
+      return E_NOINTERFACE;
+
+   const VkResult result = import_wait(queue, get_semaphore(fence), shared);
+   if (result == VK_SUCCESS) {
+      fputs("Triton explicit fence: private Venus import initialized\n", stderr);
+      return S_OK;
+   }
+   fprintf(stderr, "Triton explicit fence: private Venus import failed result=%d\n", result);
+   return result == VK_ERROR_DEVICE_LOST ? DXGI_ERROR_DEVICE_REMOVED : E_FAIL;
+}
+
+static HRESULT
+vgpu_explicit_fence_open_incoming(PTRITON_DEVICE pD, struct triton_fence_input *input)
+{
+   HMODULE gdi = GetModuleHandleW(L"gdi32.dll");
+   PFND3DKMT_SHAREOBJECTS share = gdi ? (void *)GetProcAddress(gdi, "D3DKMTShareObjects") : NULL;
+   if (!share || !pD->KTCallbacks.pfnCreateSynchronizationObject2Cb ||
+       !pD->KTCallbacks.pfnDestroySynchronizationObjectCb)
+      return E_NOINTERFACE;
+
+   ID3D11Device5 *device = NULL;
+   HRESULT hr = ID3D11Device1_QueryInterface(pD->pDev1, &IID_ID3D11Device5, (void **)&device);
+   if (FAILED(hr))
+      return hr;
+   if (!pD->pExplicitContext) {
+      hr = ID3D11DeviceContext1_QueryInterface(pD->pCtx1, &IID_ID3D11DeviceContext4,
+                                             (void **)&pD->pExplicitContext);
+      if (FAILED(hr))
+         goto done;
+   }
+   D3DDDICB_CREATESYNCHRONIZATIONOBJECT2 create = {
+      .Info.Type = D3DDDI_MONITORED_FENCE,
+      .Info.Flags.Shared = 1,
+      .Info.Flags.NtSecuritySharing = 1,
+      .Info.Flags.NoGPUAccess = 1,
+   };
+   hr = pD->KTCallbacks.pfnCreateSynchronizationObject2Cb(pD->hRTDevice.handle, &create);
+   if (FAILED(hr)) {
+      fprintf(stderr, "Triton explicit fence: create WDDM fence failed hr=0x%08lx\n", hr);
+      goto done;
+   }
+   input->outer = create.hSyncObject;
+   OBJECT_ATTRIBUTES attributes = { .Length = sizeof(attributes) };
+   HANDLE shared = NULL;
+   const LONG status = share(1, &input->outer, &attributes, D3DDDI_SYNC_OBJECT_ALL_ACCESS, &shared);
+   if (status) {
+      fprintf(stderr, "Triton explicit fence: share WDDM fence failed status=0x%08lx\n", status);
+      hr = HRESULT_FROM_NT(status);
+      goto done;
+   }
+   ID3D11Fence *fence = NULL;
+   hr = ID3D11Device5_CreateFence(device, 0, D3D11_FENCE_FLAG_NONE, &IID_ID3D11Fence, (void **)&fence);
+   if (SUCCEEDED(hr)) {
+      hr = vgpu_explicit_fence_import(pD, fence, shared);
+      if (SUCCEEDED(hr))
+         input->inner = fence;
+      else
+         ID3D11Fence_Release(fence);
+   }
+   CloseHandle(shared);
+done:
+   ID3D11Device5_Release(device);
+   if (FAILED(hr))
+      vgpu_explicit_fence_destroy_input(pD, input);
+   return hr;
+}
+
+static BOOL
+vgpu_explicit_fence_outer_wait(PTRITON_DEVICE pD, HANDLE context, struct triton_fence_input *input)
+{
+   if (pD->sharedOrderFailed)
+      return FALSE;
+   if (!context || !pD->KTCallbacks.pfnSignalSynchronizationObjectFromGpu2Cb)
+      return vgpu_shared_order_error(pD, "explicit fence context", E_NOINTERFACE);
+   if (!input->inner) {
+      HRESULT hr = vgpu_explicit_fence_open_incoming(pD, input);
+      if (FAILED(hr))
+         return vgpu_shared_order_error(pD, "import explicit incoming fence", hr);
+   }
+
+   // A private fence carries the outer context's position. The inner Wait
+   // must stay asynchronous because the thread may issue the producer signal.
+   const UINT64 value = ++input->value;
+   const D3DDDICB_SIGNALSYNCHRONIZATIONOBJECTFROMGPU2 signal = {
+      .BroadcastContextCount = 1,
+      .BroadcastContextArray = &context,
+      .ObjectCount = 1,
+      .ObjectHandleArray = &input->outer,
+      .MonitoredFenceValueArray = &value,
+   };
+   EnterCriticalSection(&pD->kmCtxLock);
+   HRESULT hr = pD->KTCallbacks.pfnSignalSynchronizationObjectFromGpu2Cb(pD->hRTDevice.handle, &signal);
+   LeaveCriticalSection(&pD->kmCtxLock);
+   if (SUCCEEDED(hr))
+      hr = ID3D11DeviceContext4_Wait(pD->pExplicitContext, input->inner, value);
+   if (FAILED(hr))
+      return vgpu_shared_order_error(pD, "queue explicit incoming fence", hr);
+   if (value == 1)
+      fputs("Triton explicit fence: outer dependency queued on inner GPU\n", stderr);
+   return TRUE;
+}
+
+static HANDLE
+vgpu_explicit_fence_wait_context(PTRITON_DEVICE pD)
+{
+   EnterCriticalSection(&pD->kmCtxLock);
+   if (!pD->explicitWaitContextTried) {
+      pD->explicitWaitContextTried = TRUE;
+      if (pD->KTCallbacks.pfnCreateContextVirtualCb && pD->KTCallbacks.pfnDestroyContextCb) {
+         D3DDDICB_CREATECONTEXTVIRTUAL context = { 0 };
+         const HRESULT hr = pD->KTCallbacks.pfnCreateContextVirtualCb(pD->hRTDevice.handle, &context);
+         if (SUCCEEDED(hr))
+            pD->hExplicitWaitContext = context.hContext;
+         else
+            fprintf(stderr, "Triton explicit fence: separate wait context failed hr=0x%08lx\n", hr);
+      }
+   }
+   HANDLE context = pD->hExplicitWaitContext;
+   LeaveCriticalSection(&pD->kmCtxLock);
+   return context;
+}
+
+void
+vgpuExplicitFenceAcquire(PTRITON_DEVICE pD, HANDLE token, BOOL has_resource)
+{
+   if (pD->sharedOrderFailed)
+      return;
+   if (!pD->hKMContext || !pD->KTCallbacks.pfnAcquireResourceCb) {
+      vgpu_shared_order_error(pD, "acquire token callback", E_NOINTERFACE);
+      return;
+   }
+
+   HANDLE wait_context = !has_resource && pD->explicitSeparateWait
+      ? vgpu_explicit_fence_wait_context(pD) : NULL;
+   HANDLE context = wait_context ? wait_context : pD->hKMContext;
+   struct triton_fence_input *input = wait_context ? &pD->queueInput : &pD->sharedInput;
+   const D3DDDICB_SYNCTOKEN acquire = {
+      .hSyncToken = token,
+      .BroadcastContextCount = 1,
+      .BroadcastContextArray = &context,
+   };
+   pD->explicitFenceCallback = TRUE;
+   const HRESULT hr = pD->KTCallbacks.pfnAcquireResourceCb(pD->hRTDevice.handle, &acquire);
+   pD->explicitFenceCallback = FALSE;
+   if (FAILED(hr)) {
+      vgpu_shared_order_error(pD, "forward acquire token", hr);
+      return;
+   }
+
+   if (!vgpu_explicit_fence_outer_wait(pD, context, input))
+      return;
+   if (!pD->explicitFenceTokenLogged) {
+      pD->explicitFenceTokenLogged = TRUE;
+      fputs("Triton explicit fence: forwarded acquire token\n", stderr);
+   }
+   if (wait_context && !pD->explicitIsolatedTokenLogged) {
+      pD->explicitIsolatedTokenLogged = TRUE;
+      fputs("Triton explicit fence: resource-less wait queued on separate context\n", stderr);
+   }
+   if (has_resource && !pD->explicitResourceTokenLogged) {
+      pD->explicitResourceTokenLogged = TRUE;
+      fputs("Triton explicit fence: resource acquire queued on original context\n", stderr);
+   }
+}
+
+BOOL
+vgpuExplicitFenceFlush(PTRITON_DEVICE pD)
+{
+   if (pD->sharedOrderFailed)
+      return FALSE;
+   if (!pD->hKMContext)
+      return vgpu_shared_order_error(pD, "explicit fence relay context", E_NOINTERFACE);
+   if (!pD->explicitOutgoing) {
+      const HRESULT hr = vgpu_explicit_relay_init(pD);
+      if (FAILED(hr))
+         return vgpu_shared_order_error(pD, "initialize explicit fence relay", hr);
+   }
+
+   // Use the existing in-band completion so an out-of-band marker cannot
+   // sit behind a later wait. An unchanged serial is already ordered.
+   struct vgpu_explicit_fence_relay *relay = pD->explicitOutgoing;
+   AcquireSRWLockShared(&relay->lock);
+   HRESULT hr = relay->status;
+   const UINT64 submitted = relay->submitted;
+   ReleaseSRWLockShared(&relay->lock);
+   if (FAILED(hr))
+      return vgpu_shared_order_error(pD, "publish explicit inner submission", hr);
+   const UINT64 value = relay->flush(pD->pCtx1);
+   if (value <= submitted)
+      return TRUE;
+
+   const D3DDDICB_WAITFORSYNCHRONIZATIONOBJECTFROMGPU wait = {
+      .hContext = pD->hKMContext,
+      .ObjectCount = 1,
+      .ObjectHandleArray = &relay->outer,
+      .MonitoredFenceValueArray = &value,
+   };
+   EnterCriticalSection(&pD->kmCtxLock);
+   hr = pD->KTCallbacks.pfnWaitForSynchronizationObjectFromGpuCb(pD->hRTDevice.handle, &wait);
+   LeaveCriticalSection(&pD->kmCtxLock);
+   if (FAILED(hr))
+      return vgpu_shared_order_error(pD, "queue explicit outer wait", hr);
+
+   AcquireSRWLockExclusive(&relay->lock);
+   const BOOL was_idle = relay->submitted == relay->published;
+   relay->submitted = value;
+   /* A completion before registration leaves the auto-reset event set. */
+   if (was_idle)
+      SetThreadpoolWait(relay->completion_wait, relay->completion_event, NULL);
+   ReleaseSRWLockExclusive(&relay->lock);
+   if (!pD->explicitFenceFlushLogged) {
+      pD->explicitFenceFlushLogged = TRUE;
+      fputs("Triton explicit fence: flush relay queued\n", stderr);
+   }
+   return TRUE;
+}
 
 /* IDXGIVkInteropSurface (DXVK dxgi_interfaces.h), C vtable */
 static const GUID vgpu_IID_IDXGIVkInteropSurface =
@@ -777,148 +1477,6 @@ static struct {
    TRITON_KM km;
    volatile LONG worker_need_full;
 } vgpu_fb;
-
-struct vgpu_dwm_frame {
-   TRITON_KM km;
-   ID3D11Fence *fence;
-   HANDLE wake, thread;
-   CRITICAL_SECTION lock;
-   bool stop;
-   ULONG recording;
-   ULONG submitted;
-   UINT64 fence_value;
-};
-
-static DWORD WINAPI
-vgpu_dwm_frame_worker(void *arg)
-{
-   struct vgpu_dwm_frame *frame = arg;
-   HANDLE timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
-   ULONG retired = 0;
-
-   for (;;) {
-      EnterCriticalSection(&frame->lock);
-      const bool stop = frame->stop;
-      const ULONG id = frame->submitted;
-      const UINT64 value = frame->fence_value;
-      LeaveCriticalSection(&frame->lock);
-      if (stop)
-         break;
-      if (id == retired) {
-         WaitForSingleObject(frame->wake, INFINITE);
-         continue;
-      }
-
-      const UINT64 done = ID3D11Fence_GetCompletedValue(frame->fence);
-      if (done >= value && done != UINT64_MAX) {
-         VIOGPU_ESCAPE esc = { .Type = VIOGPU_DWM_FRAME, .DataLength = sizeof(esc.Id), .Id = id };
-         tritonKmEscape(&frame->km, &esc);
-         retired = id;
-         continue;
-      }
-      if (done == UINT64_MAX) {
-         retired = id;
-         continue;
-      }
-
-      // DXVK queues event signals by raw HANDLE, which can outlive device teardown.
-      LARGE_INTEGER delay = { .QuadPart = -2500 };
-      if (timer && SetWaitableTimer(timer, &delay, 0, NULL, NULL, FALSE)) {
-         HANDLE waits[] = { frame->wake, timer };
-         WaitForMultipleObjects(ARRAYSIZE(waits), waits, FALSE, INFINITE);
-      } else {
-         WaitForSingleObject(frame->wake, 1);
-      }
-   }
-   if (timer)
-      CloseHandle(timer);
-   return 0;
-}
-
-// The first primary present identifies the DWM device in either scanout mode.
-static struct vgpu_dwm_frame *
-vgpu_dwm_frame_create(PTRITON_DEVICE pD, ID3D11Fence *fence)
-{
-   WCHAR path[MAX_PATH];
-   const DWORD size = GetModuleFileNameW(NULL, path, ARRAYSIZE(path));
-   if (!size || size >= ARRAYSIZE(path))
-      return NULL;
-   const WCHAR *base = wcsrchr(path, L'\\');
-   if (_wcsicmp(base ? base + 1 : path, L"dwm.exe"))
-      return NULL;
-
-   struct vgpu_dwm_frame *frame = calloc(1, sizeof(*frame));
-   if (!frame)
-      return NULL;
-   frame->wake = CreateEventW(NULL, FALSE, FALSE, NULL);
-   if (frame->wake) {
-      InitializeCriticalSection(&frame->lock);
-      frame->fence = fence;
-      frame->km = pD->Km;
-      ID3D11Fence_AddRef(fence);
-      frame->thread = CreateThread(NULL, 0, vgpu_dwm_frame_worker, frame, 0, NULL);
-      if (frame->thread) {
-         TR_LOG("vgpu: tracking DWM blt timing on its primary device");
-         return frame;
-      }
-      ID3D11Fence_Release(fence);
-      DeleteCriticalSection(&frame->lock);
-      CloseHandle(frame->wake);
-   }
-   free(frame);
-   return NULL;
-}
-
-void
-vgpuDwmFrameBeginLocked(PTRITON_DEVICE pD)
-{
-   struct vgpu_dwm_frame *frame = __atomic_load_n(&pD->dwmFrame, __ATOMIC_ACQUIRE);
-   if (frame && !frame->recording) {
-      VIOGPU_ESCAPE esc = { .Type = VIOGPU_DWM_FRAME, .DataLength = sizeof(esc.Id) };
-      if (SUCCEEDED(tritonKmEscape(&pD->Km, &esc)))
-         frame->recording = esc.Id;
-   }
-}
-
-// presentLock orders the first draw and the fence signal for each frame.
-void
-vgpuDwmFrameSubmitted(PTRITON_DEVICE pD, ID3D11Fence *fence, UINT64 value)
-{
-   if (!pD->dwmFrameInitTried && value) {
-      pD->dwmFrameInitTried = TRUE;
-      __atomic_store_n(&pD->dwmFrame, vgpu_dwm_frame_create(pD, fence), __ATOMIC_RELEASE);
-   }
-   struct vgpu_dwm_frame *frame = __atomic_load_n(&pD->dwmFrame, __ATOMIC_ACQUIRE);
-   if (!frame || !frame->recording)
-      return;
-   if (value) {
-      EnterCriticalSection(&frame->lock);
-      // This fence is monotonic. Retiring a newer value also covers earlier frames.
-      frame->submitted = frame->recording;
-      frame->fence_value = value;
-      LeaveCriticalSection(&frame->lock);
-      SetEvent(frame->wake);
-   }
-   frame->recording = 0;
-}
-
-void
-vgpuDwmFrameDestroy(PTRITON_DEVICE pD)
-{
-   struct vgpu_dwm_frame *frame = __atomic_exchange_n(&pD->dwmFrame, NULL, __ATOMIC_ACQ_REL);
-   if (!frame)
-      return;
-   EnterCriticalSection(&frame->lock);
-   frame->stop = true;
-   LeaveCriticalSection(&frame->lock);
-   SetEvent(frame->wake);
-   WaitForSingleObject(frame->thread, INFINITE);
-   CloseHandle(frame->thread);
-   CloseHandle(frame->wake);
-   ID3D11Fence_Release(frame->fence);
-   DeleteCriticalSection(&frame->lock);
-   free(frame);
-}
 
 enum vgpu_scanout_mode {
    VGPU_SCANOUT_UNSET = -1,
@@ -1473,6 +2031,34 @@ vgpuFbPresent(PTRITON_DEVICE pD, PTRITON_RESOURCE src, const RECT *rects, UINT n
 }
 
 /* ---- blt-model windowed presents ---------------------------------------- */
+
+HANDLE
+vgpuBltCopyContextLocked(PTRITON_DEVICE pD)
+{
+   if (pD->bltContextTried)
+      return pD->hBltContext;
+   pD->bltContextTried = TRUE;
+   WCHAR enabled[2];
+   if ((GetEnvironmentVariableW(L"VGPU_D3D11_BLT_COPY_NODE", enabled, ARRAYSIZE(enabled)) == 1 &&
+        enabled[0] == L'0') || !pD->KTCallbacks.pfnCreateContextVirtualCb ||
+       !pD->KTCallbacks.pfnDestroyContextCb)
+      return NULL;
+
+   VIOGPU_ESCAPE esc = { .Type = VIOGPU_BLT_COPY_NODE, .DataLength = sizeof(esc.Id) };
+   HRESULT hr = tritonKmEscape(&pD->Km, &esc);
+   if (FAILED(hr) || !esc.Id) {
+      fprintf(stderr, "Triton BLT copy node unavailable, query=0x%08lx\n", (unsigned long)hr);
+      return NULL;
+   }
+
+   D3DDDICB_CREATECONTEXTVIRTUAL context = { .NodeOrdinal = esc.Id, .EngineAffinity = 1 };
+   hr = pD->KTCallbacks.pfnCreateContextVirtualCb(pD->hRTDevice.handle, &context);
+   if (SUCCEEDED(hr))
+      pD->hBltContext = context.hContext;
+   fprintf(stderr, "Triton BLT copy node=%lu context=%p creation=0x%08lx\n",
+           (unsigned long)esc.Id, pD->hBltContext, (unsigned long)hr);
+   return pD->hBltContext;
+}
 
 /* A blt-model present reaches DWM through the KMD: GenerateBltPresent copies
  * the source allocation into DWM's redirection surface (a guest-memory

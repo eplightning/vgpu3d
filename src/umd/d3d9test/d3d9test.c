@@ -8,6 +8,15 @@
 #include <windows.h>
 #include <d3d9.h>
 #include <stdio.h>
+#include <string.h>
+
+typedef struct d3d9on12_args {
+    BOOL enable;
+    IUnknown *device;
+    IUnknown *queues[2];
+    UINT queue_count;
+    UINT node_mask;
+} d3d9on12_args;
 
 static LRESULT CALLBACK
 wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
@@ -16,14 +25,26 @@ wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
 }
 
 int
-main(void)
+main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
-    IDirect3D9 *d3d = Direct3DCreate9(D3D_SDK_VERSION);
+    const BOOL on12 = argc == 2 && !strcmp(argv[1], "--on12");
+    IDirect3D9 *d3d;
+    if (on12) {
+        typedef IDirect3D9 *(WINAPI *create_on12_fn)(UINT, d3d9on12_args *, UINT);
+        const HMODULE module = GetModuleHandleW(L"d3d9.dll");
+        const create_on12_fn create = module ?
+            (create_on12_fn)(void *)GetProcAddress(module, "Direct3DCreate9On12") : NULL;
+        d3d9on12_args options = {.enable = TRUE};
+        d3d = create ? create(D3D_SDK_VERSION, &options, 1) : NULL;
+    } else {
+        d3d = Direct3DCreate9(D3D_SDK_VERSION);
+    }
     if (!d3d) {
         printf("[FAIL] Direct3DCreate9\n");
         return 1;
     }
+    printf("[INFO] selected API: %s\n", on12 ? "Direct3DCreate9On12" : "Direct3DCreate9");
     D3DADAPTER_IDENTIFIER9 id;
     IDirect3D9_GetAdapterIdentifier(d3d, D3DADAPTER_DEFAULT, 0, &id);
     printf("[INFO] adapter: %s (driver %s)\n", id.Description, id.Driver);

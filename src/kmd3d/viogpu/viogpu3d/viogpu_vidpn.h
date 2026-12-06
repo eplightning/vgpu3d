@@ -3,6 +3,8 @@
 #include "helper.h"
 #include "viogpu.h"
 
+extern ULONG g_VioGpuRefreshRateHz;
+
 class VioGpuAdapter;
 class VioGpuAllocation;
 class VioGpuObj;
@@ -151,8 +153,8 @@ class VioGpuVidPN
         SetScanoutSource(res, zero, 0);
     }
 
-    // Refresh rate every mode runs at: the host EDID's preferred timing,
-    // or 60/1 when the host gave none. Never {0,0}.
+    // All modes use the configured override, the host EDID's preferred
+    // timing, or 60 Hz if neither supplies a rate.
     D3DDDI_RATIONAL GetActiveRefreshRate() const;
     LONGLONG GetVsyncPeriod100ns() const;
     NTSTATUS GetScanLine(DXGKARG_GETSCANLINE *query);

@@ -47,6 +47,24 @@ static void NotifyContextDestroyed(void *ctx, void *cmd, void *)
     ctxIdr->PutId(cmd_hdr->ctx_id);
 }
 
+void VioGpuQueueEvent::Notify()
+{
+    if (GuardEvent)
+        KeSetEvent(GuardEvent, IO_NO_INCREMENT, FALSE);
+    KeSetEvent(Event, IO_NO_INCREMENT, FALSE);
+}
+
+void VioGpuQueueEvent::Release()
+{
+    if (InterlockedDecrement(&References) == 0)
+    {
+        if (GuardEvent)
+            ObDereferenceObjectDeferDelete(GuardEvent);
+        ObDereferenceObjectDeferDelete(Event);
+        delete this;
+    }
+}
+
 #pragma code_seg(pop)
 
 PAGED_CODE_SEG_BEGIN
@@ -67,6 +85,8 @@ VioGpuDevice::VioGpuDevice(VioGpuAdapter *pAdapter) : m_Context(pAdapter), m_Vir
     m_pAdapter = pAdapter;
     m_Process = PsGetCurrentProcess();
     ObReferenceObject(m_Process);
+    KeInitializeSpinLock(&m_QueueEventLock);
+    RtlZeroMemory(m_QueueEvents, sizeof(m_QueueEvents));
 }
 
 VioGpuDevice::~VioGpuDevice()
@@ -77,7 +97,87 @@ VioGpuDevice::~VioGpuDevice()
     // The stamp table compares device pointers, so nothing may stay bound
     // to this one once its address can be reused.
     m_pAdapter->commander.FreeStamped(this);
+    for (auto *state : m_QueueEvents)
+    {
+        if (state)
+        {
+            InterlockedExchange(&state->Failed, TRUE);
+            state->Notify();
+            state->Release();
+        }
+    }
     ObDereferenceObject(m_Process);
+}
+
+NTSTATUS VioGpuDevice::ConfigureQueueEvent(const VIOGPU_QUEUE_EVENT_REQ &request, VIOGPU_UM_HANDLE guardHandle)
+{
+    PAGED_CODE();
+    VioGpuQueueEvent *state = NULL;
+    if (request.EventUM)
+    {
+        PKEVENT event = NULL;
+        const NTSTATUS status = ObReferenceObjectByHandle(VioGpuUmHandleValue(request.EventUM),
+            EVENT_MODIFY_STATE, *ExEventObjectType, UserMode, reinterpret_cast<PVOID *>(&event), NULL);
+        if (!NT_SUCCESS(status))
+            return status;
+
+        PKEVENT guardEvent = NULL;
+        if (guardHandle)
+        {
+            const NTSTATUS guardStatus = ObReferenceObjectByHandle(VioGpuUmHandleValue(guardHandle),
+                EVENT_MODIFY_STATE, *ExEventObjectType, UserMode, reinterpret_cast<PVOID *>(&guardEvent), NULL);
+            if (!NT_SUCCESS(guardStatus))
+            {
+                ObDereferenceObject(event);
+                return guardStatus;
+            }
+            if (event == guardEvent)
+            {
+                ObDereferenceObject(guardEvent);
+                ObDereferenceObject(event);
+                return STATUS_INVALID_PARAMETER;
+            }
+        }
+
+        state = new (NonPagedPoolNx) VioGpuQueueEvent{event, guardEvent, 1, FALSE, 0};
+        if (!state)
+        {
+            if (guardEvent)
+                ObDereferenceObject(guardEvent);
+            ObDereferenceObject(event);
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+    }
+
+    KIRQL oldIrql;
+    KeAcquireSpinLock(&m_QueueEventLock, &oldIrql);
+    auto *previous = m_QueueEvents[request.RingIdx];
+    if (previous && state)
+    {
+        KeReleaseSpinLock(&m_QueueEventLock, oldIrql);
+        state->Release();
+        return STATUS_DEVICE_BUSY;
+    }
+    m_QueueEvents[request.RingIdx] = state;
+    KeReleaseSpinLock(&m_QueueEventLock, oldIrql);
+    if (previous)
+    {
+        InterlockedExchange(&previous->Failed, TRUE);
+        previous->Notify();
+        previous->Release();
+    }
+    return STATUS_SUCCESS;
+}
+
+VioGpuQueueEvent *VioGpuDevice::ReferenceQueueEvent(ULONG ringIdx)
+{
+    KIRQL oldIrql;
+    KeAcquireSpinLock(&m_QueueEventLock, &oldIrql);
+    auto *state = m_QueueEvents[ringIdx];
+    if (state)
+        InterlockedIncrement(&state->References);
+    KeReleaseSpinLock(&m_QueueEventLock, oldIrql);
+    return state;
 }
 
 NTSTATUS VioGpuDevice::GenerateBltPresent(DXGKARG_PRESENT *pPresent, VioGpuDeviceAllocation *srcDev,
@@ -139,12 +239,7 @@ NTSTATUS VioGpuDevice::GenerateBltPresent(DXGKARG_PRESENT *pPresent, VioGpuDevic
     // a host copy and TRANSFER_FROM_HOST -- at 4K that round trip moved ~56 MB
     // per frame.
     //
-    // The copy runs when the packet executes (VIOGPU_CMD_BLT_CPU_COPY), where
-    // the adapter can hold it until DWM's next frame boundary: DWM reads the
-    // redirection surface on the host GPU while composing, outside the GPU
-    // scheduler, and copying into it at any other time tore windows that
-    // presented faster than DWM composed. Without
-    // room in the DMA buffer it copies now, as before.
+    // Copy inside the present packet so its DMA fence follows the CPU write.
     const BOOLEAN cpuDst = dst->IsCoherent() && !dst->IsPrimary() && dst->AcceptsCpuBlt();
     VioGpuBltShadow *shadow = cpuDst ? src->TakeBltShadow() : NULL;
     if (cpuDst && (shadow || (src->IsCoherent() && src->CanCpuBltTo(dst))))
@@ -168,6 +263,8 @@ NTSTATUS VioGpuDevice::GenerateBltPresent(DXGKARG_PRESENT *pPresent, VioGpuDevic
         {
             VIOGPU_COMMAND_HDR *cmd_hdr = (VIOGPU_COMMAND_HDR *)dmaBuf;
             cmd->m_BltShadow = shadow;
+            if (g_VioGpuSyncTiming)
+                cmd->m_BltTiming.BuildQpc = KeQueryPerformanceCounter(NULL).QuadPart;
             cmd_hdr->type = VIOGPU_CMD_BLT_CPU_COPY;
             cmd_hdr->size = (UINT)bodySize;
             cmd_hdr->flags = 0;
@@ -387,6 +484,43 @@ NTSTATUS VioGpuDevice::Present(_Inout_ DXGKARG_PRESENT *pPresent)
     // cookie over the cleared slot.
     VioGpuDmaPrivClaim(pPresent->pDmaBufferPrivateData, pPresent->DmaBufferPrivateDataSize);
 
+    VIOGPU_CDD_ROUTE_REQ cddRoute = {};
+    if (m_pAdapter->CddProbeEnabled())
+    {
+        cddRoute.Kind = VIOGPU_CDD_ROUTE_PRESENT;
+        cddRoute.OwnerPid = HandleToULong(PsGetProcessId(m_Process));
+        cddRoute.PresentFlags = pPresent->Flags.Value;
+
+        auto allocationAt = [pPresent](UINT index) -> VioGpuAllocation * {
+            if (!pPresent->pAllocationInfo)
+                return NULL;
+            auto handle = pPresent->pAllocationInfo[index].hDeviceSpecificAllocation;
+            auto *deviceAllocation = handle ? VioGpuDeviceAllocation::FromHandle(handle) : NULL;
+            return deviceAllocation ? deviceAllocation->GetAllocation() : NULL;
+        };
+
+        if (auto *source = allocationAt(DXGK_PRESENT_SOURCE_INDEX))
+        {
+            cddRoute.SourceStandardType = source->StandardType();
+            cddRoute.SourceSurfaceType = source->GdiSurfaceType();
+            cddRoute.SourceResourceId = source->GetId();
+            cddRoute.SourceFlags = 1 | (source->IsBlob() ? 2 : 0) | (source->IsCoherent() ? 4 : 0);
+        }
+        if (pPresent->Flags.Blt || pPresent->Flags.ColorFill)
+        {
+            if (auto *destination = allocationAt(DXGK_PRESENT_DESTINATION_INDEX))
+            {
+                cddRoute.HasDestination = TRUE;
+                cddRoute.StandardType = destination->StandardType();
+                cddRoute.SurfaceType = destination->GdiSurfaceType();
+                cddRoute.ResourceId = destination->GetId();
+                cddRoute.Blob = destination->IsBlob();
+                cddRoute.Coherent = destination->IsCoherent();
+            }
+        }
+        m_pAdapter->RecordCddRoute(cddRoute);
+    }
+
     if (pPresent->Flags.Flip)
     {
         // Flip-model present: the runtime advances the swapchain by making
@@ -539,6 +673,9 @@ NTSTATUS VioGpuDevice::Present(_Inout_ DXGKARG_PRESENT *pPresent)
     // DXGK_PRESENT_SOURCE_INDEX (1) / DXGK_PRESENT_DESTINATION_INDEX (2);
     // there is no separate length field, so the count is
     // DXGK_PRESENT_MAX_INDEX + 1.
+    if (cddRoute.Kind && pPresent->Flags.Blt && pPresent->pDmaBuffer)
+        cmd->m_CddPresent = cddRoute;
+
     NTSTATUS attachStatus = cmd->AttachAllocations(pPresent->pAllocationInfo,
                                                    DXGK_PRESENT_MAX_INDEX + 1);
     if (!NT_SUCCESS(attachStatus))
@@ -824,12 +961,13 @@ NTSTATUS VioGpuDevice::OpenAllocation(_In_ CONST DXGKARG_OPENALLOCATION *pOpenAl
         // misses KmtMapLookup and the UMD's escape fails with no way to
         // reach the res_id.  KmtMapInsert displaces any stale entry for the
         // value, and the allocation's teardown drops every binding it owns.
-        if (openAllocationInfo->hAllocation != 0 &&
-            devAlloc->m_hKmtAllocation != openAllocationInfo->hAllocation)
+        if (openAllocationInfo->hAllocation != 0 && devAlloc->m_hKmtAllocation != openAllocationInfo->hAllocation)
         {
             devAlloc->m_hKmtAllocation = openAllocationInfo->hAllocation;
             m_pAdapter->KmtMapInsert(openAllocationInfo->hAllocation, allocation);
         }
+        if (g_VioGpuSyncTiming)
+            allocation->RecordBltProvenance(0, HandleToULong(PsGetProcessId(m_Process)));
     }
 
     DbgPrint(TRACE_LEVEL_VERBOSE, ("<--- %s\n", __FUNCTION__));

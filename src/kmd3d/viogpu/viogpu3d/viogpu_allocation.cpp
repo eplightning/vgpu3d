@@ -199,6 +199,7 @@ BOOLEAN VioGpuAllocation::GetTransferLayout(LONG x, LONG y, ULONG *pStride, ULON
     ULONG height;
     ULONG stride;
     ULONGLONG planeOffset;
+    ULONG pixelBytes = 4;
 
     if (!pStride || !pOffset || x < 0 || y < 0)
         return FALSE;
@@ -221,18 +222,21 @@ BOOLEAN VioGpuAllocation::GetTransferLayout(LONG x, LONG y, ULONG *pStride, ULON
         height = m_3dOptions.height;
         planeOffset = 0;
 
-        ULONGLONG rowBytes = (ULONGLONG)width * 4;
+        const bool gdiAlpha = m_StandardAllocationType == D3DKMDT_STANDARDALLOCATION_GDISURFACE &&
+                              format == VIRTIO_GPU_FORMAT_A8_UNORM;
+        pixelBytes = gdiAlpha ? 1 : 4;
+        ULONGLONG rowBytes = gdiAlpha ? (((ULONGLONG)width + 3) & ~3ULL) : (ULONGLONG)width * pixelBytes;
         if (rowBytes > MAXULONG)
             return FALSE;
         stride = (ULONG)rowBytes;
     }
 
-    if (!IsLinear32BppVirtioFormat(format) || !width || !height ||
+    if ((pixelBytes == 4 && !IsLinear32BppVirtioFormat(format)) || !width || !height ||
         (ULONG)x > width || (ULONG)y > height ||
-        stride < (ULONGLONG)width * 4)
+        stride < (ULONGLONG)width * pixelBytes)
         return FALSE;
 
-    ULONGLONG offset = planeOffset + (ULONGLONG)(ULONG)y * stride + (ULONGLONG)(ULONG)x * 4;
+    ULONGLONG offset = planeOffset + (ULONGLONG)(ULONG)y * stride + (ULONGLONG)(ULONG)x * pixelBytes;
     if (offset < planeOffset || (m_Size && offset > m_Size))
         return FALSE;
 
@@ -392,6 +396,15 @@ VioGpuAllocation::~VioGpuAllocation(void)
     PAGED_CODE();
 
     DbgPrint(TRACE_LEVEL_VERBOSE, ("---> %s res_id=%d IsBlob=%d alloc=%p size=%zu\n", __FUNCTION__, m_Id, m_IsBlob, this, m_DeviceAllocations.size()));
+
+    if (m_BltProvenance.AllocationId)
+    {
+        const ULONGLONG now = KeQueryPerformanceCounter(NULL).QuadPart;
+        m_BltProvenance.DestroyQpc = now;
+        if (m_BltProvenance.BackingPages && !m_BltProvenance.BackingEndQpc)
+            m_BltProvenance.BackingEndQpc = now;
+        m_adapter->PublishBltProvenance(m_BltProvenance, m_BltBackingHash);
+    }
 
     // A pending deferred release always holds a reference, so the DPC cannot
     // normally still be queued here; dequeue it anyway rather than leave a
@@ -584,6 +597,7 @@ BOOLEAN VioGpuAllocation::AttachBacking(MDL *pMDL, size_t pageCount, size_t page
         ents[i].padding = 0;
     }
 
+    NoteBltBackingLocked(ents, (UINT)pageCount);
     m_adapter->ctrlQueue.AttachBacking(m_Id, ents, (UINT)pageCount);
     m_BackingAttached = TRUE;
     DbgPrint(TRACE_LEVEL_VERBOSE, ("<--- %s\n", __FUNCTION__));
@@ -608,6 +622,7 @@ void VioGpuAllocation::DetachBacking()
         return;
     }
     m_BackingAttached = FALSE;
+    EndBltBackingLocked();
 
     if (m_Id == 0)
     {
@@ -723,6 +738,7 @@ void VioGpuAllocation::HandlePageTableUpdate(const DXGK_BUILDPAGINGBUFFER_UPDATE
     {
         m_adapter->ctrlQueue.DetachBacking(m_Id);
         m_BackingAttached = FALSE;
+        EndBltBackingLocked();
         DbgPrint(TRACE_LEVEL_VERBOSE,
                  ("%s detach res_id=%d filled=%zu/%zu\n", __FUNCTION__, m_Id, m_GpummuFilled, total));
     }
@@ -741,10 +757,55 @@ void VioGpuAllocation::HandlePageTableUpdate(const DXGK_BUILDPAGINGBUFFER_UPDATE
             ents[i].length = PAGE_SIZE;
             ents[i].padding = 0;
         }
+        NoteBltBackingLocked(ents, (UINT)total);
         m_adapter->ctrlQueue.AttachBacking(m_Id, ents, (UINT)total);
         m_BackingAttached = TRUE;
         DbgPrint(TRACE_LEVEL_VERBOSE, ("%s attach res_id=%d pages=%zu\n", __FUNCTION__, m_Id, total));
     }
+}
+
+void VioGpuAllocation::RecordBltProvenance(ULONG role, ULONG openPid)
+{
+    PAGED_CODE();
+    if (!m_BltProvenance.AllocationId)
+        return;
+    if (role && (InterlockedOr(&m_BltProvenanceRoles, role) & role) == role)
+        return;
+    auto guard = LockGuard();
+    m_BltProvenance.Roles |= role;
+    if (openPid)
+    {
+        if (!m_BltProvenance.FirstOpenPid)
+            m_BltProvenance.FirstOpenPid = openPid;
+        m_BltProvenance.LastOpenPid = openPid;
+        ++m_BltProvenance.OpenCount;
+    }
+    m_adapter->PublishBltProvenance(m_BltProvenance, m_BltBackingHash);
+}
+
+void VioGpuAllocation::NoteBltBackingLocked(const GPU_MEM_ENTRY *entries, UINT count)
+{
+    if (!m_BltProvenance.AllocationId || m_IsBlob || !count)
+        return;
+
+    // Only the generated equivalence tag leaves the kernel.
+    ULONGLONG hash = 14695981039346656037ull;
+    for (UINT i = 0; i < count; ++i)
+        hash = (hash ^ entries[i].addr) * 1099511628211ull;
+    m_BltBackingHash = hash;
+    m_BltProvenance.BackingPages = count;
+    m_BltProvenance.BackingTag = 0;
+    m_BltProvenance.BackingQpc = KeQueryPerformanceCounter(NULL).QuadPart;
+    m_BltProvenance.BackingEndQpc = 0;
+    m_adapter->PublishBltProvenance(m_BltProvenance, m_BltBackingHash);
+}
+
+void VioGpuAllocation::EndBltBackingLocked()
+{
+    if (!m_BltProvenance.BackingPages || m_BltProvenance.BackingEndQpc)
+        return;
+    m_BltProvenance.BackingEndQpc = KeQueryPerformanceCounter(NULL).QuadPart;
+    m_adapter->PublishBltProvenance(m_BltProvenance, m_BltBackingHash);
 }
 
 void VioGpuAllocation::DropCpuMappingLocked()
@@ -1188,10 +1249,45 @@ void VioGpuAllocation::FlushToScreen(UINT scan_id)
     DbgPrint(TRACE_LEVEL_VERBOSE, ("<--- %s res_id=%d\n", __FUNCTION__, m_Id));
 }
 
-NTSTATUS VioGpuAllocation::GetStandardAllocationDriverData(DXGKARG_GETSTANDARDALLOCATIONDRIVERDATA *pStandardAllocation)
+NTSTATUS VioGpuAllocation::GetStandardAllocationDriverData(DXGKARG_GETSTANDARDALLOCATIONDRIVERDATA *pStandardAllocation,
+                                                          bool cddProbeEnabled)
 {
     PAGED_CODE();
     DbgPrint(TRACE_LEVEL_ERROR, ("---> %s type=%d\n", __FUNCTION__, pStandardAllocation->StandardAllocationType));
+
+    const bool gdi = pStandardAllocation->StandardAllocationType == D3DKMDT_STANDARDALLOCATION_GDISURFACE;
+    const auto *gdiSurface = gdi ? pStandardAllocation->pCreateGdiSurfaceData : NULL;
+    if (gdi)
+    {
+        if (!cddProbeEnabled || !gdiSurface)
+            return STATUS_NOT_SUPPORTED;
+
+        const bool staging = gdiSurface->Type == D3DKMDT_GDISURFACE_STAGING_CPUVISIBLE ||
+                             gdiSurface->Type == D3DKMDT_GDISURFACE_STAGING;
+        // EXISTINGSYSMEM requires the supplied system pages to back the host resource.
+        if (!staging && gdiSurface->Type != D3DKMDT_GDISURFACE_TEXTURE)
+            return STATUS_NOT_SUPPORTED;
+
+        constexpr UINT maxTextureSize = 1u << (11 + VIOGPU_CDD_TEXTURE_SHIFT);
+        if (!gdiSurface->Width || !gdiSurface->Height || gdiSurface->Width > maxTextureSize ||
+            gdiSurface->Height > maxTextureSize)
+            return STATUS_INVALID_PARAMETER;
+
+        switch (gdiSurface->Format)
+        {
+            case D3DDDIFMT_A8R8G8B8:
+            case D3DDDIFMT_X8R8G8B8:
+            case D3DDDIFMT_A8B8G8R8:
+            case D3DDDIFMT_X8B8G8R8:
+                break;
+            case D3DDDIFMT_A8:
+                if (staging)
+                    break;
+                return STATUS_NOT_SUPPORTED;
+            default:
+                return STATUS_NOT_SUPPORTED;
+        }
+    }
 
     if (!pStandardAllocation->pResourcePrivateDriverData || !pStandardAllocation->pAllocationPrivateDriverData)
     {
@@ -1212,7 +1308,9 @@ NTSTATUS VioGpuAllocation::GetStandardAllocationDriverData(DXGKARG_GETSTANDARDAL
         // namespaces KMD-minted cookies.
         static volatile LONG64 s_StdAllocCookieCounter = 0;
         ((VIOGPU_CREATE_ALLOCATION_EXCHANGE_EX *)allocationExchange)->LookupCookie =
-            (1ULL << 63) | (ULONGLONG)InterlockedIncrement64(&s_StdAllocCookieCounter);
+            (1ULL << 63) | ((ULONGLONG)pStandardAllocation->StandardAllocationType << 56) |
+            ((ULONGLONG)(gdi ? gdiSurface->Type : 0) << 52) |
+            ((ULONGLONG)InterlockedIncrement64(&s_StdAllocCookieCounter) & ((1ULL << 52) - 1));
     }
 
     // TODO: make this work with blob
@@ -1234,6 +1332,22 @@ NTSTATUS VioGpuAllocation::GetStandardAllocationDriverData(DXGKARG_GETSTANDARDAL
 
     switch (pStandardAllocation->StandardAllocationType)
     {
+        case D3DKMDT_STANDARDALLOCATION_GDISURFACE:
+            {
+                auto *surface = pStandardAllocation->pCreateGdiSurfaceData;
+                const bool alpha = surface->Format == D3DDDIFMT_A8;
+                surface->Pitch = alpha ? ((surface->Width + 3) & ~3u) : surface->Width * 4;
+                auto &options = allocationExchange->Options3D;
+                options.width = surface->Width;
+                options.height = surface->Height;
+                options.format = alpha ? VIRTIO_GPU_FORMAT_A8_UNORM : ColorFormat(surface->Format);
+                options.bind = VIRGL_BIND_RENDER_TARGET | VIRGL_BIND_SAMPLER_VIEW;
+                options.flags = surface->Type == D3DKMDT_GDISURFACE_STAGING_CPUVISIBLE
+                    ? VIRGL_RESOURCE_FLAG_MAP_COHERENT : 0;
+                allocationExchange->Size = (ULONGLONG)surface->Pitch * surface->Height;
+                return STATUS_SUCCESS;
+            }
+
         case D3DKMDT_STANDARDALLOCATION_SHAREDPRIMARYSURFACE:
             {
                 D3DKMDT_SHAREDPRIMARYSURFACEDATA *surfaceData = pStandardAllocation->pCreateSharedPrimarySurfaceData;
@@ -1400,6 +1514,26 @@ NTSTATUS VioGpuAllocation::DxgkCreateAllocation(VioGpuAdapter *adapter, DXGKARG_
     }
 
     allocation->m_AliasSource = aliasSource;
+    if (g_VioGpuSyncTiming && allocation->m_Id)
+    {
+        static volatile LONG s_ProvenanceId = 0;
+        auto &trace = allocation->m_BltProvenance;
+        trace.AllocationId = (ULONG)InterlockedIncrement(&s_ProvenanceId);
+        trace.ResourceId = allocation->m_Id;
+        trace.ResourceType = resourceExchange->Type;
+        trace.CreatePid = HandleToULong(PsGetCurrentProcessId());
+        trace.CreateQpc = KeQueryPerformanceCounter(NULL).QuadPart;
+        if (resourceExchange->Type == VIOGPU_RESOURCE_TYPE_3D)
+        {
+            trace.Width = resourceExchange->Options3D.width;
+            trace.Height = resourceExchange->Options3D.height;
+        }
+        else if (resourceExchange->Type == VIOGPU_RESOURCE_TYPE_SHARED)
+        {
+            trace.Width = resourceExchange->OptionsShared.width;
+            trace.Height = resourceExchange->OptionsShared.height;
+        }
+    }
     allocationInfo->hAllocation = allocation->ToHandle();
     // The lookup cookie rides after the exchange when the authoring side wrote
     // one; its presence is signalled by the private-data size.  Recording it
@@ -1410,6 +1544,13 @@ NTSTATUS VioGpuAllocation::DxgkCreateAllocation(VioGpuAdapter *adapter, DXGKARG_
         if (privateDataSize >= sizeof(VIOGPU_CREATE_ALLOCATION_EXCHANGE_EX))
         {
             cookie = ((VIOGPU_CREATE_ALLOCATION_EXCHANGE_EX *)resourceExchange)->LookupCookie;
+            if (resourceExchange->Type == VIOGPU_RESOURCE_TYPE_3D && (cookie >> 63))
+            {
+                allocation->m_StandardAllocationType = (ULONG)((cookie >> 56) & 0x7f);
+                if (allocation->m_StandardAllocationType == D3DKMDT_STANDARDALLOCATION_GDISURFACE)
+                    allocation->m_GdiSurfaceType = (ULONG)((cookie >> 52) & 0xf);
+                allocation->m_BltProvenance.StandardType = allocation->m_StandardAllocationType;
+            }
         }
         // Shared/presentable textures are UMD-authored and carry no trailing
         // cookie, but (create_ctx_id, blob_id) is already unique among live
@@ -1480,6 +1621,8 @@ NTSTATUS VioGpuAllocation::DxgkCreateAllocation(VioGpuAdapter *adapter, DXGKARG_
             allocationInfo->PreferredSegment.SegmentId0 = 1;
             allocationInfo->PreferredSegment.Direction0 = 0;
             allocationInfo->Flags.CpuVisible = TRUE;
+            if (allocation->m_StandardAllocationType == D3DKMDT_STANDARDALLOCATION_GDISURFACE)
+                allocationInfo->Flags.CpuVisible = allocation->m_GdiSurfaceType == D3DKMDT_GDISURFACE_STAGING_CPUVISIBLE;
             // Coherent 3D resources (the win32k staging and shadow surfaces
             // behind redirected blt-model presents, see
             // GetStandardAllocationDriverData) are read and written by the

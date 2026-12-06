@@ -160,6 +160,21 @@ typedef struct _VIOGPU_ADAPTERINFO
 #define VIOGPU_RING_FENCE            0x403
 #define VIOGPU_SYNC_TIMING           0x404
 #define VIOGPU_SYNC_RING_SAMPLE      0x405
+#define VIOGPU_DIRECT_FENCE_PROBE    0x406
+#define VIOGPU_VENUS_RING_WAKE      0x407
+#define VIOGPU_VENUS_QUEUE_EVENT    0x408
+#define VIOGPU_VENUS_QUEUE_STATUS   0x409
+#define VIOGPU_VENUS_QUEUE_MARKER   0x40A
+#define VIOGPU_VENUS_QUEUE_EVENT_PAIR 0x40B
+#define VIOGPU_CONTEXT_GATE_PROBE    0x40C
+#define VIOGPU_BLT_COPY_NODE         0x40D
+#define VIOGPU_SYNC_BLT_SAMPLE       0x40E
+#define VIOGPU_DWM_OBSERVE           0x40F
+#define VIOGPU_DWM_OBSERVE_STATS     0x410
+#define VIOGPU_DWM_OBSERVE_ID        0x411
+#define VIOGPU_BLT_PROVENANCE        0x412
+#define VIOGPU_BLT_STAGING_IMMEDIATE 0x413
+#define VIOGPU_CDD_ROUTE             0x414
 
 // vgpu: VIOGPU_FB_PRESENT copies a finished frame (B8G8R8A8/X8, CPU memory of
 // the calling process) into the KMD's 2D framebuffer resource and scans that
@@ -345,6 +360,63 @@ typedef struct _VIOGPU_RING_FENCE_REQ
     UCHAR Command[VIOGPU_RING_FENCE_PAYLOAD_SIZE];
 } VIOGPU_RING_FENCE_REQ;
 
+typedef struct _VIOGPU_QUEUE_EVENT_REQ
+{
+    VIOGPU_UM_HANDLE EventUM;
+    ULONGLONG Retired;
+    ULONG RingIdx;
+    ULONG Failed;
+} VIOGPU_QUEUE_EVENT_REQ;
+
+typedef struct _VIOGPU_QUEUE_EVENT_PAIR_REQ
+{
+    VIOGPU_QUEUE_EVENT_REQ Event;
+    VIOGPU_UM_HANDLE GuardEventUM;
+} VIOGPU_QUEUE_EVENT_PAIR_REQ;
+
+typedef struct _VIOGPU_QUEUE_MARKER_REQ
+{
+    ULONGLONG Sequence; // Zero requests a waiter wake without advancing the retirement serial.
+    ULONG RingIdx;
+    ULONG CommandSize;
+    UCHAR Command[VIOGPU_RING_FENCE_PAYLOAD_SIZE];
+} VIOGPU_QUEUE_MARKER_REQ;
+
+#define VIOGPU_DIRECT_FENCE_PROBE_VALUE 0x5146524E00000001ull
+typedef struct _VIOGPU_CONTEXT_GATE_PROBE_REQ
+{
+    ULONGLONG Parked;
+    ULONGLONG Admitted;
+    ULONGLONG SameContextBlocked;
+    ULONGLONG WindowRejected;
+    ULONGLONG BodyRejected;
+    ULONGLONG KicksSubmitted;
+    ULONGLONG KicksDispatched;
+} VIOGPU_CONTEXT_GATE_PROBE_REQ;
+
+typedef struct _VIOGPU_DIRECT_FENCE_PROBE_REQ
+{
+    ULONGLONG MarkersRetired;
+    ULONGLONG PagingSignals;
+    ULONGLONG PagingWrites;
+    ULONGLONG AdmittedBehindMarker;
+    ULONGLONG BlockedBehindMarker;
+    ULONGLONG Flags;
+    ULONGLONG CpuRingWakes;
+    ULONG MarkerNode;
+    ULONG Reserved;
+    ULONGLONG DedicatedNodeRetirements;
+} VIOGPU_DIRECT_FENCE_PROBE_REQ;
+
+#define VIOGPU_DIRECT_FENCE_CPU_WAKE 0x1
+#define VIOGPU_DIRECT_FENCE_MARKER_NODE 0x2
+#define VIOGPU_VENUS_NOTIFY_RING_OPCODE 190
+typedef struct _VIOGPU_VENUS_RING_WAKE_REQ
+{
+    ULONGLONG RingId;
+    ULONG Sequence;
+} VIOGPU_VENUS_RING_WAKE_REQ;
+
 typedef struct _VIOGPU_SYNC_TIMING_REQ
 {
     ULONGLONG QpcFrequency;
@@ -375,6 +447,141 @@ typedef struct _VIOGPU_SYNC_RING_SAMPLE_REQ
     ULONGLONG PublishToReply;
     ULONGLONG LastIrqToReply;
 } VIOGPU_SYNC_RING_SAMPLE_REQ;
+
+#define VIOGPU_SYNC_BLT_SAMPLE_COUNT 128
+#define VIOGPU_SYNC_BLT_READER_IDLE 0x1
+#define VIOGPU_SYNC_BLT_FRAME_DEADLINE 0x2
+#define VIOGPU_SYNC_BLT_COPY_DEADLINE 0x4
+#define VIOGPU_SYNC_BLT_FLUSH 0x8
+#define VIOGPU_SYNC_BLT_STAGING_IMMEDIATE 0x10
+#define VIOGPU_DWM_OBSERVE_SRV     0x01
+#define VIOGPU_DWM_OBSERVE_DISPATCH 0x02
+#define VIOGPU_DWM_OBSERVE_COPY     0x04
+#define VIOGPU_DWM_OBSERVE_RESOLVE  0x08
+#define VIOGPU_DWM_OBSERVE_STRETCH  0x10
+#define VIOGPU_DWM_OBSERVE_MASK     0x1f
+#define VIOGPU_DWM_OBSERVE_BATCH    11
+
+typedef struct _VIOGPU_DWM_READ_SURFACE
+{
+    D3DKMT_HANDLE Allocation;
+    ULONG ResourceId;
+} VIOGPU_DWM_READ_SURFACE;
+
+typedef struct _VIOGPU_DWM_OBSERVE_REQ
+{
+    ULONG Frame;
+    ULONG Paths;
+    ULONG Count;
+    VIOGPU_DWM_READ_SURFACE Surfaces[VIOGPU_DWM_OBSERVE_BATCH];
+} VIOGPU_DWM_OBSERVE_REQ;
+
+typedef struct _VIOGPU_DWM_OBSERVE_STATS_REQ
+{
+    ULONGLONG Batches;
+    ULONGLONG Reads;
+    ULONGLONG Rejected;
+    ULONGLONG OutsideFrame;
+    ULONGLONG Exact;
+    ULONGLONG SameResource;
+    ULONGLONG NotOpen;
+    ULONGLONG HandleMismatch;
+    ULONGLONG Ambiguous;
+} VIOGPU_DWM_OBSERVE_STATS_REQ;
+
+#define VIOGPU_DWM_OBSERVE_ID_COUNT 512
+typedef struct _VIOGPU_DWM_OBSERVE_ID_REQ
+{
+    ULONG Index;
+    ULONG ResourceId;
+    ULONG Paths;
+    ULONG LastFrame;
+    ULONGLONG Exact;
+    ULONGLONG SameResource;
+    ULONGLONG NotOpen;
+    ULONGLONG HandleMismatch;
+    ULONGLONG Ambiguous;
+} VIOGPU_DWM_OBSERVE_ID_REQ;
+
+#define VIOGPU_BLT_PROVENANCE_COUNT 1024
+#define VIOGPU_BLT_PROVENANCE_DST       0x01
+#define VIOGPU_BLT_PROVENANCE_DWM_READ  0x02
+typedef struct _VIOGPU_BLT_PROVENANCE_REQ
+{
+    ULONG Index;
+    ULONG AllocationId;
+    ULONG ResourceId;
+    ULONG ResourceType;
+    ULONG StandardType;
+    ULONG Roles;
+    ULONG CreatePid;
+    ULONG FirstOpenPid;
+    ULONG LastOpenPid;
+    ULONG DwmOpenPid;
+    ULONG OpenCount;
+    ULONG BackingPages;
+    ULONG Width;
+    ULONG Height;
+    ULONGLONG BackingTag;
+    ULONGLONG CreateQpc;
+    ULONGLONG BackingQpc;
+    ULONGLONG BackingEndQpc;
+    ULONGLONG DestroyQpc;
+} VIOGPU_BLT_PROVENANCE_REQ;
+
+#define VIOGPU_CDD_ROUTE_COUNT 768
+#define VIOGPU_CDD_TEXTURE_SHIFT 3
+#define VIOGPU_CDD_ROUTE_REQUEST 1
+#define VIOGPU_CDD_ROUTE_PRESENT 2
+#define VIOGPU_CDD_ROUTE_COMPLETE 3
+typedef struct _VIOGPU_CDD_ROUTE_REQ
+{
+    ULONG Index;
+    ULONG Kind;
+    ULONG ProcessId;
+    ULONG OwnerPid;
+    ULONG StandardType;
+    ULONG SurfaceType;
+    ULONG Format;
+    ULONG Width;
+    ULONG Height;
+    ULONG Pitch;
+    ULONG Status;
+    ULONG PresentFlags;
+    ULONG ResourceId;
+    ULONG HasDestination;
+    ULONG Blob;
+    ULONG Coherent;
+    ULONG SourceStandardType;
+    ULONG SourceSurfaceType;
+    ULONG SourceResourceId;
+    ULONG SourceFlags;
+    ULONGLONG Qpc;
+    ULONGLONG PresentQpc;
+} VIOGPU_CDD_ROUTE_REQ;
+
+typedef struct _VIOGPU_SYNC_BLT_SAMPLE_REQ
+{
+    ULONG Index;
+    ULONG Node;
+    ULONG Fence;
+    ULONG Parked;
+    ULONGLONG BuildQpc;
+    ULONGLONG SubmitQpc;
+    ULONGLONG DeferQpc;
+    ULONGLONG CopyStartQpc;
+    ULONGLONG CopyEndQpc;
+    ULONGLONG CompleteQpc;
+    ULONG ReaderAtDefer;
+    ULONG ReaderAtCopy;
+    ULONG ReaderDoneAtCopy;
+    ULONG ReleaseFlags;
+    ULONG ReaderAckFrame;
+    ULONGLONG ReaderAckQpc;
+    ULONG DstResourceId;
+    ULONG ObservedFrame;
+    ULONG ObservedPaths;
+} VIOGPU_SYNC_BLT_SAMPLE_REQ;
 #pragma pack()
 
 #pragma pack(1)
@@ -440,9 +647,21 @@ typedef struct _VIOGPU_ESCAPE
         VIOGPU_PRESENT_FENCE_REQ PresentFence;
 
         VIOGPU_GATE_ARM_REQ GateArm;
+        VIOGPU_DWM_OBSERVE_REQ DwmObserve;
+        VIOGPU_DWM_OBSERVE_STATS_REQ DwmObserveStats;
+        VIOGPU_DWM_OBSERVE_ID_REQ DwmObserveId;
+        VIOGPU_BLT_PROVENANCE_REQ BltProvenance;
+        VIOGPU_CDD_ROUTE_REQ CddRoute;
         VIOGPU_RING_FENCE_REQ RingFence;
+        VIOGPU_QUEUE_EVENT_REQ QueueEvent;
+        VIOGPU_QUEUE_EVENT_PAIR_REQ QueueEventPair;
+        VIOGPU_QUEUE_MARKER_REQ QueueMarker;
+        VIOGPU_DIRECT_FENCE_PROBE_REQ DirectFenceProbe;
+        VIOGPU_CONTEXT_GATE_PROBE_REQ ContextGateProbe;
+        VIOGPU_VENUS_RING_WAKE_REQ VenusRingWake;
         VIOGPU_SYNC_TIMING_REQ SyncTiming;
         VIOGPU_SYNC_RING_SAMPLE_REQ SyncRingSample;
+        VIOGPU_SYNC_BLT_SAMPLE_REQ SyncBltSample;
 
         VIOGPU_FB_PRESENT_REQ FbPresent;
 
@@ -666,6 +885,7 @@ struct _VIOGPU_BLIT_PRESENT
                                           // source to its destination allocation (body:
                                           // VIOGPU_BLT_CPU_COPY_CMD); the KMD may hold it until
                                           // DWM's next frame boundary; never reaches virtio
+#define VIOGPU_CMD_RING_FENCE        0xD
 
 #define VIOGPU_BLT_CPU_COPY_MAX_RECTS 32
 typedef struct _VIOGPU_BLT_CPU_COPY_CMD
@@ -697,6 +917,7 @@ typedef struct _VIOGPU_DMA_PRIVATE
 // #define VIOGPU_EXECBUF_FENCE_FD_IN  0x01
 // #define VIOGPU_EXECBUF_FENCE_FD_OUT 0x02
 #define VIOGPU_EXECBUF_RING_IDX     0x04
+#define VIOGPU_EXECBUF_GATE_PROBE   0x80000000u
 #define VIOGPU_EXECBUF_VIRGL        0x08
 // #define VIOGPU_EXECBUF_FLAGS        (VIOGPU_EXECBUF_FENCE_FD_IN | VIOGPU_EXECBUF_FENCE_FD_OUT | VIOGPU_EXECBUF_RING_IDX)
 

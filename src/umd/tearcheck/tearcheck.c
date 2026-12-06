@@ -8,6 +8,7 @@
  * Usage: tearcheck [seconds [shader_loops [sync_interval [buffers [blt]]]]]   (default 20 400 0 3 0)
  * blt=1: legacy blt-model swap chain (DXGI_SWAP_EFFECT_DISCARD, 1 buffer) instead of flip-discard.
  * A 6th argument fs: 0 window, 1 borderless fullscreen window, 2 exclusive fullscreen.
+ * An optional Hz argument after fs enables fixed-frame pacing. An optional DLL path selects DXVK.
  * Build: build/build_tests.sh.
  * SPDX-License-Identifier: MIT
  */
@@ -20,6 +21,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "paced_frames.h"
 
 static const char *shader_src =
     "cbuffer C : register(b0) { float4 col; uint loops; uint3 pad; };\n"
@@ -36,6 +38,7 @@ typedef HRESULT(WINAPI *PFN_D3DCompile)(LPCVOID, SIZE_T, LPCSTR, const D3D_SHADE
 static HWND g_hwnd;
 static volatile LONG g_stop, g_frames_shown;
 static LONG g_captures, g_mixed, g_red, g_blue, g_other;
+static LONG g_capture_target;
 
 static LRESULT CALLBACK
 wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
@@ -96,7 +99,7 @@ capture_thread(void *arg)
         g_other += other > n / 2;
         if (red > n / 33 && blue > n / 33) {
             g_mixed++;
-            if (saved < 5) {
+            if (!g_capture_target && saved < 5) {
                 char name[32];
                 snprintf(name, sizeof(name), "tearcheck-%d.bmp", ++saved);
                 save_bmp(name, &bi, bits, w * h * 4);
@@ -106,7 +109,10 @@ capture_thread(void *arg)
         } else {
             g_blue++;
         }
-        Sleep(10);
+        if (g_capture_target && g_captures - g_other >= g_capture_target)
+            InterlockedExchange(&g_stop, 1);
+        else
+            Sleep(10);
     }
     DeleteObject(bmp);
     DeleteDC(mem);
@@ -123,6 +129,27 @@ main(int argc, char **argv)
     UINT buffers = argc > 4 ? (UINT)atoi(argv[4]) : 3;
     int blt = argc > 5 ? atoi(argv[5]) : 0;
     int fs = argc > 6 ? atoi(argv[6]) : 0;
+    const int target_hz = argc > 7 ? atoi(argv[7]) : 0;
+    char target[12];
+    const DWORD target_len = GetEnvironmentVariableA("VGPU_TEARCHECK_COUNTS_ONLY", target, sizeof(target));
+    if (target_len && target_len < sizeof(target)) {
+        char *last;
+        const long count = strtol(target, &last, 10);
+        if (!*last && count >= 100 && count <= 100000)
+            g_capture_target = count;
+    }
+    unsigned flushes_per_frame = 0;
+    char flushes[8];
+    const DWORD flush_len = GetEnvironmentVariableA("VGPU_TEARCHECK_FLUSHES", flushes, sizeof(flushes));
+    if (flush_len) {
+        char suffix;
+        if (flush_len >= sizeof(flushes) || sscanf(flushes, "%u%c", &flushes_per_frame, &suffix) != 1 ||
+            flushes_per_frame > 100) {
+            puts("[FAIL] VGPU_TEARCHECK_FLUSHES must be between 0 and 100");
+            return 1;
+        }
+        printf("Extra flushes per frame: %u\n", flushes_per_frame);
+    }
     SetProcessDPIAware();
 
     WNDCLASSA wc = { 0 };
@@ -134,18 +161,34 @@ main(int argc, char **argv)
     if (fs)
         g_hwnd = CreateWindowA("tearcheck", "tearcheck (D3D11)", WS_POPUP | WS_VISIBLE, 0, 0, GetSystemMetrics(SM_CXSCREEN),
                                GetSystemMetrics(SM_CYSCREEN), NULL, NULL, wc.hInstance, NULL);
-    else
-        g_hwnd = CreateWindowA("tearcheck", "tearcheck (D3D11)", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 100, 100, 1600, 900,
+    else {
+        const RECT rect = tearcheck_window_rect();
+        g_hwnd = CreateWindowA("tearcheck", "tearcheck (D3D11)", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                               rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top,
                                NULL, NULL, wc.hInstance, NULL);
+    }
     SetForegroundWindow(g_hwnd);
 
     ID3D11Device *dev;
     ID3D11DeviceContext *ctx;
-    if (FAILED(D3D11CreateDevice(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, 0, NULL, 0, D3D11_SDK_VERSION, &dev, NULL,
-                                 &ctx))) {
+    typedef HRESULT (WINAPI *CreateDeviceFn)(IDXGIAdapter *, D3D_DRIVER_TYPE, HMODULE, UINT,
+        const D3D_FEATURE_LEVEL *, UINT, UINT, ID3D11Device **, D3D_FEATURE_LEVEL *, ID3D11DeviceContext **);
+    CreateDeviceFn create_device = D3D11CreateDevice;
+    HMODULE dxvk = NULL;
+    const char *dxvk_path = argc > 8 ? argv[8] : NULL;
+    if (dxvk_path) {
+        dxvk = LoadLibraryExA(dxvk_path, NULL, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+        if (!paced_show_module(dxvk, "DXVK D3D11"))
+            return 1;
+        create_device = (CreateDeviceFn)(void *)GetProcAddress(dxvk, "D3D11CreateDevice");
+    }
+    if (!create_device || FAILED(create_device(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, 0, NULL, 0,
+                                               D3D11_SDK_VERSION, &dev, NULL, &ctx))) {
         printf("[FAIL] D3D11CreateDevice\n");
         return 1;
     }
+    if (target_hz && !paced_show_venus())
+        return 1;
     IDXGIDevice *xdev;
     IDXGIAdapter *ad;
     IDXGIFactory2 *fac;
@@ -153,6 +196,17 @@ main(int argc, char **argv)
     IDXGIDevice_GetAdapter(xdev, &ad);
     IDXGIAdapter_GetParent(ad, &IID_IDXGIFactory2, (void **)&fac);
     DXGI_SWAP_CHAIN_DESC1 sd = { 0 };
+    char size[32];
+    DWORD size_len = GetEnvironmentVariableA("VGPU_TEARCHECK_BUFFER_SIZE", size, sizeof(size));
+    if (size_len) {
+        char suffix;
+        if (size_len >= sizeof(size) || sscanf(size, "%ux%u%c", &sd.Width, &sd.Height, &suffix) != 2 ||
+            !sd.Width || !sd.Height || sd.Width > 16384 || sd.Height > 16384) {
+            puts("[FAIL] VGPU_TEARCHECK_BUFFER_SIZE must be WIDTHxHEIGHT");
+            return 1;
+        }
+        printf("back buffer %ux%u\n", sd.Width, sd.Height);
+    }
     sd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
     sd.SampleDesc.Count = 1;
     sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
@@ -194,14 +248,75 @@ main(int argc, char **argv)
     ID3D11Buffer *cb;
     ID3D11Device_CreateBuffer(dev, &bd, NULL, &cb);
 
-    HANDLE cap = CreateThread(NULL, 0, capture_thread, NULL, 0, NULL);
+    char idle_shared[2];
+    const BOOL keep_idle_shared = GetEnvironmentVariableA("VGPU_TEARCHECK_IDLE_SHARED", idle_shared,
+                                                           sizeof(idle_shared)) == 1 && idle_shared[0] == '1';
+    ID3D11Texture2D *idle_texture = NULL;
+    if (keep_idle_shared) {
+        const D3D11_TEXTURE2D_DESC idle = {
+            .Width = 32,
+            .Height = 32,
+            .MipLevels = 1,
+            .ArraySize = 1,
+            .Format = DXGI_FORMAT_B8G8R8A8_UNORM,
+            .SampleDesc.Count = 1,
+            .Usage = D3D11_USAGE_DEFAULT,
+            .BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE,
+            .MiscFlags = D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX,
+        };
+        HRESULT hr = ID3D11Device_CreateTexture2D(dev, &idle, NULL, &idle_texture);
+        if (FAILED(hr)) {
+            printf("[FAIL] idle shared texture 0x%08lx\n", (unsigned long)hr);
+            return 1;
+        }
+        puts("Idle shared keyed texture created");
+    }
+    ID3D11RenderTargetView *flush_view = NULL;
+    if (flushes_per_frame) {
+        const D3D11_TEXTURE2D_DESC scratch = {
+            .Width = 32,
+            .Height = 32,
+            .MipLevels = 1,
+            .ArraySize = 1,
+            .Format = DXGI_FORMAT_R8G8B8A8_UNORM,
+            .SampleDesc.Count = 1,
+            .Usage = D3D11_USAGE_DEFAULT,
+            .BindFlags = D3D11_BIND_RENDER_TARGET,
+        };
+        ID3D11Texture2D *texture = NULL;
+        HRESULT hr = ID3D11Device_CreateTexture2D(dev, &scratch, NULL, &texture);
+        if (SUCCEEDED(hr)) {
+            hr = ID3D11Device_CreateRenderTargetView(dev, (ID3D11Resource *)texture, NULL, &flush_view);
+            ID3D11Texture2D_Release(texture);
+        }
+        if (FAILED(hr)) {
+            printf("[FAIL] flush render target 0x%08lx\n", (unsigned long)hr);
+            return 1;
+        }
+    }
+
+    struct paced_frames paced = { .capture_mode = g_capture_target != 0 };
+    if (!paced_frames_init(&paced, seconds, target_hz))
+        return 1;
+    char no_capture[2];
+    const BOOL skip_capture =
+        GetEnvironmentVariableA("VGPU_TEARCHECK_NO_CAPTURE", no_capture, sizeof(no_capture)) == 1 &&
+        no_capture[0] == '1';
+    HANDLE cap = !skip_capture && (!paced.hz || paced.capture_mode)
+        ? CreateThread(NULL, 0, capture_thread, NULL, 0, NULL) : NULL;
     const ULONGLONG start = GetTickCount64(), end = start + (ULONGLONG)seconds * 1000;
     UINT frame = 0;
     MSG msg;
-    while (GetTickCount64() < end) {
+    while (!g_stop && (paced.hz ? frame < paced.target + paced.warmup : GetTickCount64() < end)) {
+        const LONGLONG frame_start = paced.hz ? paced_ticks() : 0;
         while (PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE)) {
             TranslateMessage(&msg);
             DispatchMessageA(&msg);
+        }
+        for (unsigned i = 0; !keep_idle_shared && i < flushes_per_frame; ++i) {
+            const float clear[] = { (float)((frame + i) & 1), 0.0f, 0.0f, 1.0f };
+            ID3D11DeviceContext_ClearRenderTargetView(ctx, flush_view, clear);
+            ID3D11DeviceContext_Flush(ctx);
         }
         /* adapter restarts (driver updates) remove the device; stop cleanly */
         ID3D11Texture2D *bb = NULL;
@@ -228,27 +343,74 @@ main(int argc, char **argv)
         ID3D11DeviceContext_VSSetShader(ctx, vs, NULL, 0);
         ID3D11DeviceContext_PSSetShader(ctx, ps, NULL, 0);
         ID3D11DeviceContext_PSSetConstantBuffers(ctx, 0, 1, &cb);
+        if (keep_idle_shared && flush_view) {
+            const D3D11_VIEWPORT scratch_viewport = { 0, 0, 32, 32, 0, 1 };
+            ID3D11DeviceContext_OMSetRenderTargets(ctx, 1, &flush_view, NULL);
+            ID3D11DeviceContext_RSSetViewports(ctx, 1, &scratch_viewport);
+            for (unsigned i = 0; i < flushes_per_frame; ++i) {
+                ID3D11DeviceContext_Draw(ctx, 3, 0);
+                ID3D11DeviceContext_Flush(ctx);
+            }
+            ID3D11DeviceContext_OMSetRenderTargets(ctx, 1, &rtv, NULL);
+            ID3D11DeviceContext_RSSetViewports(ctx, 1, &vp);
+        }
         ID3D11DeviceContext_Draw(ctx, 3, 0);
         ID3D11RenderTargetView_Release(rtv);
         ID3D11Texture2D_Release(bb);
         hr = IDXGISwapChain1_Present(sc, interval, 0);
-        if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
+        if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET ||
+            (paced.hz && hr != S_OK)) {
             printf("device lost at present: 0x%08lx (removed reason 0x%08lx)\n", (unsigned long)hr,
                    (unsigned long)ID3D11Device_GetDeviceRemovedReason(dev));
             break;
         }
-        frame++;
+        if (!paced_frames_step(&paced, ++frame, frame_start)) {
+            puts("[FAIL] frame pacing timer");
+            break;
+        }
     }
+    if (paced.capture_mode && g_stop)
+        paced.target = paced.count;
+    const int paced_ok = paced_frames_finish(&paced);
     if (fs == 2)
         IDXGISwapChain1_SetFullscreenState(sc, FALSE, NULL);
     InterlockedExchange(&g_stop, 1);
-    WaitForSingleObject(cap, INFINITE);
+    if (cap) {
+        WaitForSingleObject(cap, INFINITE);
+        CloseHandle(cap);
+    }
     double secs = (GetTickCount64() - start) / 1000.0;
     printf("frames %u (%.1f fps, %u shader loops, interval %u, %u buffers, %s)\n", frame, frame / secs, loops, interval,
            buffers, blt ? "blt model" : "flip model");
     printf("fs %d\n", fs);
-    printf("captures %ld: red %ld, blue %ld, mixed %ld, mostly-other %ld\n", g_captures, g_red, g_blue, g_mixed,
-           g_other);
-    printf("[%s] mixed-frame captures: %ld of %ld\n", g_mixed ? "FAIL" : "PASS", g_mixed, g_captures);
-    return g_mixed ? 2 : 0;
+    if (cap) {
+        printf("captures %ld: red %ld, blue %ld, mixed %ld, mostly-other %ld\n", g_captures, g_red, g_blue,
+               g_mixed, g_other);
+        printf("[%s] mixed-frame captures: %ld of %ld\n", g_mixed ? "FAIL" : "PASS", g_mixed, g_captures);
+    }
+    if (paced.hz && FAILED(ID3D11Device_GetDeviceRemovedReason(dev))) {
+        puts("[FAIL] D3D11 device was removed");
+        return 1;
+    }
+    ID3D11DeviceContext_ClearState(ctx);
+    ID3D11DeviceContext_Flush(ctx);
+    if (flush_view)
+        ID3D11RenderTargetView_Release(flush_view);
+    if (idle_texture)
+        ID3D11Texture2D_Release(idle_texture);
+    ID3D11Buffer_Release(cb);
+    ID3D11VertexShader_Release(vs);
+    ID3D11PixelShader_Release(ps);
+    ID3D10Blob_Release(vsb);
+    ID3D10Blob_Release(psb);
+    IDXGISwapChain1_Release(sc);
+    IDXGIFactory2_Release(fac);
+    IDXGIAdapter_Release(ad);
+    IDXGIDevice_Release(xdev);
+    ID3D11DeviceContext_Release(ctx);
+    ID3D11Device_Release(dev);
+    FreeLibrary(dc);
+    if (dxvk)
+        FreeLibrary(dxvk);
+    return !paced_ok ? 1 : g_mixed ? 2 : 0;
 }

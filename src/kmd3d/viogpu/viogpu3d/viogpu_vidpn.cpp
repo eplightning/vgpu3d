@@ -1191,9 +1191,8 @@ VOID VioGpuVidPN::BuildVideoSignalInfo(D3DKMDT_VIDEO_SIGNAL_INFO *pVideoSignalIn
     pVideoSignalInfo->TotalSize.cy = pModeInfo->VisScreenHeight;
     pVideoSignalInfo->ActiveSize = pVideoSignalInfo->TotalSize;
 
-    // Every mode runs at the host display's refresh rate (from the EDID's
-    // preferred timing; 60 Hz when the host gave none). The raster has no
-    // blanking, so the line and pixel rates follow from the visible size.
+    // The raster has no blanking, so the line and pixel rates follow from
+    // the visible size.
     D3DDDI_RATIONAL rate = GetActiveRefreshRate();
     pVideoSignalInfo->VSyncFreq = rate;
     pVideoSignalInfo->HSyncFreq.Numerator =
@@ -2921,9 +2920,9 @@ NTSTATUS VioGpuVidPN::GetScanLine(DXGKARG_GETSCANLINE *query)
 
 D3DDDI_RATIONAL VioGpuVidPN::GetActiveRefreshRate() const
 {
-    // Every mode carries the host display's refresh rate, so the active
-    // rate does not depend on which mode is pinned; 60 Hz stands in when
-    // the host EDID gave none.
+    if (g_VioGpuRefreshRateHz != 0)
+        return {g_VioGpuRefreshRateHz, 1};
+
     D3DDDI_RATIONAL rate = m_EdidRefresh;
     if (rate.Numerator == 0 || rate.Denominator == 0)
     {

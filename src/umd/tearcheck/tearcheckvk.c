@@ -5,6 +5,9 @@
  * ~10 ms and counts captures that contain both colours.  The first mixed captures are saved as
  * tearcheckvk-N.bmp.
  * Usage: tearcheckvk [seconds [load_clears [present_mode]]]   (default 20 40 0=IMMEDIATE, 2=FIFO)
+ * Optional textures and Hz arguments after recreate enable paced texture streaming.
+ * Pass zero textures and an explicit Hz to pace a fixed-frame run without streaming.
+ * Streaming runs seconds × Hz frames with 1–16 textures per streaming frame.
  * Build: build/build_tests.sh.
  * SPDX-License-Identifier: MIT
  */
@@ -13,6 +16,8 @@
 #include <vulkan/vulkan.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+#include "paced_frames.h"
 
 static HWND g_hwnd;
 static volatile LONG g_stop;
@@ -119,6 +124,166 @@ barrier(VkCommandBuffer cb, VkImage img, VkImageLayout from, VkImageLayout to)
                          1, &b);
 }
 
+enum { STREAM_SLOTS = 2, STREAM_MAX_TEXTURES = 16, STREAM_TILE = 24 };
+static const VkDeviceSize max_texture_bytes = 1024 * 1024 * 4;
+
+struct stream_texture {
+    VkImage image;
+    VkDeviceMemory memory;
+};
+
+struct texture_stream {
+    VkBuffer staging;
+    VkDeviceMemory staging_memory;
+    struct stream_texture textures[STREAM_SLOTS][STREAM_MAX_TEXTURES];
+    uint32_t count;
+    uint32_t uploads;
+    VkDeviceSize uploaded_bytes;
+};
+
+static uint32_t
+memory_type(const VkPhysicalDeviceMemoryProperties *properties, uint32_t bits, VkMemoryPropertyFlags flags)
+{
+    for (uint32_t i = 0; i < properties->memoryTypeCount; ++i)
+        if ((bits & (1u << i)) && (properties->memoryTypes[i].propertyFlags & flags) == flags)
+            return i;
+    return UINT32_MAX;
+}
+
+static VkResult
+stream_init(VkDevice device, const VkPhysicalDeviceMemoryProperties *properties, struct texture_stream *stream)
+{
+    VkBufferCreateInfo buffer = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
+    buffer.size = stream->count * max_texture_bytes;
+    buffer.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    VkResult result = vkCreateBuffer(device, &buffer, NULL, &stream->staging);
+    if (result != VK_SUCCESS)
+        return result;
+
+    VkMemoryRequirements requirements;
+    vkGetBufferMemoryRequirements(device, stream->staging, &requirements);
+    const uint32_t type = memory_type(properties, requirements.memoryTypeBits,
+                                     VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    if (type == UINT32_MAX)
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    VkMemoryAllocateInfo allocation = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, requirements.size, type };
+    result = vkAllocateMemory(device, &allocation, NULL, &stream->staging_memory);
+    if (result != VK_SUCCESS)
+        return result;
+    result = vkBindBufferMemory(device, stream->staging, stream->staging_memory, 0);
+    if (result != VK_SUCCESS)
+        return result;
+
+    void *mapped = NULL;
+    result = vkMapMemory(device, stream->staging_memory, 0, buffer.size, 0, &mapped);
+    if (result != VK_SUCCESS)
+        return result;
+    for (uint32_t i = 0; i < stream->count; ++i)
+        memset((char *)mapped + i * max_texture_bytes, 40 + 10 * i, (size_t)max_texture_bytes);
+    vkUnmapMemory(device, stream->staging_memory);
+    return VK_SUCCESS;
+}
+
+static VkResult
+stream_upload(VkDevice device, const VkPhysicalDeviceMemoryProperties *properties, struct texture_stream *stream,
+              VkCommandBuffer cb, unsigned slot, uint32_t frame)
+{
+    for (uint32_t i = 0; i < stream->count; ++i) {
+        struct stream_texture *texture = &stream->textures[slot][i];
+        vkDestroyImage(device, texture->image, NULL);
+        vkFreeMemory(device, texture->memory, NULL);
+        *texture = (struct stream_texture){0};
+
+        static const uint32_t widths[] = { 256, 512, 256, 1024 };
+        const uint32_t width = widths[(frame + i) % 4];
+        VkImageCreateInfo image = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
+        image.imageType = VK_IMAGE_TYPE_2D;
+        image.format = VK_FORMAT_B8G8R8A8_UNORM;
+        image.extent = (VkExtent3D){width, width, 1};
+        image.mipLevels = image.arrayLayers = 1;
+        image.samples = VK_SAMPLE_COUNT_1_BIT;
+        image.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+        VkResult result = vkCreateImage(device, &image, NULL, &texture->image);
+        if (result != VK_SUCCESS)
+            return result;
+        VkMemoryRequirements requirements;
+        vkGetImageMemoryRequirements(device, texture->image, &requirements);
+        const uint32_t type = memory_type(properties, requirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        if (type == UINT32_MAX)
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+
+        VkMemoryDedicatedAllocateInfo dedicated = { VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO };
+        dedicated.image = texture->image;
+        VkMemoryAllocateInfo allocation = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &dedicated, requirements.size, type };
+        result = vkAllocateMemory(device, &allocation, NULL, &texture->memory);
+        if (result != VK_SUCCESS)
+            return result;
+        result = vkBindImageMemory(device, texture->image, texture->memory, 0);
+        if (result != VK_SUCCESS)
+            return result;
+
+        barrier(cb, texture->image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        VkBufferImageCopy upload = {
+            .bufferOffset = i * max_texture_bytes,
+            .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+            .imageExtent = { width, width, 1 },
+        };
+        vkCmdCopyBufferToImage(cb, stream->staging, texture->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &upload);
+        barrier(cb, texture->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        ++stream->uploads;
+        stream->uploaded_bytes += (VkDeviceSize)width * width * 4;
+    }
+    return VK_SUCCESS;
+}
+
+static void
+stream_draw(const struct texture_stream *stream, VkCommandBuffer cb, unsigned slot, VkImage target, VkExtent2D extent)
+{
+    if (extent.height < STREAM_TILE)
+        return;
+    for (uint32_t i = 0; i < stream->count && (i + 1) * STREAM_TILE <= extent.width; ++i) {
+        VkImageCopy copy = {
+            .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+            .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+            .dstOffset = { (int32_t)(i * STREAM_TILE), 0, 0 },
+            .extent = { STREAM_TILE, STREAM_TILE, 1 },
+        };
+        vkCmdCopyImage(cb, stream->textures[slot][i].image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                       target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+    }
+}
+
+static LONGLONG
+ticks(void)
+{
+    LARGE_INTEGER value;
+    QueryPerformanceCounter(&value);
+    return value.QuadPart;
+}
+
+static int
+compare_ticks(const void *a, const void *b)
+{
+    const LONGLONG x = *(const LONGLONG *)a, y = *(const LONGLONG *)b;
+    return (x > y) - (x < y);
+}
+
+static void
+print_frame_times(const char *label, LONGLONG *samples, uint32_t count, LONGLONG budget, double us_per_tick)
+{
+    if (!count)
+        return;
+    uint32_t missed = 0;
+    for (uint32_t i = 0; i < count; ++i)
+        missed += samples[i] > budget;
+    qsort(samples, count, sizeof(*samples), compare_ticks);
+    printf("%s: count=%u p50_ms=%.3f p95_ms=%.3f p99_ms=%.3f max_ms=%.3f over_budget=%u\n",
+           label, count, samples[count / 2] * us_per_tick / 1000.0,
+           samples[(count * 95 + 99) / 100 - 1] * us_per_tick / 1000.0,
+           samples[(count * 99 + 99) / 100 - 1] * us_per_tick / 1000.0,
+           samples[count - 1] * us_per_tick / 1000.0, missed);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -128,6 +293,15 @@ main(int argc, char **argv)
     /* recreate the swapchain (oldSwapchain, same window) every N frames, as a resize does */
     int recreate = argc > 4 ? atoi(argv[4]) : 0;
     int recreated = 0;
+    const int texture_count = argc > 5 ? atoi(argv[5]) : 0;
+    const int target_hz = argc > 6 ? atoi(argv[6]) : 120;
+    const int pace_hz = !texture_count && argc > 6 ? target_hz : 0;
+    if (texture_count < 0 || texture_count > STREAM_MAX_TEXTURES ||
+        (texture_count && (seconds < 2 || seconds > 15 || target_hz < 30 || target_hz > 240 || recreate != 0))) {
+        printf("[FAIL] streaming requires 2-15 seconds, 1-16 textures, 30-240 Hz and recreate=0\n");
+        return 1;
+    }
+    struct texture_stream stream = { .count = (uint32_t)texture_count };
     SetProcessDPIAware();
 
     WNDCLASSA wc = { 0 };
@@ -141,7 +315,8 @@ main(int argc, char **argv)
     SetForegroundWindow(g_hwnd);
 
     const char *iext[] = { VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_WIN32_SURFACE_EXTENSION_NAME };
-    VkApplicationInfo ai = { VK_STRUCTURE_TYPE_APPLICATION_INFO, NULL, "tearcheckvk", 1, NULL, 0, VK_API_VERSION_1_1 };
+    const uint32_t api_version = stream.count || pace_hz ? VK_API_VERSION_1_2 : VK_API_VERSION_1_1;
+    VkApplicationInfo ai = { VK_STRUCTURE_TYPE_APPLICATION_INFO, NULL, "tearcheckvk", 1, NULL, 0, api_version };
     VkInstanceCreateInfo ici = { VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, NULL, 0, &ai, 0, NULL, 2, iext };
     VkInstance inst;
     CHECK(vkCreateInstance(&ici, NULL, &inst));
@@ -158,12 +333,27 @@ main(int argc, char **argv)
     VkPhysicalDeviceProperties properties;
     vkGetPhysicalDeviceProperties(pd, &properties);
     printf("Vulkan device: %s\n", properties.deviceName);
+    if (stream.count || pace_hz) {
+        VkPhysicalDeviceDriverProperties driver = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES };
+        VkPhysicalDeviceProperties2 info = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &driver };
+        if (properties.apiVersion < VK_API_VERSION_1_2) {
+            printf("[FAIL] paced operation requires Vulkan 1.2\n");
+            return 1;
+        }
+        vkGetPhysicalDeviceProperties2(pd, &info);
+        if (driver.driverID != VK_DRIVER_ID_MESA_VENUS) {
+            printf("[FAIL] the installed Vulkan driver is not Venus\n");
+            return 1;
+        }
+    }
     float prio = 1.0f;
     VkDeviceQueueCreateInfo qci = { VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, NULL, 0, 0, 1, &prio };
     const char *dext[] = { VK_KHR_SWAPCHAIN_EXTENSION_NAME };
     VkDeviceCreateInfo dci = { VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, NULL, 0, 1, &qci, 0, NULL, 1, dext };
     VkDevice dev;
     CHECK(vkCreateDevice(pd, &dci, NULL, &dev));
+    if (pace_hz && !paced_show_venus())
+        return 1;
     VkQueue q;
     vkGetDeviceQueue(dev, 0, 0, &q);
 
@@ -185,7 +375,7 @@ main(int argc, char **argv)
     CHECK(vkCreateSwapchainKHR(dev, &swi, NULL, &sc));
     uint32_t nimg = 8;
     VkImage imgs[8];
-    vkGetSwapchainImagesKHR(dev, sc, &nimg, imgs);
+    CHECK(vkGetSwapchainImagesKHR(dev, sc, &nimg, imgs));
 
     /* GPU load target: a 4K RGBA16F image cleared `load` times per frame */
     VkImageCreateInfo lci = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
@@ -210,7 +400,9 @@ main(int argc, char **argv)
     VkMemoryAllocateInfo mai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, mr.size, mt };
     VkDeviceMemory loadmem;
     CHECK(vkAllocateMemory(dev, &mai, NULL, &loadmem));
-    vkBindImageMemory(dev, loadimg, loadmem, 0);
+    CHECK(vkBindImageMemory(dev, loadimg, loadmem, 0));
+    if (stream.count)
+        CHECK(stream_init(dev, &mp, &stream));
 
     VkCommandPoolCreateInfo pci = { VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, NULL,
                                     VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, 0 };
@@ -221,23 +413,49 @@ main(int argc, char **argv)
                                         VK_COMMAND_BUFFER_LEVEL_PRIMARY, 2 };
     vkAllocateCommandBuffers(dev, &cai, cbs);
     VkFence fences[2];
-    VkSemaphore acq[2], done[2];
+    VkSemaphore acq[2], done[8];
+    VkSemaphoreCreateInfo sei = { VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
     for (int i = 0; i < 2; i++) {
         VkFenceCreateInfo fci = { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, NULL, VK_FENCE_CREATE_SIGNALED_BIT };
-        vkCreateFence(dev, &fci, NULL, &fences[i]);
-        VkSemaphoreCreateInfo sei = { VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
-        vkCreateSemaphore(dev, &sei, NULL, &acq[i]);
-        vkCreateSemaphore(dev, &sei, NULL, &done[i]);
+        CHECK(vkCreateFence(dev, &fci, NULL, &fences[i]));
+        CHECK(vkCreateSemaphore(dev, &sei, NULL, &acq[i]));
     }
+    const uint32_t done_count = stream.count || pace_hz ? nimg : 2;
+    for (uint32_t i = 0; i < done_count; ++i)
+        CHECK(vkCreateSemaphore(dev, &sei, NULL, &done[i]));
 
-    HANDLE cap = CreateThread(NULL, 0, capture_thread, NULL, 0, NULL);
-    const ULONGLONG start = GetTickCount64(), end = start + (ULONGLONG)seconds * 1000;
-    uint32_t frame = 0, wait_count = 0;
     LARGE_INTEGER frequency;
     QueryPerformanceFrequency(&frequency);
+    const uint32_t target_frames = stream.count ? (uint32_t)(seconds * target_hz) : 0;
+    const LONGLONG budget = stream.count ? frequency.QuadPart / target_hz : 0;
+    const double us_per_tick = 1e6 / frequency.QuadPart;
+    LONGLONG *stream_frames = NULL, *quiet_frames = NULL;
+    uint32_t stream_frame_count = 0, quiet_frame_count = 0;
+    HANDLE pace_timer = NULL;
+    if (stream.count) {
+        stream_frames = calloc(target_frames, sizeof(*stream_frames));
+        quiet_frames = calloc(target_frames, sizeof(*quiet_frames));
+        pace_timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+        if (!pace_timer || !stream_frames || !quiet_frames) {
+            printf("[FAIL] could not initialize streaming timers or frame statistics\n");
+            return 1;
+        }
+        printf("Streaming: frames=%u target_hz=%d textures_per_stream_frame=%u, four frames out of 36\n",
+               target_frames, target_hz, stream.count);
+    }
+
+    struct paced_frames paced = { 0 };
+    if (!paced_frames_init(&paced, seconds, pace_hz))
+        return 1;
+    HANDLE cap = paced.hz ? NULL : CreateThread(NULL, 0, capture_thread, NULL, 0, NULL);
+    const ULONGLONG start = GetTickCount64(), end = start + (ULONGLONG)seconds * 1000;
+    uint32_t frame = 0, wait_count = 0;
     LONGLONG wait_ticks = 0, longest_wait = 0;
     MSG msg;
-    while (GetTickCount64() < end) {
+    while (paced.hz ? frame < paced.target + paced.warmup :
+           stream.count ? frame < target_frames : GetTickCount64() < end) {
+        const LONGLONG frame_start = stream.count || paced.hz ? ticks() : 0;
+        const int stream_this_frame = stream.count && frame % 36 < 4;
         while (PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE)) {
             TranslateMessage(&msg);
             DispatchMessageA(&msg);
@@ -256,7 +474,7 @@ main(int argc, char **argv)
             vkGetSwapchainImagesKHR(dev, sc, &n, imgs);
             recreated++;
         }
-        const int s = frame & 1;
+        const unsigned s = frame & 1;
         /* adapter restarts (driver updates) lose the device; stop cleanly */
         LARGE_INTEGER wait_start, wait_end;
         QueryPerformanceCounter(&wait_start);
@@ -281,7 +499,9 @@ main(int argc, char **argv)
         VkCommandBuffer cb = cbs[s];
         vkResetCommandBuffer(cb, 0);
         VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
-        vkBeginCommandBuffer(cb, &bi);
+        CHECK(vkBeginCommandBuffer(cb, &bi));
+        if (stream_this_frame)
+            CHECK(stream_upload(dev, &mp, &stream, cb, s, frame));
         barrier(cb, loadimg, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
         VkImageSubresourceRange rng = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
         for (int i = 0; i < load; i++) {
@@ -292,26 +512,55 @@ main(int argc, char **argv)
         barrier(cb, imgs[idx], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
         VkClearColorValue cc = { .float32 = { s ? 0.f : 1.f, 0.f, s ? 1.f : 0.f, 1.f } };
         vkCmdClearColorImage(cb, imgs[idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &cc, 1, &rng);
+        if (stream.count) {
+            barrier(cb, imgs[idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+            stream_draw(&stream, cb, s, imgs[idx], swi.imageExtent);
+        }
         barrier(cb, imgs[idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
-        vkEndCommandBuffer(cb);
+        CHECK(vkEndCommandBuffer(cb));
         VkPipelineStageFlags ws = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
-        VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO, NULL, 1, &acq[s], &ws, 1, &cb, 1, &done[s] };
+        VkSemaphore *present_done = &done[stream.count || paced.hz ? idx : (uint32_t)s];
+        VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO, NULL, 1, &acq[s], &ws, 1, &cb, 1, present_done };
         vr = vkQueueSubmit(q, 1, &si, fences[s]);
         if (vr < 0) {
             printf("device lost: submit %d\n", vr);
             break;
         }
-        VkPresentInfoKHR pi = { VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, NULL, 1, &done[s], 1, &sc, &idx };
+        VkPresentInfoKHR pi = { VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, NULL, 1, present_done, 1, &sc, &idx };
         vr = vkQueuePresentKHR(q, &pi);
-        if (vr < 0 && vr != VK_ERROR_OUT_OF_DATE_KHR) {
+        if (vr < 0 && (stream.count || paced.hz || vr != VK_ERROR_OUT_OF_DATE_KHR)) {
             printf("device lost: present %d\n", vr);
             break;
         }
-        frame++;
+        if (stream.count) {
+            const LONGLONG active = ticks() - frame_start;
+            if (stream_this_frame)
+                stream_frames[stream_frame_count++] = active;
+            else
+                quiet_frames[quiet_frame_count++] = active;
+
+            if (active < budget) {
+                LARGE_INTEGER due;
+                due.QuadPart = -(LONGLONG)((budget - active) * us_per_tick * 10.0) - 1;
+                if (!SetWaitableTimer(pace_timer, &due, 0, NULL, NULL, FALSE) ||
+                    WaitForSingleObject(pace_timer, 1000) != WAIT_OBJECT_0) {
+                    printf("[FAIL] frame pacing timer\n");
+                    break;
+                }
+            }
+        }
+        if (!paced_frames_step(&paced, ++frame, frame_start)) {
+            puts("[FAIL] frame pacing timer");
+            break;
+        }
     }
-    vkDeviceWaitIdle(dev);
+    const int paced_ok = paced_frames_finish(&paced);
+    const VkResult idle = vkDeviceWaitIdle(dev);
     InterlockedExchange(&g_stop, 1);
-    WaitForSingleObject(cap, INFINITE);
+    if (cap) {
+        WaitForSingleObject(cap, INFINITE);
+        CloseHandle(cap);
+    }
     double secs = (GetTickCount64() - start) / 1000.0;
     printf("frames %u (%.1f fps, %d load clears, present mode %d, %u images)\n", frame, frame / secs, load, mode, nimg);
     if (wait_count)
@@ -319,8 +568,44 @@ main(int argc, char **argv)
                wait_ticks * 1e6 / frequency.QuadPart / wait_count, longest_wait * 1e6 / frequency.QuadPart);
     if (recreate > 0)
         printf("swapchain recreated %d times\n", recreated);
-    printf("captures %ld: red %ld, blue %ld, mixed %ld, mostly-other %ld\n", g_captures, g_red, g_blue, g_mixed,
-           g_other);
-    printf("[%s] mixed-frame captures: %ld of %ld\n", g_mixed ? "FAIL" : "PASS", g_mixed, g_captures);
-    return g_mixed ? 2 : 0;
+    if (cap) {
+        printf("captures %ld: red %ld, blue %ld, mixed %ld, mostly-other %ld\n", g_captures, g_red, g_blue, g_mixed,
+               g_other);
+        printf("[%s] mixed-frame captures: %ld of %ld\n", g_mixed ? "FAIL" : "PASS", g_mixed, g_captures);
+    }
+    if (stream.count) {
+        printf("Streaming allocations=%u uploaded_mib=%.1f\n", stream.uploads,
+               (double)stream.uploaded_bytes / (1024 * 1024));
+        print_frame_times("Streaming frames", stream_frames, stream_frame_count, budget, us_per_tick);
+        print_frame_times("Quiet frames", quiet_frames, quiet_frame_count, budget, us_per_tick);
+        CloseHandle(pace_timer);
+        free(stream_frames);
+        free(quiet_frames);
+        if (idle != VK_SUCCESS || frame != target_frames || !stream_frame_count || !g_captures) {
+            printf("[FAIL] streaming did not complete the workload (queue status %d)\n", idle);
+            return 1;
+        }
+        for (unsigned slot = 0; slot < STREAM_SLOTS; ++slot) {
+            for (uint32_t i = 0; i < stream.count; ++i) {
+                vkDestroyImage(dev, stream.textures[slot][i].image, NULL);
+                vkFreeMemory(dev, stream.textures[slot][i].memory, NULL);
+            }
+        }
+        vkDestroyBuffer(dev, stream.staging, NULL);
+        vkFreeMemory(dev, stream.staging_memory, NULL);
+    }
+    for (uint32_t i = 0; i < done_count; ++i)
+        vkDestroySemaphore(dev, done[i], NULL);
+    for (uint32_t i = 0; i < 2; ++i) {
+        vkDestroySemaphore(dev, acq[i], NULL);
+        vkDestroyFence(dev, fences[i], NULL);
+    }
+    vkDestroyCommandPool(dev, pool, NULL);
+    vkDestroyImage(dev, loadimg, NULL);
+    vkFreeMemory(dev, loadmem, NULL);
+    vkDestroySwapchainKHR(dev, sc, NULL);
+    vkDestroyDevice(dev, NULL);
+    vkDestroySurfaceKHR(inst, surf, NULL);
+    vkDestroyInstance(inst, NULL);
+    return !paced_ok || (paced.hz && idle != VK_SUCCESS) ? 1 : g_mixed ? 2 : 0;
 }

@@ -25,6 +25,7 @@ VioGpuCommand::VioGpuCommand(VioGpuAdapter *adapter)
     m_KmdAuthored = FALSE;
     m_pendingCallbacks = 0;
     m_notified = 0;
+    m_RingFenceStatus = STATUS_SUCCESS;
     m_pDmaBuffer = NULL;
     m_pCommand = NULL;
     m_pEnd = NULL;
@@ -102,6 +103,8 @@ void VioGpuCommand::PrepareSubmit(const DXGKARG_SUBMITCOMMAND *pSubmitCommand)
     m_FenceId = pSubmitCommand->SubmissionFenceId;
     m_NodeOrdinal = pSubmitCommand->NodeOrdinal;
     m_EngineOrdinal = pSubmitCommand->EngineOrdinal;
+    if (m_BltTiming.BuildQpc)
+        m_BltTiming.SubmitQpc = KeQueryPerformanceCounter(NULL).QuadPart;
     // dxgkrnl still routes some contexts (GDI/system, and any context created
     // without virtual addressing) through this non-virtual DDI, but under
     // GpuMmu the build-time CPU mapping behind m_pDmaBuffer is not guaranteed
@@ -192,6 +195,12 @@ void VioGpuCommand::RecoverMirroredBody(const void *pPrivateData, ULONG privateD
         }
         else
         {
+            if (priv->bodySize >= sizeof(VIOGPU_COMMAND_HDR) &&
+                reinterpret_cast<const VIOGPU_COMMAND_HDR *>(priv->body)->type == VIOGPU_CMD_RING_FENCE)
+            {
+                m_RingFenceStatus = STATUS_INSUFFICIENT_RESOURCES;
+                return;
+            }
             DbgPrint(TRACE_LEVEL_ERROR,
                      ("%s fence_id=%d OOM copying %u-byte mirrored body; completing fence-only\n",
                       __FUNCTION__, m_FenceId, priv->bodySize));
@@ -222,6 +231,8 @@ void VioGpuCommand::PrepareSubmitVirtual(const DXGKARG_SUBMITCOMMANDVIRTUAL *pSu
     m_FenceId = pSubmitCommand->SubmissionFenceId;
     m_NodeOrdinal = pSubmitCommand->NodeOrdinal;
     m_EngineOrdinal = pSubmitCommand->EngineOrdinal;
+    if (m_BltTiming.BuildQpc)
+        m_BltTiming.SubmitQpc = KeQueryPerformanceCounter(NULL).QuadPart;
 
     // DmaBufferVirtualAddress is a GPU virtual address, not a CPU-mappable
     // pointer, so the body rides the private-data mirror.
@@ -289,6 +300,8 @@ void VioGpuCommand::Run()
 
         if (cmdHdr->size > (size_t)(m_pEnd - m_pCommand))
         {
+            if (cmdHdr->type == VIOGPU_CMD_RING_FENCE)
+                m_RingFenceStatus = STATUS_INVALID_PARAMETER;
             DbgPrint(TRACE_LEVEL_ERROR,
                      ("%s fence_id=%d command body size=%u exceeds %Iu bytes left\n",
                       __FUNCTION__, m_FenceId, cmdHdr->size,
@@ -303,6 +316,40 @@ void VioGpuCommand::Run()
 
         switch (cmdHdr->type)
         {
+            case VIOGPU_CMD_RING_FENCE:
+                {
+                    if (!g_VioGpuRingFenceEnabled || !m_pDevice ||
+                        m_pDevice->m_Context.IsEmpty() ||
+                        m_pDevice->m_Context.GetCapset() != VIRTIO_GPU_CAPSET_VENUS ||
+                        m_pCommand != m_pEnd || cmdHdr->flags != 0 ||
+                        cmdHdr->ring_idx == 0 || cmdHdr->ring_idx >= 64 ||
+                        cmdHdr->size == 0 || cmdHdr->size > VIOGPU_RING_FENCE_PAYLOAD_SIZE)
+                    {
+                        m_RingFenceStatus = STATUS_INVALID_PARAMETER;
+                        goto end;
+                    }
+
+                    PBYTE commands = new (NonPagedPoolNx) BYTE[cmdHdr->size];
+                    if (!commands)
+                    {
+                        m_RingFenceStatus = STATUS_INSUFFICIENT_RESOURCES;
+                        goto end;
+                    }
+                    RtlCopyMemory(commands, cmdBody, cmdHdr->size);
+                    AddPending();
+                    if (!m_pAdapter->ctrlQueue.SubmitCommand(commands, cmdHdr->size,
+                                                             m_pDevice->m_Context.GetId(), TRUE,
+                                                             cmdHdr->ring_idx, QueueRingFenceCb, this))
+                    {
+                        delete[] commands;
+                        DropPending();
+                        m_RingFenceStatus = STATUS_INSUFFICIENT_RESOURCES;
+                        goto end;
+                    }
+                    m_pCommander->ParkTerminalWait(this, VioGpuCommander::ParkedWait::RingFence);
+                    return;
+                }
+
             case VIOGPU_CMD_SUBMIT:
                 {
                     PBYTE submitCmd = new (NonPagedPoolNx) BYTE[cmdHdr->size];
@@ -414,7 +461,7 @@ void VioGpuCommand::Run()
                     ULONGLONG token;
                     RtlCopyMemory(&token, cmdBody, sizeof(token));
                     AddPending();
-                    m_pCommander->ParkTerminalWait(this);
+                    m_pCommander->ParkTerminalWait(this, VioGpuCommander::ParkedWait::ContextGate);
                     m_pAdapter->GateConsume(token, VioGpuCommand::QueueRunningCb, this, m_FenceId);
                     return;
                 }
@@ -655,21 +702,8 @@ void VioGpuCommand::Run()
                     {
                         break;
                     }
-                    // Completion tells DWM the window changed, so it must follow the copy.
-                    AddPending();
-                    if (m_pAdapter->BltCopyOrDefer(src, dst, m_BltShadow, &body, VioGpuCommand::QueueRunningCb, this))
-                    {
-                        if (g_VioGpuParkBltCopies)
-                        {
-                            m_pCommander->ParkTerminalWait(this);
-                            if (m_ParkedForCompletion)
-                            {
-                                m_pAdapter->RecordBltParked();
-                            }
-                        }
-                        return;
-                    }
-                    DropPending();
+                    auto *timing = m_BltTiming.BuildQpc ? &m_BltTiming : NULL;
+                    m_pAdapter->CopyBlt(src, dst, m_BltShadow, body, timing);
                     break;
                 }
 
@@ -787,6 +821,12 @@ void VioGpuCommand::NotifyCompletion()
         return;
     }
 
+    if (!NT_SUCCESS(m_RingFenceStatus))
+    {
+        m_pAdapter->ReportDmaFault(m_FenceId, m_NodeOrdinal, m_EngineOrdinal, m_RingFenceStatus);
+        return;
+    }
+
     // The reported fence must only ever ADVANCE.  dxgkrnl can preempt and
     // RESUBMIT a DMA buffer: the resubmission builds a fresh fence-only
     // command (consume-once) with a NEWER id that completes instantly, while
@@ -800,12 +840,47 @@ void VioGpuCommand::NotifyCompletion()
     // ReportDmaCompleted runs the watermark check/advance and the interrupt
     // raise atomically under the interrupt lock, which is what makes them
     // mutually exclusive with the preempt ack.
+    if (m_BltTiming.CopyEndQpc)
+        m_BltTiming.CompleteQpc = KeQueryPerformanceCounter(NULL).QuadPart;
     if (!m_pAdapter->ReportDmaCompleted(m_FenceId, m_NodeOrdinal, m_EngineOrdinal))
     {
         DbgPrint(TRACE_LEVEL_WARNING,
                  ("<---> %s SKIP fence_id=%d (duplicate/regressing or preempt-acked)\n",
                   __FUNCTION__, m_FenceId));
     }
+    else
+    {
+        if (m_BltTiming.CompleteQpc)
+        {
+            m_BltTiming.Node = m_NodeOrdinal;
+            m_BltTiming.Fence = m_FenceId;
+            m_pAdapter->RecordBltTiming(m_BltTiming);
+        }
+        if (m_CddPresent.Kind)
+        {
+            m_CddPresent.Kind = VIOGPU_CDD_ROUTE_COMPLETE;
+            m_CddPresent.PresentQpc = m_CddPresent.Qpc;
+            m_CddPresent.Index = m_FenceId;
+            m_pAdapter->RecordCddRoute(m_CddPresent);
+        }
+    }
+}
+
+void VioGpuCommand::QueueRingFenceCb(void *cmd, void *request, void *response)
+{
+    auto *self = static_cast<VioGpuCommand *>(cmd);
+    const auto *submitted = static_cast<const GPU_CTRL_HDR *>(request);
+    const auto *reply = static_cast<const GPU_CTRL_HDR *>(response);
+    if (submitted && reply && reply->type == VIRTIO_GPU_RESP_OK_NODATA &&
+        (reply->flags & VIRTIO_GPU_FLAG_FENCE) && reply->fence_id == submitted->fence_id)
+    {
+        self->m_pAdapter->NoteDirectFenceMarker(self->m_NodeOrdinal);
+    }
+    else
+    {
+        self->m_RingFenceStatus = STATUS_IO_DEVICE_ERROR;
+    }
+    QueueRunningCb(cmd, request, response);
 }
 
 void VioGpuCommand::QueueRunningCb(void *cmd, void *, void *)
@@ -969,6 +1044,38 @@ PAGED_CODE_SEG_END
 #pragma code_seg(push)
 #pragma code_seg()
 
+bool VioGpuCommander::FitsFenceWindow(const VioGpuCommand *command) const
+{
+    const UINT node = command->m_NodeOrdinal;
+    const UINT completed = (UINT)InterlockedCompareExchange(&m_pAdapter->m_FenceNodes[node].LastCompletedFenceId, 0, 0);
+    return command->m_FenceId - completed <= VioGpuAdapter::VIOGPU_FENCE_WINDOW;
+}
+
+bool VioGpuCommander::IsContextGateProbeKick(const VioGpuCommand *command) const
+{
+    if (command->m_pCommand == command->m_pEnd ||
+        (size_t)(command->m_pEnd - command->m_pCommand) < sizeof(VIOGPU_COMMAND_HDR))
+        return false;
+    const auto *header = reinterpret_cast<const VIOGPU_COMMAND_HDR *>(command->m_pCommand);
+    return header->type == VIOGPU_CMD_SUBMIT && (header->flags & VIOGPU_EXECBUF_GATE_PROBE);
+}
+
+bool VioGpuCommander::IsVenusTransport(const VioGpuCommand *command) const
+{
+    // Fence-only packets retire through the node watermark. A Venus
+    // transport submission can carry the decoder wake that a marker needs.
+    if (command->m_pCommand == command->m_pEnd)
+        return true;
+    if (!command->m_pDevice || command->m_pDevice->m_Context.GetCapset() != VIRTIO_GPU_CAPSET_VENUS ||
+        (size_t)(command->m_pEnd - command->m_pCommand) < sizeof(VIOGPU_COMMAND_HDR))
+        return false;
+
+    const auto *header = reinterpret_cast<const VIOGPU_COMMAND_HDR *>(command->m_pCommand);
+    return header->size == (size_t)(command->m_pEnd - command->m_pCommand) - sizeof(*header) &&
+           (header->type == VIOGPU_CMD_RING_FENCE ||
+            (header->type == VIOGPU_CMD_SUBMIT && !(header->flags & VIOGPU_EXECBUF_VIRGL)));
+}
+
 /* Must stay resident even though it is entered at PASSIVE_LEVEL: the
  * dequeue loop executes between LockQueue and UnlockQueue, i.e. at
  * DISPATCH_LEVEL, where an instruction fetch from a paged-out page is
@@ -995,22 +1102,55 @@ void VioGpuCommander::ThreadWorkRoutine(void)
             BOOLEAN drop = FALSE;
             KIRQL oldIrql;
             LockQueue(&oldIrql);
+            ULONG blockedNodes = 0;
             for (auto *entry = m_SubmittedQueue.Flink; entry != &m_SubmittedQueue; entry = entry->Flink)
             {
                 auto *pending = CONTAINING_RECORD(entry, VioGpuCommand, list_entry);
-                auto &state = m_NodeQueue[pending->NodeOrdinal()];
-                if (state.PreemptHold || state.Parked)
-                {
+                const UINT node = pending->NodeOrdinal();
+                const ULONG nodeBit = 1u << node;
+                auto &state = m_NodeQueue[node];
+                if ((blockedNodes & nodeBit) || state.PreemptHold || state.Parked)
                     continue;
+
+                drop = state.DropActive && (LONG)(pending->FenceId() - state.DropThroughFenceId) <= 0;
+                if (!drop && state.ParkedContextGate &&
+                    pending->m_pDevice == state.ParkedContextGate->m_pDevice)
+                {
+                    m_pAdapter->NoteContextGateDispatch(true);
+                    continue;
+                }
+                if (!drop && (state.ParkedRingFences || state.ParkedContextGate))
+                {
+                    // Empty packets do no work ahead of the watermark.
+                    // An MFence stamp still defers its write to that watermark.
+                    const bool fits = FitsFenceWindow(pending);
+                    const bool admitted = fits && IsVenusTransport(pending);
+                    if (state.ParkedRingFences)
+                        m_pAdapter->NoteMarkerAdmission(admitted);
+                    if (!admitted)
+                    {
+                        if (state.ParkedContextGate)
+                            m_pAdapter->NoteContextGateReject(fits);
+                        blockedNodes |= nodeBit;
+                        continue;
+                    }
+                    if (state.ParkedContextGate && pending->m_pCommand != pending->m_pEnd)
+                        m_pAdapter->NoteContextGateDispatch(false);
                 }
                 RemoveEntryList(entry);
                 command = pending;
-                drop = state.DropActive && (LONG)(command->FenceId() - state.DropThroughFenceId) <= 0;
                 if (!drop)
                 {
+                    if (g_VioGpuSameNodeGateBypass && IsContextGateProbeKick(command))
+                        m_pAdapter->NoteContextGateProbe(true);
                     // Every id dxgkrnl re-owned is behind this one now.
                     state.DropActive = FALSE;
-                    state.LastDequeuedFenceId = command->FenceId();
+                    // A skipped context can resume behind the latest dispatch.
+                    if (!g_VioGpuSameNodeGateBypass || !state.LastDequeuedFenceId ||
+                        (LONG)(command->FenceId() - state.LastDequeuedFenceId) > 0)
+                    {
+                        state.LastDequeuedFenceId = command->FenceId();
+                    }
                 }
                 break;
             }
@@ -1045,7 +1185,7 @@ void VioGpuCommander::ThreadWorkRoutine(void)
 
 PAGED_CODE_SEG_BEGIN
 
-void VioGpuCommander::ParkTerminalWait(VioGpuCommand *command)
+void VioGpuCommander::ParkTerminalWait(VioGpuCommand *command, ParkedWait kind)
 {
     PAGED_CODE();
     if (!g_VioGpuParkTerminalWaits || command->m_pCommand != command->m_pEnd ||
@@ -1054,12 +1194,22 @@ void VioGpuCommander::ParkTerminalWait(VioGpuCommand *command)
         return;
     }
 
-    // A terminal wait has no body left to execute. Keep its own node
-    // blocked so later work cannot pass the wait or overrun the completion
-    // window. The other node can use the execution slot while it waits.
+    // Ring markers observe the host queue. Its transport must stay runnable
+    // while WDDM retirement waits for the marker's fence.
     auto &node = m_NodeQueue[command->NodeOrdinal()];
     ASSERT(!node.Parked && m_running);
-    node.Parked = TRUE;
+    if (kind == ParkedWait::RingFence)
+        ++node.ParkedRingFences;
+    else if (kind == ParkedWait::ContextGate && g_VioGpuSameNodeGateBypass && command->m_pDevice &&
+             command->m_pDevice->m_Context.GetCapset() == VIRTIO_GPU_CAPSET_VENUS)
+    {
+        ASSERT(!node.ParkedContextGate);
+        node.ParkedContextGate = command;
+        m_pAdapter->NoteContextGateParked();
+    }
+    else
+        node.Parked = TRUE;
+    command->m_ParkedRingFence = kind == ParkedWait::RingFence;
     command->m_ParkedForCompletion = TRUE;
     ++m_parked;
     --m_running;
@@ -1072,7 +1222,16 @@ void VioGpuCommander::CommandFinished(VioGpuCommand *command)
     if (command->m_ParkedForCompletion)
     {
         ASSERT(m_parked);
-        m_NodeQueue[command->NodeOrdinal()].Parked = FALSE;
+        auto &node = m_NodeQueue[command->NodeOrdinal()];
+        if (command->m_ParkedRingFence)
+        {
+            ASSERT(node.ParkedRingFences);
+            --node.ParkedRingFences;
+        }
+        else if (node.ParkedContextGate == command)
+            node.ParkedContextGate = NULL;
+        else
+            node.Parked = FALSE;
         --m_parked;
     }
     else
@@ -1245,12 +1404,18 @@ NTSTATUS VioGpuCommander::SubmitCommandVirtual(const DXGKARG_SUBMITCOMMANDVIRTUA
     // whole block on virtual contexts, so the cookie must also be one the
     // stamp table holds for this context.
     VioGpuCommand *cmd = NULL;
+    bool ringFence = false;
     if (pSubmitCommand->pDmaBufferPrivateData &&
         pSubmitCommand->DmaBufferPrivateDataSize >= sizeof(VIOGPU_DMA_PRIVATE))
     {
         const VIOGPU_DMA_PRIVATE *priv = (const VIOGPU_DMA_PRIVATE *)pSubmitCommand->pDmaBufferPrivateData;
         if (priv->magic == VIOGPU_DMA_PRIV_MAGIC)
         {
+            if (priv->bodySize >= sizeof(VIOGPU_COMMAND_HDR))
+            {
+                const auto *header = reinterpret_cast<const VIOGPU_COMMAND_HDR *>(priv->body);
+                ringFence = header->type == VIOGPU_CMD_RING_FENCE;
+            }
             cmd = Take(priv->cmdRaw, VioGpuDevice::FromHandle(pSubmitCommand->hContext));
             // See SubmitCommand: release the build-phase hold on this slot.
             InterlockedCompareExchangePointer(&m_pAdapter->m_PagingStampPriv,
@@ -1264,6 +1429,12 @@ NTSTATUS VioGpuCommander::SubmitCommandVirtual(const DXGKARG_SUBMITCOMMANDVIRTUA
         cmd = new (NonPagedPoolNx) VioGpuCommand(m_pAdapter);
         if (!cmd)
         {
+            if (ringFence)
+            {
+                m_pAdapter->ReportDmaFault(pSubmitCommand->SubmissionFenceId, pSubmitCommand->NodeOrdinal,
+                                           pSubmitCommand->EngineOrdinal, STATUS_INSUFFICIENT_RESOURCES);
+                return STATUS_SUCCESS;
+            }
             DbgPrint(TRACE_LEVEL_ERROR,
                      ("%s failed to allocate command; completing fence_id=%d without work\n",
                       __FUNCTION__,
@@ -1276,6 +1447,8 @@ NTSTATUS VioGpuCommander::SubmitCommandVirtual(const DXGKARG_SUBMITCOMMANDVIRTUA
     }
 
     cmd->PrepareSubmitVirtual(pSubmitCommand);
+    if (g_VioGpuSameNodeGateBypass && IsContextGateProbeKick(cmd))
+        m_pAdapter->NoteContextGateProbe(false);
     InterlockedExchange(&m_pAdapter->m_FenceNodes[pSubmitCommand->NodeOrdinal].LastSubmittedFenceId,
                         pSubmitCommand->SubmissionFenceId);
     QueueSubmitted(cmd);

@@ -138,66 +138,59 @@ class VioGpuAdapter final : public HandleBase<"VIOGADAP"_M, VioGpuAdapter>, IVio
     // Hardware cursor (virtio-gpu cursor queue): a POINTER_SIZE^2 B8G8R8A8 host
     // resource the viewer draws itself, so the pointer does not wait for DWM
     // frames.  m_CursorLock serialises the pointer DDIs and the D3 teardown.
-    // Deferred blt-present copies (against blt-model tearing).  DWM reads window
-    // redirection surfaces on the host GPU while composing, outside the GPU scheduler,
-    // so a blt present's CPU copy waits for the composition fence. The mutex
-    // also prevents a new frame from beginning partway through a CPU copy.
-    struct BLT_DEFER
-    {
-        LIST_ENTRY Entry;
-        VioGpuAllocation *Src;
-        VioGpuAllocation *Dst;
-        const VioGpuBltShadow *Shadow;
-        VIOGPU_BLT_CPU_COPY_CMD Body;
-        void (*Cb)(void *, void *, void *); // VioGpuCommand::QueueRunningCb
-        void *Ctx;
-        ULONGLONG Queued;  // KeQueryInterruptTime when queued
-        LONGLONG StartQpc;
-    };
     struct RING_TIMING
     {
         VioGpuAdapter *Adapter;
         PKEVENT Event;
         LONGLONG StartQpc;
         LONGLONG PublishQpc;
-        LONG BltEpoch;
-        BOOLEAN BltPending;
     };
     static void TimedRingFenceCb(void *context, void *command, void *response);
     LONGLONG m_SyncQpcFrequency = 0;
     volatile LONG64 m_SyncRingCount = 0;
+    volatile LONG64 m_DirectFenceMarkers = 0;
+    volatile LONG64 m_DirectFencePagingSignals = 0;
+    volatile LONG64 m_DirectFencePagingWrites = 0;
+    volatile LONG64 m_AdmittedBehindMarker = 0;
+    volatile LONG64 m_BlockedBehindMarker = 0;
+    volatile LONG64 m_ContextGatesParked = 0;
+    volatile LONG64 m_ContextGateAdmitted = 0;
+    volatile LONG64 m_ContextGateSameBlocked = 0;
+    volatile LONG64 m_ContextGateWindowReject = 0;
+    volatile LONG64 m_ContextGateBodyReject = 0;
+    volatile LONG64 m_ContextGateProbeSubmitted = 0;
+    volatile LONG64 m_ContextGateProbeDispatched = 0;
+    volatile LONG64 m_CpuRingWakes = 0;
+    volatile LONG64 m_DedicatedNodeRetirements = 0;
     volatile LONG64 m_SyncRingTicks = 0;
     volatile LONG64 m_SyncRingPublishTicks = 0;
     volatile LONG64 m_SyncRingIrqSamples = 0;
     volatile LONG64 m_SyncRingIrqToReplyTicks = 0;
     volatile LONG64 m_SyncLastDisplayIrqQpc = 0;
     volatile LONG64 m_SyncSlowRingCount = 0;
-    volatile LONG64 m_SyncRingWithBltCount = 0;
-    volatile LONG64 m_SyncSlowRingWithoutBltCount = 0;
     volatile LONG64 m_SyncBltCount = 0;
     volatile LONG64 m_SyncBltTicks = 0;
     volatile LONG64 m_SyncSlowBltCount = 0;
-    volatile LONG64 m_SyncBltParkedCount = 0;
-    volatile LONG m_SyncBltEpoch = 0;
-    volatile LONG m_SyncBltInFlight = 0;
     KSPIN_LOCK m_SyncRingSampleLock;
     UINT m_SyncRingSampleNext = 0;
     VIOGPU_SYNC_RING_SAMPLE_REQ m_SyncRingSamples[VIOGPU_SYNC_RING_SAMPLE_COUNT] = {};
 
-    KMUTEX m_BltLock;
-    LIST_ENTRY m_BltPending; // guarded by m_BltLock
-    KEVENT m_BltEvent;
-    PETHREAD m_pBltThread;
-    volatile BOOLEAN m_bStopBltThread;
-    ULONG m_DwmFrameBegun;
-    ULONG m_DwmFrameDone;
-    ULONGLONG m_DwmFrameStart;
-    BOOLEAN DwmComposing(ULONGLONG now, ULONGLONG maxHold) const;
-    void DwmFrame(ULONG *frameId);
-    static void BltThread(PVOID ctx);
-    void BltThreadRoutine(void);
-    // Run (copy == TRUE) or drop the waiting copies that are due; all of them with `all`.
-    void BltFlush(BOOLEAN copy, BOOLEAN all);
+    KSPIN_LOCK m_SyncBltSampleLock;
+    UINT m_SyncBltSampleNext = 0;
+    VIOGPU_SYNC_BLT_SAMPLE_REQ m_SyncBltSamples[VIOGPU_SYNC_BLT_SAMPLE_COUNT] = {};
+    void ReadBltTiming(VIOGPU_SYNC_BLT_SAMPLE_REQ &sample);
+    VIOGPU_CDD_ROUTE_REQ m_CddRoutes[VIOGPU_CDD_ROUTE_COUNT] = {};
+    UINT m_CddRouteNext[3] = {};
+    BOOLEAN m_CddProbeEnabled = FALSE;
+
+    struct BLT_PROVENANCE_ENTRY
+    {
+        VIOGPU_BLT_PROVENANCE_REQ Sample;
+        ULONGLONG BackingHash;
+    };
+    FAST_MUTEX m_BltProvenanceLock;
+    BLT_PROVENANCE_ENTRY m_BltProvenance[VIOGPU_BLT_PROVENANCE_COUNT] = {};
+    ULONGLONG m_BltBackingTag = 0;
 
     VioGpuObj *m_pCursorBuf;
     VioGpuMemSegment m_CursorSegment;
@@ -318,11 +311,12 @@ class VioGpuAdapter final : public HandleBase<"VIOGADAP"_M, VioGpuAdapter>, IVio
     NTSTATUS QueryInterface(_In_ CONST PQUERY_INTERFACE QueryInterface);
     NTSTATUS StopDeviceAndReleasePostDisplayOwnership(_In_ D3DDDI_VIDEO_PRESENT_TARGET_ID TargetId,
                                                       _Out_ DXGK_DISPLAY_INFORMATION *pDisplayInfo);
-    // TRUE transfers packet completion to the blt worker.
-    BOOLEAN BltCopyOrDefer(VioGpuAllocation *src, VioGpuAllocation *dst, const VioGpuBltShadow *shadow,
-                           const VIOGPU_BLT_CPU_COPY_CMD *body,
-                           void (*cb)(void *, void *, void *), void *ctx);
-    void RecordBltParked();
+    void CopyBlt(VioGpuAllocation *src, VioGpuAllocation *dst, const VioGpuBltShadow *shadow,
+                 const VIOGPU_BLT_CPU_COPY_CMD &body, VIOGPU_SYNC_BLT_SAMPLE_REQ *timing);
+    void RecordBltTiming(const VIOGPU_SYNC_BLT_SAMPLE_REQ &timing);
+    bool CddProbeEnabled() const { return m_CddProbeEnabled != FALSE; }
+    void RecordCddRoute(VIOGPU_CDD_ROUTE_REQ &route);
+    void PublishBltProvenance(VIOGPU_BLT_PROVENANCE_REQ &sample, ULONGLONG backingHash);
     NTSTATUS SetPointerShape(_In_ CONST DXGKARG_SETPOINTERSHAPE *pSetPointerShape);
     NTSTATUS SetPointerPosition(_In_ CONST DXGKARG_SETPOINTERPOSITION *pSetPointerPosition);
     PDXGKRNL_INTERFACE GetDxgkInterface(void)
@@ -446,6 +440,43 @@ class VioGpuAdapter final : public HandleBase<"VIOGADAP"_M, VioGpuAdapter>, IVio
     // interrupt lock instead -- both operations run inside a
     // SynchronizeExecution routine.
     BOOLEAN ReportDmaCompleted(UINT fenceId, UINT node, UINT engine);
+    void ReportDmaFault(UINT fenceId, UINT node, UINT engine, NTSTATUS status);
+    void NoteMarkerAdmission(bool admitted)
+    {
+        InterlockedIncrement64(admitted ? &m_AdmittedBehindMarker : &m_BlockedBehindMarker);
+    }
+    void NoteContextGateParked()
+    {
+        InterlockedIncrement64(&m_ContextGatesParked);
+    }
+    void NoteContextGateDispatch(bool sameContextBlocked)
+    {
+        InterlockedIncrement64(sameContextBlocked ? &m_ContextGateSameBlocked : &m_ContextGateAdmitted);
+    }
+    void NoteContextGateReject(bool fitsWindow)
+    {
+        InterlockedIncrement64(fitsWindow ? &m_ContextGateBodyReject : &m_ContextGateWindowReject);
+    }
+    void NoteContextGateProbe(bool dispatched)
+    {
+        InterlockedIncrement64(dispatched ? &m_ContextGateProbeDispatched : &m_ContextGateProbeSubmitted);
+    }
+    void NoteDirectFenceMarker(UINT node)
+    {
+        InterlockedIncrement64(&m_DirectFenceMarkers);
+        if (node == VioGpuMarkerNode())
+            InterlockedIncrement64(&m_DedicatedNodeRetirements);
+    }
+    void NoteDirectFencePagingSignal(ULONGLONG value)
+    {
+        if (value == VIOGPU_DIRECT_FENCE_PROBE_VALUE)
+            InterlockedIncrement64(&m_DirectFencePagingSignals);
+    }
+    void NoteDirectFencePagingWrite(ULONGLONG value)
+    {
+        if (value == VIOGPU_DIRECT_FENCE_PROBE_VALUE)
+            InterlockedIncrement64(&m_DirectFencePagingWrites);
+    }
     // Record the request; acks immediately when nothing is executing, else
     // the ack rides the completion that reaches the target.
     void ReportDmaPreempted(UINT preemptFenceId, UINT node, UINT engine);

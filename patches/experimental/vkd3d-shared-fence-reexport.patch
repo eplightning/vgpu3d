@@ -1,0 +1,36 @@
+diff --git a/libs/vkd3d/command.c b/libs/vkd3d/command.c
+--- a/libs/vkd3d/command.c
++++ b/libs/vkd3d/command.c
+@@ -2022,6 +2022,7 @@
+     object->refcount_internal = 1;
+     object->refcount = 1;
+     object->d3d12_flags = flags;
++    object->kmt_local = 0;
+
+     if (FAILED(hr = vkd3d_private_store_init(&object->private_store)))
+     {
+diff --git a/libs/vkd3d/device.c b/libs/vkd3d/device.c
+--- a/libs/vkd3d/device.c
++++ b/libs/vkd3d/device.c
+@@ -7032,6 +7032,10 @@
+             return E_FAIL;
+         }
+
++        /* The imported semaphore replaced the payload backing the cached KMT handle. */
++        d3d12_shared_fence_close_export_kmt(fence);
++        d3d12_shared_fence_open_export_kmt(fence, device);
++
+         return return_interface(&fence->ID3D12Fence_iface, &IID_ID3D12Fence, riid, object);
+     }
+
+diff --git a/libs/vkd3d/d3dkmt.c b/libs/vkd3d/d3dkmt.c
+--- a/libs/vkd3d/d3dkmt.c
++++ b/libs/vkd3d/d3dkmt.c
+@@ -83,6 +83,7 @@
+         D3DKMT_DESTROYSYNCHRONIZATIONOBJECT destroy = {0};
+         destroy.hSyncObject = fence->kmt_local;
+         D3DKMTDestroySynchronizationObject(&destroy);
++        fence->kmt_local = 0;
+     }
+ }
+

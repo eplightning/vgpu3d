@@ -1,0 +1,77 @@
+--- a/libs/d3d12core/d3d12core.def
++++ b/libs/d3d12core/d3d12core.def
+@@ -3,4 +3,5 @@
+ EXPORTS
+     D3D12GetInterface
+     vkd3d_vgpu_resource_kmt
++    vkd3d_vgpu_cancel_fence_event @4
+     D3D12SDKVersion DATA PRIVATE
+--- a/libs/vkd3d/command.c
++++ b/libs/vkd3d/command.c
+@@ -1497,6 +1497,39 @@
+ 
+     return d3d12_fence_set_event_on_completion(fence, value, event);
+ }
++
++#ifdef _WIN32
++/* The private scheduler owns each event exclusively. Remove its outstanding
++ * registration under the same lock that protects SetEvent() on completion. */
++HRESULT WINAPI vkd3d_vgpu_cancel_fence_event(ID3D12Fence *iface, HANDLE event)
++{
++    struct d3d12_fence *fence = impl_from_ID3D12Fence1((d3d12_fence_iface *)iface);
++    unsigned int i;
++    int rc;
++
++    if (!event)
++        return E_INVALIDARG;
++    if ((rc = pthread_mutex_lock(&fence->mutex)))
++        return hresult_from_errno(rc);
++
++    for (i = 0; i < fence->event_count; ++i)
++    {
++        struct vkd3d_waiting_event *pending = &fence->events[i];
++        if (pending->wait_type == VKD3D_WAITING_EVENT_SINGLE &&
++                pending->handle.type == VKD3D_NATIVE_SYNC_HANDLE_TYPE_EVENT &&
++                pending->handle.handle == event)
++        {
++            vkd3d_queue_timeline_trace_cancel_event_signal(&fence->device->queue_timeline_trace,
++                    pending->timeline_cookie);
++            --fence->event_count;
++            memmove(pending, pending + 1, (fence->event_count - i) * sizeof(*pending));
++            break;
++        }
++    }
++    pthread_mutex_unlock(&fence->mutex);
++    return S_OK;
++}
++#endif
+ 
+ static HRESULT STDMETHODCALLTYPE d3d12_fence_Signal(d3d12_fence_iface *iface, UINT64 value)
+ {
+--- a/libs/vkd3d/queue_timeline.c
++++ b/libs/vkd3d/queue_timeline.c
+@@ -161,6 +161,13 @@
+     return cookie;
+ }
+ 
++void vkd3d_queue_timeline_trace_cancel_event_signal(struct vkd3d_queue_timeline_trace *trace,
++        struct vkd3d_queue_timeline_trace_cookie cookie)
++{
++    if (trace->active && cookie.index)
++        vkd3d_queue_timeline_trace_free_index(trace, cookie.index);
++}
++
+ void vkd3d_queue_timeline_trace_complete_event_signal(struct vkd3d_queue_timeline_trace *trace,
+         struct vkd3d_fence_worker *worker,
+         struct vkd3d_queue_timeline_trace_cookie cookie)
+--- a/libs/vkd3d/vkd3d_private.h
++++ b/libs/vkd3d/vkd3d_private.h
+@@ -5719,6 +5719,8 @@
+ struct vkd3d_queue_timeline_trace_cookie
+ vkd3d_queue_timeline_trace_register_generic_region(struct vkd3d_queue_timeline_trace *trace, const char *tag);
+ 
++void vkd3d_queue_timeline_trace_cancel_event_signal(struct vkd3d_queue_timeline_trace *trace,
++        struct vkd3d_queue_timeline_trace_cookie cookie);
+ void vkd3d_queue_timeline_trace_complete_event_signal(struct vkd3d_queue_timeline_trace *trace,
+         struct vkd3d_fence_worker *worker,
+         struct vkd3d_queue_timeline_trace_cookie cookie);

@@ -7,10 +7,12 @@
  * Usage: tearcheck12 [seconds [shader_loops [sync_interval [buffers [fs]]]]]   (default 20 400 0 3 0)
  * fs: 0 window, 1 borderless fullscreen window, 2 exclusive fullscreen (screen captures then show only
  * DWM's desktop; the driver's TearCheck counters see the frames).
+ * An optional Hz argument after fs enables fixed-frame pacing.
  * Build: build/build_tests.sh.
  * SPDX-License-Identifier: MIT
  */
 #include <windows.h>
+#include "paced_frames.h"
 #include <d3d12.h>
 #include <dxgi1_4.h>
 #include <d3dcompiler.h>
@@ -166,6 +168,7 @@ main(int argc, char **argv)
     if (buffers < 2 || buffers > MAX_BUFFERS)
         buffers = 3;
     int fs = argc > 5 ? atoi(argv[5]) : 0;
+    const int target_hz = argc > 6 ? atoi(argv[6]) : 0;
     SetProcessDPIAware();
 
     WNDCLASSA wc = {};
@@ -178,9 +181,12 @@ main(int argc, char **argv)
         g_hwnd = CreateWindowA("tearcheck12", "tearcheck12 (flip-model D3D12)", WS_POPUP | WS_VISIBLE, 0, 0,
                                GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN), NULL, NULL, wc.hInstance,
                                NULL);
-    else
-        g_hwnd = CreateWindowA("tearcheck12", "tearcheck12 (flip-model D3D12)", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 100,
-                               100, 1600, 900, NULL, NULL, wc.hInstance, NULL);
+    else {
+        const RECT rect = tearcheck_window_rect();
+        g_hwnd = CreateWindowA("tearcheck12", "tearcheck12 (flip-model D3D12)", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                               rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top,
+                               NULL, NULL, wc.hInstance, NULL);
+    }
     SetForegroundWindow(g_hwnd);
 
     ID3D12Device *dev;
@@ -188,6 +194,17 @@ main(int argc, char **argv)
         printf("[FAIL] D3D12CreateDevice\n");
         return 1;
     }
+    if (target_hz && !paced_show_module(
+#ifdef _WIN64
+            GetModuleHandleW(L"vkd3d_d3d12core.dll"),
+#else
+            GetModuleHandleW(L"vkd3d32_d3d12core.dll"),
+#endif
+            "vkd3d D3D12"))
+        return 1;
+    if (target_hz && !paced_show_venus())
+        return 1;
+
     D3D12_COMMAND_QUEUE_DESC qd = {};
     ID3D12CommandQueue *queue;
     dev->CreateCommandQueue(&qd, IID_PPV_ARGS(&queue));
@@ -292,11 +309,15 @@ main(int argc, char **argv)
     bool fence_ok = true;
     bool device_lost = false;
 
-    HANDLE cap = CreateThread(NULL, 0, capture_thread, NULL, 0, NULL);
+    paced_frames paced = {};
+    if (!paced_frames_init(&paced, seconds, target_hz))
+        return 1;
+    HANDLE cap = paced.hz ? NULL : CreateThread(NULL, 0, capture_thread, NULL, 0, NULL);
     const ULONGLONG start = GetTickCount64(), end = start + (ULONGLONG)seconds * 1000;
     UINT frame = 0;
     MSG msg;
-    while (GetTickCount64() < end) {
+    while (paced.hz ? frame < paced.target + paced.warmup : GetTickCount64() < end) {
+        const LONGLONG frame_start = paced.hz ? paced_ticks() : 0;
         while (PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE)) {
             TranslateMessage(&msg);
             DispatchMessageA(&msg);
@@ -368,7 +389,7 @@ main(int argc, char **argv)
         submit.add(submit_start, present_start);
         const HRESULT phr = sc->Present(interval, 0);
         present.add(present_start, performance_ticks());
-        if (FAILED(phr)) {
+        if (FAILED(phr) || (paced.hz && phr != S_OK)) {
             device_lost = report_device_loss(dev, "Present", phr);
             if (!device_lost)
                 printf("[FAIL] Present\n");
@@ -386,8 +407,13 @@ main(int argc, char **argv)
             break;
         }
         used[i] = fv;
-        frame++;
+        if (!paced_frames_step(&paced, ++frame, frame_start)) {
+            puts("[FAIL] frame pacing timer");
+            fence_ok = false;
+            break;
+        }
     }
+    const bool paced_ok = paced_frames_finish(&paced);
     if (!device_lost) {
         HRESULT hr = fence_ok ? queue->Signal(fence, ++fv) : E_FAIL;
         if (SUCCEEDED(hr))
@@ -410,14 +436,17 @@ main(int argc, char **argv)
     if (fs == 2)
         sc->SetFullscreenState(FALSE, NULL);
     InterlockedExchange(&g_stop, 1);
-    WaitForSingleObject(cap, INFINITE);
+    if (cap)
+        WaitForSingleObject(cap, INFINITE);
     double secs = (GetTickCount64() - start) / 1000.0;
     printf("frames %u (%.1f fps, %u shader loops, interval %u, %u buffers, fs %d)\n", frame, frame / secs, loops,
            interval, buffers, fs);
-    printf("captures %ld: red %ld, blue %ld, mixed %ld, mostly-other %ld\n", g_captures, g_red, g_blue, g_mixed,
-           g_other);
-    printf("[%s] mixed-frame captures: %ld of %ld\n", g_mixed ? "FAIL" : "PASS", g_mixed, g_captures);
-    CloseHandle(cap);
+    if (cap) {
+        printf("captures %ld: red %ld, blue %ld, mixed %ld, mostly-other %ld\n", g_captures, g_red, g_blue, g_mixed,
+               g_other);
+        printf("[%s] mixed-frame captures: %ld of %ld\n", g_mixed ? "FAIL" : "PASS", g_mixed, g_captures);
+        CloseHandle(cap);
+    }
     cl->Release();
     for (UINT i = 0; i < buffers; i++) {
         bb[i]->Release();
@@ -438,5 +467,5 @@ main(int argc, char **argv)
     fac->Release();
     dev->Release();
     FreeLibrary(dc);
-    return device_lost ? 3 : !fence_ok ? 1 : g_mixed ? 2 : 0;
+    return device_lost ? 3 : !fence_ok || !paced_ok ? 1 : g_mixed ? 2 : 0;
 }

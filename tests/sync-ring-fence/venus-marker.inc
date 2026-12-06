@@ -67,8 +67,8 @@ vgpuProbeQueueGate(VkQueue producer, VkQueue consumer, HANDLE event,
    if (!NT_SUCCESS(*submit_status))
       return *submit_status;
 
-   /* The event comes from dxgkrnl's monitored fence wait, not the gate callback. */
-   return virtgpu_ioctl_signal(b_gpu, event);
+   /* An optional event comes from dxgkrnl's monitored fence wait. */
+   return event ? virtgpu_ioctl_signal(b_gpu, event) : STATUS_SUCCESS;
 }
 
 __declspec(dllexport) NTSTATUS WINAPI
@@ -136,4 +136,161 @@ finish:
    D3DKMT_DESTROYSYNCHRONIZATIONOBJECT destroy = { .hSyncObject = create.hSyncObject };
    const NTSTATUS destroy_status = gpu->d3dkmt.cb.destroySynchronizationObject(&destroy);
    return NT_SUCCESS(status) ? destroy_status : status;
+}
+
+__declspec(dllexport) NTSTATUS WINAPI
+vgpuProbeCreateSharedFence(VkQueue handle, uint32_t *fence, HANDLE *shared,
+                           const volatile uint64_t **address, uint64_t *expected);
+
+NTSTATUS WINAPI
+vgpuProbeCreateSharedFence(VkQueue handle, uint32_t *fence, HANDLE *shared,
+                           const volatile uint64_t **address, uint64_t *expected)
+{
+   struct vn_queue *queue = vn_queue_from_handle(handle);
+   struct vn_device *dev = vn_device_from_vk(queue->base.vk.base.device);
+   struct virtgpu *gpu = (struct virtgpu *)dev->renderer;
+   PFND3DKMT_SHAREOBJECTS share =
+      (void *)GetProcAddress(gpu->d3dkmt.lib, "D3DKMTShareObjects");
+   if (!share)
+      return STATUS_NOT_SUPPORTED;
+   D3DKMT_CREATESYNCHRONIZATIONOBJECT2 create = {
+      .hDevice = gpu->d3dkmt.device,
+      .Info.Type = D3DDDI_MONITORED_FENCE,
+      .Info.Flags.Shared = 1,
+      .Info.Flags.NtSecuritySharing = 1,
+   };
+   NTSTATUS status = gpu->d3dkmt.cb.createSynchronizationObject2(&create);
+   if (!NT_SUCCESS(status))
+      return status;
+
+   *fence = create.hSyncObject;
+   *address = create.Info.MonitoredFence.FenceValueCPUVirtualAddress;
+   *expected = VIOGPU_DIRECT_FENCE_PROBE_VALUE;
+   OBJECT_ATTRIBUTES attributes = { .Length = sizeof(attributes) };
+   return share(1, &create.hSyncObject, &attributes,
+                STANDARD_RIGHTS_READ | D3DDDI_SYNC_OBJECT_SIGNAL, shared);
+}
+
+__declspec(dllexport) NTSTATUS WINAPI
+vgpuProbeWaitSharedFence(VkQueue handle, uint32_t fence, uint64_t value, HANDLE event);
+
+NTSTATUS WINAPI
+vgpuProbeWaitSharedFence(VkQueue handle, uint32_t fence, uint64_t value, HANDLE event)
+{
+   struct vn_queue *queue = vn_queue_from_handle(handle);
+   struct vn_device *dev = vn_device_from_vk(queue->base.vk.base.device);
+   struct virtgpu *gpu = (struct virtgpu *)dev->renderer;
+   const UINT64 target = value;
+   D3DKMT_WAITFORSYNCHRONIZATIONOBJECTFROMCPU wait = {
+      .hDevice = gpu->d3dkmt.device,
+      .ObjectCount = 1,
+      .ObjectHandleArray = &fence,
+      .FenceValueArray = &target,
+      .hAsyncEvent = event,
+   };
+   return gpu->d3dkmt.cb.waitForSynchronizationObjectFromCpu(&wait);
+}
+
+__declspec(dllexport) NTSTATUS WINAPI
+vgpuProbeWaitSharedFenceFromGpu(VkQueue handle, uint32_t fence, uint64_t value, HANDLE done);
+
+NTSTATUS WINAPI
+vgpuProbeWaitSharedFenceFromGpu(VkQueue handle, uint32_t fence, uint64_t value, HANDLE done)
+{
+   struct vn_queue *queue = vn_queue_from_handle(handle);
+   struct vn_device *dev = vn_device_from_vk(queue->base.vk.base.device);
+   struct virtgpu *gpu = (struct virtgpu *)dev->renderer;
+   PFND3DKMT_WAITFORSYNCHRONIZATIONOBJECTFROMGPU wait_gpu =
+      (void *)GetProcAddress(gpu->d3dkmt.lib, "D3DKMTWaitForSynchronizationObjectFromGpu");
+   if (!wait_gpu)
+      return STATUS_NOT_SUPPORTED;
+
+   const UINT64 target = value;
+   D3DKMT_WAITFORSYNCHRONIZATIONOBJECTFROMGPU wait = {
+      .hContext = gpu->ctx.kmt,
+      .ObjectCount = 1,
+      .ObjectHandleArray = &fence,
+      .MonitoredFenceValueArray = &target,
+   };
+   NTSTATUS status = wait_gpu(&wait);
+   if (!NT_SUCCESS(status))
+      return status;
+   return virtgpu_ioctl_signal(gpu, done);
+}
+
+__declspec(dllexport) NTSTATUS WINAPI
+vgpuProbeDirectStats(VkQueue handle, uint64_t stats[8]);
+
+NTSTATUS WINAPI
+vgpuProbeDirectStats(VkQueue handle, uint64_t stats[8])
+{
+   struct vn_queue *queue = vn_queue_from_handle(handle);
+   struct vn_device *dev = vn_device_from_vk(queue->base.vk.base.device);
+   struct virtgpu *gpu = (struct virtgpu *)dev->renderer;
+   VIOGPU_ESCAPE escape = {
+      .Type = VIOGPU_DIRECT_FENCE_PROBE,
+      .DataLength = sizeof(escape.DirectFenceProbe),
+   };
+   NTSTATUS status = virtgpu_ioctl_escape(gpu, &escape);
+   if (NT_SUCCESS(status)) {
+      stats[0] = escape.DirectFenceProbe.MarkersRetired;
+      stats[1] = escape.DirectFenceProbe.PagingSignals;
+      stats[2] = escape.DirectFenceProbe.PagingWrites;
+      stats[3] = escape.DirectFenceProbe.AdmittedBehindMarker;
+      stats[4] = escape.DirectFenceProbe.BlockedBehindMarker;
+      stats[5] = escape.DirectFenceProbe.CpuRingWakes;
+      stats[6] = escape.DirectFenceProbe.DedicatedNodeRetirements;
+      stats[7] = !!(escape.DirectFenceProbe.Flags & VIOGPU_DIRECT_FENCE_MARKER_NODE);
+   }
+   return status;
+}
+
+__declspec(dllexport) NTSTATUS WINAPI
+vgpuProbeContextGateStats(VkQueue handle, uint64_t *values);
+
+NTSTATUS WINAPI
+vgpuProbeContextGateStats(VkQueue handle, uint64_t *values)
+{
+   struct vn_queue *queue = vn_queue_from_handle(handle);
+   struct vn_device *dev = vn_device_from_vk(queue->base.vk.base.device);
+   struct virtgpu *gpu = (struct virtgpu *)dev->renderer;
+   VIOGPU_ESCAPE escape = {
+      .Type = VIOGPU_CONTEXT_GATE_PROBE,
+      .DataLength = sizeof(escape.ContextGateProbe),
+   };
+   const NTSTATUS status = virtgpu_ioctl_escape(gpu, &escape);
+   if (NT_SUCCESS(status)) {
+      values[0] = escape.ContextGateProbe.Parked;
+      values[1] = escape.ContextGateProbe.Admitted;
+      values[2] = escape.ContextGateProbe.SameContextBlocked;
+      values[3] = escape.ContextGateProbe.WindowRejected;
+      values[4] = escape.ContextGateProbe.BodyRejected;
+      values[5] = escape.ContextGateProbe.KicksSubmitted;
+      values[6] = escape.ContextGateProbe.KicksDispatched;
+   }
+   return status;
+}
+
+__declspec(dllexport) NTSTATUS WINAPI
+vgpuProbeTransportKick(VkQueue handle);
+
+NTSTATUS WINAPI
+vgpuProbeTransportKick(VkQueue handle)
+{
+   struct vn_queue *queue = vn_queue_from_handle(handle);
+   struct vn_device *dev = vn_device_from_vk(queue->base.vk.base.device);
+   struct virtgpu *gpu = (struct virtgpu *)dev->renderer;
+   struct vn_ring *ring = dev->primary_ring;
+   const uint32_t tail = vn_ring_snapshot_tail(ring, NULL);
+   uint32_t commands[16];
+   struct vn_cs_encoder encoder = VN_CS_ENCODER_INITIALIZER_LOCAL(commands, sizeof(commands));
+   vn_encode_vkNotifyRingMESA(&encoder, 0, vn_ring_get_id(ring), tail, 0);
+
+   mtx_lock(&gpu->ctx.lock);
+   _mm_sfence();
+   NTSTATUS status = virtgpu_submit_virtual(gpu, VIOGPU_CMD_SUBMIT,
+                                           VIOGPU_EXECBUF_RING_IDX | VIOGPU_EXECBUF_GATE_PROBE,
+                                           queue->ring_idx, commands, vn_cs_encoder_get_len(&encoder));
+   mtx_unlock(&gpu->ctx.lock);
+   return status;
 }
