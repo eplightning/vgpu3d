@@ -20,6 +20,7 @@
 #include <windows.h>
 #undef WIN32_NO_STATUS
 #include <evntprov.h>
+#include <d3d12.h>
 #include <ntstatus.h>
 
 #include "triton.h" /* windows, winternl, d3dkmthk, d3d10umddi, d3d11_3/4, dxgiddi */
@@ -28,6 +29,7 @@
 #include "npt_env.h"
 #include "virtio-gpu/virgl_hw.h"
 #include "vgpu_blt.h"
+#include "vgpu_fence_relay.h"
 #include <vulkan/vulkan.h>
 
 static HMODULE g_self;
@@ -633,6 +635,129 @@ vgpuSharedOrderEnd(PTRITON_DEVICE pD)
       vgpu_shared_order_error(pD, "inner drain", hr);
 }
 
+LUID
+vgpuRelayAdapterLuid(HANDLE adapter, const D3DDDI_ADAPTERCALLBACKS *callbacks)
+{
+   LUID luid = {0};
+   if (callbacks && callbacks->pfnQueryAdapterInfoCb) {
+      VIOGPU_ADAPTERINFO info = {0};
+      const D3DDDICB_QUERYADAPTERINFO query = { .pPrivateDriverData = &info, .PrivateDriverDataSize = sizeof(info) };
+      if (SUCCEEDED(callbacks->pfnQueryAdapterInfoCb(adapter, &query)) && info.IamVioGPU == VIOGPU_IAM)
+         luid = info.AdapterLuid;
+   }
+   return luid;
+}
+
+HRESULT
+vgpuFenceSignalerInit(struct vgpu_fence_signaler *signaler, LUID adapter_luid,
+                     D3DKMT_HANDLE wait_fence, BOOL log)
+{
+   HMODULE gdi = GetModuleHandleW(L"gdi32.dll");
+   if (!gdi)
+      return E_NOINTERFACE;
+
+   PFND3DKMT_OPENADAPTERFROMLUID open_adapter = (void *)GetProcAddress(gdi, "D3DKMTOpenAdapterFromLuid");
+   PFND3DKMT_CREATEDEVICE create_device = (void *)GetProcAddress(gdi, "D3DKMTCreateDevice");
+   PFND3DKMT_SHAREOBJECTS share = (void *)GetProcAddress(gdi, "D3DKMTShareObjects");
+   PFND3DKMT_OPENSYNCOBJECTFROMNTHANDLE2 open_sync = (void *)GetProcAddress(gdi, "D3DKMTOpenSyncObjectFromNtHandle2");
+   signaler->close_adapter = (void *)GetProcAddress(gdi, "D3DKMTCloseAdapter");
+   signaler->destroy_device = (void *)GetProcAddress(gdi, "D3DKMTDestroyDevice");
+   signaler->destroy_sync = (void *)GetProcAddress(gdi, "D3DKMTDestroySynchronizationObject");
+   signaler->signal_cpu = (void *)GetProcAddress(gdi, "D3DKMTSignalSynchronizationObjectFromCpu");
+   if (!open_adapter || !create_device || !share || !open_sync ||
+       !signaler->close_adapter || !signaler->destroy_device || !signaler->destroy_sync || !signaler->signal_cpu)
+      return E_NOINTERFACE;
+
+   D3DKMT_OPENADAPTERFROMLUID adapter = { .AdapterLuid = adapter_luid };
+   NTSTATUS status = open_adapter(&adapter);
+   if (log)
+      fprintf(stderr, "Triton private fence relay: OpenAdapterFromLuid status=0x%08lx\n", (unsigned long)status);
+   if (status < 0)
+      return HRESULT_FROM_NT(status);
+   signaler->adapter = adapter.hAdapter;
+
+   D3DKMT_CREATEDEVICE device = { .hAdapter = adapter.hAdapter };
+   status = create_device(&device);
+   if (log)
+      fprintf(stderr, "Triton private fence relay: CreateDevice status=0x%08lx\n", (unsigned long)status);
+   if (status < 0)
+      return HRESULT_FROM_NT(status);
+   signaler->device = device.hDevice;
+
+   HANDLE shared = NULL;
+   OBJECT_ATTRIBUTES attributes = { .Length = sizeof(attributes) };
+   status = share(1, &wait_fence, &attributes,
+                  STANDARD_RIGHTS_READ | D3DDDI_SYNC_OBJECT_SIGNAL, &shared);
+   if (log)
+      fprintf(stderr, "Triton private fence relay: ShareObjects status=0x%08lx\n", (unsigned long)status);
+   if (status < 0)
+      return HRESULT_FROM_NT(status);
+
+   /* Present can flush the scheduler while holding the app device resource.
+    * Open a separate device-local handle to the same fence for the relay. */
+   D3DKMT_OPENSYNCOBJECTFROMNTHANDLE2 open = {
+      .hNtHandle = shared,
+      .hDevice = device.hDevice,
+      .Flags.NoWait = 1,
+      .MonitoredFence.EngineAffinity = 1,
+   };
+   status = open_sync(&open);
+   if (log)
+      fprintf(stderr, "Triton private fence relay: OpenSyncObject producer status=0x%08lx\n", (unsigned long)status);
+   if (status == STATUS_INVALID_PARAMETER) {
+      open = (D3DKMT_OPENSYNCOBJECTFROMNTHANDLE2) {
+         .hNtHandle = shared,
+         .hDevice = device.hDevice,
+         .Flags.NoGPUAccess = 1,
+      };
+      status = open_sync(&open);
+      if (log)
+         fprintf(stderr, "Triton private fence relay: OpenSyncObject packet-only status=0x%08lx\n",
+                 (unsigned long)status);
+   }
+   CloseHandle(shared);
+   if (status < 0)
+      return HRESULT_FROM_NT(status);
+   signaler->fence = open.hSyncObject;
+   return S_OK;
+}
+
+HRESULT
+vgpuFenceSignalerPublish(struct vgpu_fence_signaler *signaler, UINT64 value)
+{
+   const D3DKMT_SIGNALSYNCHRONIZATIONOBJECTFROMCPU signal = {
+      .hDevice = signaler->device,
+      .ObjectCount = 1,
+      .ObjectHandleArray = &signaler->fence,
+      .FenceValueArray = &value,
+   };
+   const NTSTATUS status = signaler->signal_cpu(&signal);
+   return status >= 0 ? S_OK : HRESULT_FROM_NT(status);
+}
+
+void
+vgpuFenceSignalerDestroy(struct vgpu_fence_signaler *signaler)
+{
+   if (signaler->fence) {
+      const D3DKMT_DESTROYSYNCHRONIZATIONOBJECT destroy = { .hSyncObject = signaler->fence };
+      const NTSTATUS status = signaler->destroy_sync(&destroy);
+      if (status < 0)
+         TR_LOG("fence relay: private fence destroy failed status=0x%08lx", (unsigned long)status);
+   }
+   if (signaler->device) {
+      const D3DKMT_DESTROYDEVICE destroy = { .hDevice = signaler->device };
+      const NTSTATUS status = signaler->destroy_device(&destroy);
+      if (status < 0)
+         TR_LOG("fence relay: private device destroy failed status=0x%08lx", (unsigned long)status);
+   }
+   if (signaler->adapter) {
+      const D3DKMT_CLOSEADAPTER close = { .hAdapter = signaler->adapter };
+      const NTSTATUS status = signaler->close_adapter(&close);
+      if (status < 0)
+         TR_LOG("fence relay: private adapter close failed status=0x%08lx", (unsigned long)status);
+   }
+}
+
 struct vgpu_explicit_fence_relay {
    PTRITON_DEVICE device;
    SRWLOCK lock;
@@ -642,6 +767,7 @@ struct vgpu_explicit_fence_relay {
    UINT64 (WINAPI *flush)(ID3D11DeviceContext1 *);
    UINT64 (WINAPI *completed)(ID3D11DeviceContext1 *);
    D3DKMT_HANDLE outer;
+   struct vgpu_fence_signaler signaler;
    UINT64 submitted;
    UINT64 published;
    HRESULT status;
@@ -666,15 +792,10 @@ vgpu_explicit_relay_publish(struct vgpu_explicit_fence_relay *relay)
    if (value <= relay->published)
       return;
 
-   const D3DDDICB_SIGNALSYNCHRONIZATIONOBJECTFROMCPU signal = {
-      .ObjectCount = 1,
-      .ObjectHandleArray = &relay->outer,
-      .FenceValueArray = &value,
-   };
-   const HRESULT hr = pD->KTCallbacks.pfnSignalSynchronizationObjectFromCpuCb(pD->hRTDevice.handle, &signal);
+   const HRESULT hr = vgpuFenceSignalerPublish(&relay->signaler, value);
    if (SUCCEEDED(hr)) {
       if (!relay->published && SUCCEEDED(removed))
-         fputs("Triton explicit fence: inner completion published\n", stderr);
+         fputs("Triton explicit fence: inner completion published from private device\n", stderr);
       relay->published = value;
    } else {
       if (SUCCEEDED(relay->status))
@@ -726,6 +847,7 @@ vgpu_explicit_relay_destroy(struct vgpu_explicit_fence_relay *relay)
       relay->set_event(pD->pCtx1, NULL);
    if (relay->completion_event)
       CloseHandle(relay->completion_event);
+   vgpuFenceSignalerDestroy(&relay->signaler);
    if (relay->outer) {
       const D3DDDICB_DESTROYSYNCHRONIZATIONOBJECT destroy = { .hSyncObject = relay->outer };
       pD->KTCallbacks.pfnDestroySynchronizationObjectCb(pD->hRTDevice.handle, &destroy);
@@ -738,7 +860,6 @@ vgpu_explicit_relay_init(PTRITON_DEVICE pD)
 {
    if (!pD->KTCallbacks.pfnCreateSynchronizationObject2Cb ||
        !pD->KTCallbacks.pfnDestroySynchronizationObjectCb ||
-       !pD->KTCallbacks.pfnSignalSynchronizationObjectFromCpuCb ||
        !pD->KTCallbacks.pfnWaitForSynchronizationObjectFromGpuCb)
       return E_NOINTERFACE;
 
@@ -758,11 +879,33 @@ vgpu_explicit_relay_init(PTRITON_DEVICE pD)
    if (SUCCEEDED(hr)) {
       D3DDDICB_CREATESYNCHRONIZATIONOBJECT2 create = {
          .Info.Type = D3DDDI_MONITORED_FENCE,
-         .Info.Flags.NoGPUAccess = 1,
+         .Info.Flags.Shared = 1,
+         .Info.Flags.NtSecuritySharing = 1,
       };
       hr = pD->KTCallbacks.pfnCreateSynchronizationObject2Cb(pD->hRTDevice.handle, &create);
       if (SUCCEEDED(hr))
          relay->outer = create.hSyncObject;
+   }
+   if (SUCCEEDED(hr)) {
+      LUID luid = pD->pAdapter->AdapterLuid;
+      if (!luid.HighPart && !luid.LowPart) {
+         IDXGIDevice *inner = NULL;
+         hr = ID3D11Device1_QueryInterface(pD->pDev1, &IID_IDXGIDevice, (void **)&inner);
+         if (SUCCEEDED(hr)) {
+            IDXGIAdapter *adapter = NULL;
+            hr = IDXGIDevice_GetAdapter(inner, &adapter);
+            if (SUCCEEDED(hr)) {
+               DXGI_ADAPTER_DESC desc;
+               hr = IDXGIAdapter_GetDesc(adapter, &desc);
+               if (SUCCEEDED(hr))
+                  luid = desc.AdapterLuid;
+               IDXGIAdapter_Release(adapter);
+            }
+            IDXGIDevice_Release(inner);
+         }
+      }
+      if (SUCCEEDED(hr))
+         hr = vgpuFenceSignalerInit(&relay->signaler, luid, relay->outer, pD->explicitFenceTrace);
    }
    if (SUCCEEDED(hr)) {
       relay->completion_event = CreateEventW(NULL, FALSE, FALSE, NULL);
@@ -1433,10 +1576,20 @@ tritonSharedBridgeExportBlob(void *pResourceWrapper, struct triton_shared_textur
    desc->plane_count = 1;
    desc->texture_layout = 0;
    uint64_t pitch = 0, offset = 0;
-   /* D3D12 resources: no DXVK interop surface, and the stride only matters
-    * for blob scanout */
-   if (!d3d12 && !vgpu_linear_layout(tex, &pitch, &offset))
-      TR_LOG("vgpu: export res_id=%u: no linear layout (scanout stride unknown)", res_id);
+   if (d3d12) {
+      HMODULE core = GetModuleHandleW(VGPU_VKD3D_CORE);
+      BOOL (WINAPI *get_layout)(IUnknown *, VkSubresourceLayout *) =
+         core ? (void *)GetProcAddress(core, "vkd3d_vgpu_linear_texture_layout") : NULL;
+      VkSubresourceLayout layout;
+      if (get_layout && get_layout(tex, &layout)) {
+         pitch = layout.rowPitch;
+         offset = layout.offset;
+      }
+   } else {
+      vgpu_linear_layout(tex, &pitch, &offset);
+   }
+   if (pitch)
+      desc->texture_layout = TRITON_TEXTURE_LAYOUT_DRM_LINEAR;
    desc->planes[0].offset = offset;
    desc->planes[0].pitch = pitch;
    TR_LOG("vgpu: export res_id=%u share=0x%x size=%llu pitch=%llu", res_id,
@@ -1505,6 +1658,48 @@ vgpu_create_import_alias(uint32_t res_id, const struct triton_shared_texture_des
       *share = create.hGlobalShare;
    }
    return status;
+}
+
+HRESULT
+vgpuOpenSharedTexture12(ID3D12Device *device, const D3D12_RESOURCE_DESC *texture,
+                        const VIOGPU_RESOURCE_SHARED_TEXTURE_OPTIONS *options,
+                        UINT res_id, UINT64 size, ID3D12Resource **out)
+{
+   HMODULE core = GetModuleHandleW(VGPU_VKD3D_CORE);
+   HRESULT (WINAPI *import)(ID3D12Device *, const D3D12_RESOURCE_DESC *, HANDLE,
+                            const VkSubresourceLayout *, const UINT64 *, ID3D12Resource **) =
+      core ? (void *)GetProcAddress(core, "vkd3d_vgpu_open_linear_texture") : NULL;
+   if (!import)
+      return E_NOINTERFACE;
+
+   InitOnceExecuteOnce(&vgpu_kmt.once, vgpu_kmt_init, NULL, NULL);
+   if (!vgpu_kmt.device)
+      return E_NOINTERFACE;
+
+   struct triton_shared_texture_desc desc = {
+      .allocation_size = size,
+      .backing_cookie = VioGpuSharedTexCookie(options->create_ctx_id, options->blob_id),
+   };
+   D3DKMT_HANDLE resource = 0, share = 0;
+   NTSTATUS status = vgpu_create_import_alias(res_id, &desc, &resource, &share);
+   if (!NT_SUCCESS(status))
+      return HRESULT_FROM_NT(status);
+
+   HRESULT hr = E_FAIL;
+   if (resource && share) {
+      const VkSubresourceLayout plane = {
+         .offset = options->planes[0].offset,
+         .rowPitch = options->planes[0].pitch,
+      };
+      hr = import(device, texture, (HANDLE)(uintptr_t)share, &plane, &size, out);
+   }
+   if (resource) {
+      const D3DKMT_DESTROYALLOCATION destroy = { .hDevice = vgpu_kmt.device, .hResource = resource };
+      status = vgpu_kmt.destroyAllocation(&destroy);
+      if (!NT_SUCCESS(status))
+         TR_LOG("12.shared: close temporary KMT alias failed status=0x%08lx", status);
+   }
+   return hr;
 }
 
 static HRESULT

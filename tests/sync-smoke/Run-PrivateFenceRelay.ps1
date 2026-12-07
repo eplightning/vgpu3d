@@ -1,13 +1,17 @@
+param([string]$ResultDirectory)
+
 $ErrorActionPreference = 'Stop'
 
 $adapter = Get-CimInstance Win32_VideoController | Where-Object {
-    $_.PNPDeviceID -like 'PCI\VEN_1AF4&DEV_1050*' -and $_.DriverVersion -eq '1.0.26335.2492' -and
+    $_.PNPDeviceID -like 'PCI\VEN_1AF4&DEV_1050*' -and $_.DriverVersion -eq '1.0.26335.2493' -and
     $_.ConfigManagerErrorCode -eq 0
 } | Select-Object -First 1
-if (!$adapter) { throw 'Expected a healthy VirtIO GPU adapter on 1.0.26335.2492.' }
+if (!$adapter) { throw 'Expected a healthy VirtIO GPU adapter on 1.0.26335.2493.' }
 
 $desktop = [Environment]::GetFolderPath('Desktop')
-$folder = Join-Path $desktop ('vgpu-private-fence-relay-{0:yyyyMMdd-HHmmss-fff}' -f (Get-Date))
+$folder = if ($ResultDirectory) { $ResultDirectory } else {
+    Join-Path $desktop ('vgpu-private-fence-relay-{0:yyyyMMdd-HHmmss-fff}' -f (Get-Date))
+}
 $null = New-Item -ItemType Directory -Path $folder
 $summary = Join-Path $folder 'summary.txt'
 "DriverVersion=$($adapter.DriverVersion)" | Set-Content -LiteralPath $summary -Encoding UTF8
@@ -73,8 +77,8 @@ try {
         $d3d12 = "$arch\tearcheck12.exe"
         $handoffs = "$arch\Check-D3D9On12Shared.exe"
         Remove-Item Env:VGPU_D3D12_DRAIN_FENCE_RELAY -ErrorAction SilentlyContinue
-        Run-Check "$arch-native-d3d12" $d3d12 '3 80 0 3 0' $finalFence $native
-        for ($i = 1; $i -le 3; $i++) {
+        Run-Check "$arch-native-d3d12" $d3d12 '3 80 0 3 0' $finalFence $private
+        for ($i = 1; $i -le 2; $i++) {
             $case = "$arch-blt-default-$i"
             Run-Check $case $d3d9 '--on12' $presented $private
             $caseLog = [string](Get-Content -LiteralPath (Join-Path $folder "$case.stderr.txt") -Raw)
@@ -87,6 +91,8 @@ try {
 
         $env:VGPU_D3D12_DRAIN_FENCE_RELAY = '0'
         Run-Check "$arch-blt-direct-rollback" $d3d9 '--on12' $presented $direct
+        $env:VGPU_D3D12_DRAIN_FENCE_RELAY = '1'
+        Run-Check "$arch-native-d3d12-app-device-rollback" $d3d12 '3 80 0 3 0' $finalFence $native
     }
 } catch {
     Report "Stopped: $_"

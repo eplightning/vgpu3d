@@ -1,0 +1,66 @@
+param([switch]$Producer11Only)
+
+$ErrorActionPreference = 'Stop'
+$version = if ($Producer11Only) { '1.0.26335.2499' } else { '1.0.26335.2496' }
+$adapter = Get-CimInstance Win32_VideoController | Where-Object {
+    $_.PNPDeviceID -like 'PCI\VEN_1AF4&DEV_1050*' -and $_.DriverVersion -eq $version -and
+    $_.ConfigManagerErrorCode -eq 0
+} | Select-Object -First 1
+if (!$adapter) { throw "Expected a healthy VirtIO GPU adapter on $version." }
+
+$desktop = [Environment]::GetFolderPath('Desktop')
+$folder = Join-Path $desktop ('vgpu-wpf-present-{0:yyyyMMdd-HHmmss-fff}' -f (Get-Date))
+$null = New-Item -ItemType Directory -Path $folder
+$summary = Join-Path $folder 'summary.txt'
+"DriverVersion=$($adapter.DriverVersion)" | Set-Content -LiteralPath $summary -Encoding UTF8
+
+function Report([string]$line) {
+    Write-Host $line
+    Add-Content -LiteralPath $summary -Value $line -Encoding UTF8
+}
+
+foreach ($name in 'VK_DRIVER_FILES','VK_ICD_FILENAMES','VK_ADD_DRIVER_FILES',
+                  'VGPU_D3D12_SCHEDULER_WAIT','VGPU_D3D12_DRAIN_FENCE_RELAY') {
+    Remove-Item -LiteralPath "Env:$name" -ErrorAction SilentlyContinue
+}
+$overall = $true
+foreach ($arch in 'x64','x86') {
+    $root = if ($arch -eq 'x86') { 'SysWOW64' } elseif ([Environment]::Is64BitProcess) { 'System32' } else { 'Sysnative' }
+    $ps = Join-Path $env:WINDIR "$root\WindowsPowerShell\v1.0\powershell.exe"
+    $script = Join-Path $PSScriptRoot "$arch\Check-D3DImage.ps1"
+    $cases = if ($Producer11Only) { 'd3d11' } elseif ($arch -eq 'x64') { 'plain-stock','plain-shared','software','shared','private' } else { 'shared' }
+    foreach ($source in $cases) {
+        Remove-Item Env:VGPU_D3D12_SHARE_TEXTURE_PROBE -ErrorAction SilentlyContinue
+        if ($source -in 'plain-shared','shared','private') { $env:VGPU_D3D12_SHARE_TEXTURE_PROBE = '1' }
+        $mode = if ($source -like 'plain-*') { 'plain' } else { $source }
+        $stdout = Join-Path $folder "$arch-$source.stdout.txt"
+        $stderr = Join-Path $folder "$arch-$source.stderr.txt"
+        Report "Starting $arch WPF case $source. Leave the test window visible."
+        $proc = Start-Process -FilePath $ps -ArgumentList "-NoProfile -STA -ExecutionPolicy Bypass -File `"$script`" -Mode $mode" `
+            -WorkingDirectory (Split-Path -Parent $script) -PassThru -NoNewWindow `
+            -RedirectStandardOutput $stdout -RedirectStandardError $stderr
+        try {
+            $null = $proc.Handle
+            if (!$proc.WaitForExit(45000)) {
+                Report "$arch $source WPF timed out. PID $($proc.Id) remains available."
+                Write-Host "Copy the entire $folder folder to /shared."
+                exit 1
+            }
+            $out = [string](Get-Content -LiteralPath $stdout -Raw)
+            $err = [string](Get-Content -LiteralPath $stderr -Raw)
+            $passed = $proc.ExitCode -eq 0 -and $out -match 'PASS: (WPF D3DImage displayed all four frames|plain WPF window displayed green)'
+            $aliased = $err -match 'Triton D3D12 shared open: aliased resource \d+x\d+ fmt=\d+ pitch=\d+'
+            if ($Producer11Only) { $passed = $passed -and $aliased }
+            Report "$arch $source WPF pixels=$passed D3D12AliasLogged=$aliased exit=$($proc.ExitCode)"
+            Get-Content -LiteralPath $stdout | ForEach-Object { Report $_ }
+            Get-Content -LiteralPath $stderr | Select-String 'Triton shared present:' |
+                ForEach-Object { Report $_.Line }
+            $overall = $overall -and $passed
+        } finally {
+            $proc.Dispose()
+        }
+    }
+}
+Report "WpfOverallPass=$overall"
+Write-Host "Copy the entire $folder folder to /shared."
+if (!$overall) { exit 1 }

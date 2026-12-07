@@ -21,6 +21,10 @@ typedef struct d3d9on12_args {
 static LRESULT CALLBACK
 wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
 {
+    if (m == WM_DESTROY) {
+        PostQuitMessage(0);
+        return 0;
+    }
     return DefWindowProcA(h, m, w, l);
 }
 
@@ -28,7 +32,9 @@ int
 main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
-    const BOOL on12 = argc == 2 && !strcmp(argv[1], "--on12");
+    const BOOL on12 = argc >= 2 && !strcmp(argv[1], "--on12");
+    const BOOL capture = argc == 3 && on12 && !strcmp(argv[2], "--capture");
+    const BOOL bgra = argc == 3 && on12 && !strcmp(argv[2], "--bgra");
     IDirect3D9 *d3d;
     if (on12) {
         typedef IDirect3D9 *(WINAPI *create_on12_fn)(UINT, d3d9on12_args *, UINT);
@@ -52,13 +58,17 @@ main(int argc, char **argv)
     WNDCLASSA wc = { 0, wndproc, 0, 0, GetModuleHandleA(NULL), NULL, LoadCursor(NULL, IDC_ARROW), NULL, NULL,
                      "d3d9test" };
     RegisterClassA(&wc);
-    HWND hwnd = CreateWindowA("d3d9test", "d3d9test", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 100, 100, 640, 480, NULL,
+    const char *title = capture ? "D3D9On12 OBS capture target" : "d3d9test";
+    HWND hwnd = CreateWindowA("d3d9test", title, WS_OVERLAPPEDWINDOW | WS_VISIBLE, 100, 100, 640, 480, NULL,
                               NULL, wc.hInstance, NULL);
+
+    if (bgra)
+        SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
 
     D3DPRESENT_PARAMETERS pp = { 0 };
     pp.Windowed = TRUE;
     pp.SwapEffect = D3DSWAPEFFECT_DISCARD;
-    pp.BackBufferFormat = D3DFMT_X8R8G8B8;
+    pp.BackBufferFormat = bgra ? D3DFMT_A8R8G8B8 : D3DFMT_X8R8G8B8;
     pp.BackBufferWidth = 64;
     pp.BackBufferHeight = 64;
     pp.hDeviceWindow = hwnd;
@@ -75,7 +85,7 @@ main(int argc, char **argv)
     IDirect3DDevice9_Clear(dev, 0, NULL, D3DCLEAR_TARGET, D3DCOLOR_XRGB(64, 128, 191), 1.0f, 0);
     IDirect3DSurface9 *bb = NULL, *sys = NULL;
     IDirect3DDevice9_GetBackBuffer(dev, 0, 0, D3DBACKBUFFER_TYPE_MONO, &bb);
-    IDirect3DDevice9_CreateOffscreenPlainSurface(dev, 64, 64, D3DFMT_X8R8G8B8, D3DPOOL_SYSTEMMEM, &sys, NULL);
+    IDirect3DDevice9_CreateOffscreenPlainSurface(dev, 64, 64, pp.BackBufferFormat, D3DPOOL_SYSTEMMEM, &sys, NULL);
     hr = IDirect3DDevice9_GetRenderTargetData(dev, bb, sys);
     D3DLOCKED_RECT lr;
     int ok = 0;
@@ -88,19 +98,59 @@ main(int argc, char **argv)
         printf("[FAIL] GetRenderTargetData/LockRect 0x%08lx\n", hr);
     }
 
-    DWORD end = GetTickCount() + 3000;
+    const ULONGLONG start = GetTickCount64();
+    const ULONGLONG duration = capture ? 60000 : 3000;
     unsigned frames = 0;
-    while (GetTickCount() < end) {
+    BOOL closed = FALSE;
+    BOOL saw_red = FALSE, saw_blue = FALSE;
+    ULONGLONG next_sample = start;
+    while (!closed && GetTickCount64() - start < duration) {
         MSG msg;
-        while (PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE))
+        while (PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE)) {
+            if (msg.message == WM_QUIT) {
+                closed = TRUE;
+                break;
+            }
             DispatchMessageA(&msg);
-        IDirect3DDevice9_Clear(dev, 0, NULL, D3DCLEAR_TARGET, D3DCOLOR_XRGB(frames % 256, 80, 160), 1.0f, 0);
+        }
+        if (closed)
+            break;
+        const BOOL alternate = (capture || bgra) && ((GetTickCount64() - start) / 750) % 2;
+        const D3DCOLOR color = (capture || bgra) ? (alternate ? D3DCOLOR_XRGB(220, 48, 30) : D3DCOLOR_XRGB(28, 95, 211))
+                                       : D3DCOLOR_XRGB(frames % 256, 80, 160);
+        IDirect3DDevice9_Clear(dev, 0, NULL, D3DCLEAR_TARGET, color, 1.0f, 0);
         if (FAILED(IDirect3DDevice9_Present(dev, NULL, NULL, NULL, NULL))) {
             printf("[FAIL] Present\n");
             return 1;
         }
         frames++;
+        if (bgra && GetTickCount64() >= next_sample) {
+            RECT client;
+            GetClientRect(hwnd, &client);
+            POINT center = {client.right / 2, client.bottom / 2};
+            ClientToScreen(hwnd, &center);
+            HDC screen = GetDC(NULL);
+            if (screen) {
+                const COLORREF pixel = GetPixel(screen, center.x, center.y);
+                ReleaseDC(NULL, screen);
+                if (!saw_red && pixel == RGB(220, 48, 30)) {
+                    saw_red = TRUE;
+                    printf("[INFO] BGRA present displayed red\n");
+                }
+                if (!saw_blue && pixel == RGB(28, 95, 211)) {
+                    saw_blue = TRUE;
+                    printf("[INFO] BGRA present displayed blue\n");
+                }
+            }
+            next_sample = GetTickCount64() + 100;
+        }
     }
-    printf("[PASS] presented %u frames (%.1f fps)\n", frames, frames / 3.0);
+    const double elapsed = (GetTickCount64() - start) / 1000.0;
+    printf("[PASS] presented %u frames (%.1f fps)\n", frames, elapsed > 0 ? frames / elapsed : 0.0);
+    if (bgra) {
+        printf("[%s] BGRA desktop pixels red=%d blue=%d\n", saw_red && saw_blue ? "PASS" : "FAIL",
+               saw_red, saw_blue);
+        ok = ok && saw_red && saw_blue;
+    }
     return ok ? 0 : 1;
 }

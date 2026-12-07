@@ -1,4 +1,4 @@
-param([switch]$RestartAdapter, [switch]$Readiness, [switch]$PrivateImport, [switch]$CheckDefault, [switch]$CheckDefaultHistory, [switch]$CompareOptIn, [switch]$CheckBindings, [switch]$SeparateWait, [switch]$CompareKeyedRelay, [switch]$KeyedScaling, [switch]$BoundaryOnly, [switch]$HistoryScaling, [string]$ResultDirectory, [string]$DriverVersion = "1.0.26335.2468")
+param([switch]$RestartAdapter, [switch]$D3D12Recovery, [switch]$CheckPrivateRelay, [switch]$Readiness, [switch]$PrivateImport, [switch]$CheckDefault, [switch]$CheckDefaultHistory, [switch]$CompareOptIn, [switch]$CheckBindings, [switch]$SeparateWait, [switch]$CompareKeyedRelay, [switch]$KeyedScaling, [switch]$BoundaryOnly, [switch]$HistoryScaling, [string]$ResultDirectory, [string]$DriverVersion = "1.0.26335.2468")
 
 $ErrorActionPreference = 'Stop'
 if ($CheckDefaultHistory) { $CheckDefault = $true }
@@ -104,7 +104,13 @@ function Run-Case([string]$Exe, [string]$Arguments, [string]$Name, [int]$TokenCo
             $inbound -eq $ExpectedHistoryEdges -and $resolve -eq $ExpectedHistoryEdges -and
             $diagnostics -notmatch 'Triton shared order: outer wait passed|Triton shared order: inner marker relayed'
     }
+    $privatePublications = 0
+    if ($CheckPrivateRelay -and $diagnostics) {
+        $privatePublications = [regex]::Matches($diagnostics, 'Triton explicit fence: inner completion published from private device').Count
+    }
+    if ($CheckPrivateRelay) { $pass = $pass -and $privatePublications -eq $TokenCount }
     $line = "$Name Pass=$pass ExitCode=$exitCode Acquire=$tokens FlushRelay=$relays Published=$published Expected=$TokenCount PrivateImport=$private SeparateWait=$separate"
+    if ($CheckPrivateRelay) { $line += " PrivatePublications=$privatePublications" }
     if ($LegacyKeyed) { $line += " KeyedOuter=$keyedOuter KeyedRelay=$keyedRelay" }
     if ($HistoryKeyed) { $line += " HistoryInbound=$inbound Resolve=$resolve" }
     Report $line
@@ -143,6 +149,7 @@ function Run-Round([string]$Round) {
 
 function Test-HeldWait([switch]$ExitWhileHeld) {
     $active = @()
+    $d3d12 = @()
     $restart = $null
     $ok = $true
     try {
@@ -186,6 +193,28 @@ function Test-HeldWait([switch]$ExitWhileHeld) {
                 $null = $entry.Cancel.Set()
             }
         } else {
+            if ($D3D12Recovery) {
+                Remove-Item Env:VGPU_D3D12_SCHEDULER_WAIT, Env:VGPU_D3D12_DRAIN_FENCE_RELAY -ErrorAction SilentlyContinue
+                $env:VGPU_D3D12_SCHEDULER_TIMING = '1'
+                foreach ($arch in 'x64','x86') {
+                    $name = "active-d3d12-$arch"
+                    $exe = Join-Path $PSScriptRoot "$arch\tearcheck12.exe"
+                    $probe = Start-Case $exe '45 80 0 3 0' $name
+                    $d3d12 += [pscustomobject]@{ Name=$name; Probe=$probe }
+                    $null = $probe.Handle
+                }
+                foreach ($entry in $d3d12) {
+                    $log = Join-Path $folder "$($entry.Name).err.txt"
+                    $clock = [Diagnostics.Stopwatch]::StartNew()
+                    while (!(Select-String -LiteralPath $log -Pattern 'first inner drain fence relayed from private device' -SimpleMatch -Quiet)) {
+                        if ($entry.Probe.HasExited -or $clock.Elapsed.TotalSeconds -ge 8) {
+                            throw "$($entry.Name) did not use the private device before the restart."
+                        }
+                        Start-Sleep -Milliseconds 50
+                    }
+                }
+                Report 'Both D3D12 render workloads are using the private-device relay.'
+            }
             Report 'Both D3D11 waits are held. Approve the prompt for one display-adapter restart.'
             $restart = Start-Process -FilePath "$env:SystemRoot\System32\pnputil.exe" `
                 -ArgumentList ('/restart-device "{0}"' -f $adapter.PNPDeviceID) -Verb RunAs -PassThru -WindowStyle Hidden
@@ -212,6 +241,14 @@ function Test-HeldWait([switch]$ExitWhileHeld) {
                 $ok = $false
             }
         }
+        foreach ($entry in $d3d12) {
+            $exited = $entry.Probe.WaitForExit(10000)
+            $log = Join-Path $folder "$($entry.Name).out.txt"
+            $removed = Select-String -LiteralPath $log -Pattern 'D3D12 device lost' -SimpleMatch -Quiet
+            $recovered = $exited -and $entry.Probe.ExitCode -eq 3 -and $removed
+            Report "$($entry.Name) exited=$exited deviceRemoved=$removed pass=$recovered"
+            $ok = $ok -and $recovered
+        }
         $clock = [Diagnostics.Stopwatch]::StartNew()
         do {
             $health = Get-PnpDevice -InstanceId $adapter.PNPDeviceID -ErrorAction SilentlyContinue
@@ -221,6 +258,13 @@ function Test-HeldWait([switch]$ExitWhileHeld) {
         Report "Adapter status=$($health.Status)"
         if ($health.Status -ne 'OK') { throw 'The adapter did not return to OK status.' }
     } finally {
+        foreach ($entry in $d3d12) {
+            if (!$entry.Probe.HasExited) {
+                $entry.Probe.Kill()
+                $null = $entry.Probe.WaitForExit(2000)
+            }
+            $entry.Probe.Dispose()
+        }
         if ($restart) { $restart.Dispose() }
         foreach ($entry in $active) {
             $null = $entry.Cancel.Set()

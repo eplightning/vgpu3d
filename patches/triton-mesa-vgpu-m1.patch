@@ -1,7 +1,17 @@
 diff --git a/src/virtio/neptune/triton/triton.h b/src/virtio/neptune/triton/triton.h
 --- a/src/virtio/neptune/triton/triton.h
 +++ b/src/virtio/neptune/triton/triton.h
-@@ -59,8 +59,44 @@
+@@ -47,6 +47,9 @@
+ 
+ typedef struct TRITON_ADAPTER {
+     D3D10DDI_HRTADAPTER          hRTAdapter;
++#ifdef VGPU_DXVK_INPROC
++    LUID                        AdapterLuid;
++#endif
+     /* Host feature snapshot (tritonHostCaps.h), taken on the first
+      * GetCaps; every host-backed cap answer translates out of it. */
+     INIT_ONCE                    HostCapsOnce;
+@@ -59,8 +62,44 @@
      D3D_FEATURE_LEVEL            CapsFeatureLevel;
  } TRITON_ADAPTER, *PTRITON_ADAPTER;
  
@@ -46,7 +56,7 @@ diff --git a/src/virtio/neptune/triton/triton.h b/src/virtio/neptune/triton/trit
  
  typedef struct TRITON_DEVICE {
      D3D10DDI_HRTDEVICE              hRTDevice;
-@@ -131,6 +167,43 @@
+@@ -131,6 +170,43 @@
       * DxgkDdiPresent / DxgkDdiSetVidPnSourceAddress. NULL until created:
       * present is then unavailable but rendering still works. */
      HANDLE                                           hKMContext;
@@ -90,7 +100,7 @@ diff --git a/src/virtio/neptune/triton/triton.h b/src/virtio/neptune/triton/trit
      PFNDDXGIDDI_PRESENTCB                            pfnPresentCb;
  
      /* Escapes, runtime virtio context and residency requests on the
-@@ -247,7 +320,13 @@
+@@ -247,7 +323,13 @@
   * in dxvk_shared_resource.h): with MISC_SHARED, forces the dmabuf export to
   * DRM_FORMAT_MOD_LINEAR so scanout consumers without modifier plumbing can
   * import it.  Value is ABI with the host dxvk build. */
@@ -104,7 +114,7 @@ diff --git a/src/virtio/neptune/triton/triton.h b/src/virtio/neptune/triton/trit
  
  /* Defines a CalcPrivate*Size DDI whose private object has a fixed size. */
  #define TR_CALC_PRIVATE_SIZE(name, type, ...)                          \
-@@ -338,7 +417,190 @@
+@@ -338,7 +420,191 @@
  
      /* Head of the intrusive list of live views wrapping this resource. */
      TRITON_VIEWLINK       *pViewList;
@@ -145,6 +155,7 @@ diff --git a/src/virtio/neptune/triton/triton.h b/src/virtio/neptune/triton/trit
 +void vgpuSharedOrderForgetInbound(PTRITON_DEVICE device, PTRITON_RESOURCE resource);
 +BOOL vgpuSharedOrderFirstAccess(PTRITON_DEVICE device, ID3D11Resource *resource);
 +BOOL vgpuSharedOrderFirstShader(PTRITON_DEVICE device, BOOL compute);
++LUID vgpuRelayAdapterLuid(HANDLE adapter, const D3DDDI_ADAPTERCALLBACKS *callbacks);
 +void vgpuExplicitFencePrepareDestroy(PTRITON_DEVICE device);
 +void vgpuExplicitFenceDestroy(PTRITON_DEVICE device);
 +BOOL vgpuExplicitFenceFlush(PTRITON_DEVICE device);
@@ -375,17 +386,19 @@ diff --git a/src/virtio/neptune/triton/triton12.h b/src/virtio/neptune/triton/tr
  
  typedef struct TRITON12_DESCRIPTOR_HEAP
  {
-@@ -192,6 +222,9 @@
+@@ -192,6 +222,11 @@
       * a present source a companion in its place where the source's shape
       * allows one. */
      BOOL                         ResidencyOnlyAlloc;
++    BOOL                         ImportedAllocation;
++    BOOL                         SharedTexture;
 +#ifdef VGPU_DXVK_INPROC
 +    struct vgpu_blt_frame *lastBlt;
 +#endif
  } TRITON12_RESOURCE, *PTRITON12_RESOURCE;
  
  typedef struct TRITON12_QUERYHEAP
-@@ -207,6 +240,10 @@
+@@ -207,6 +242,10 @@
  typedef struct TRITON12_QUEUE
  {
      ID3D12CommandQueue          *pQueue;
@@ -396,7 +409,7 @@ diff --git a/src/virtio/neptune/triton/triton12.h b/src/virtio/neptune/triton/tr
      PTRITON12_DEVICE             pDev;
      /* Per-queue kernel context (pfnCreateContextVirtualCb): the runtime
       * binds it to hRTCommandQueue and performs its kernel-side fence
-@@ -229,6 +266,9 @@
+@@ -229,6 +268,9 @@
       * actually sent: a Wait on a value whose Signal is not yet in the
       * ring is never resolved by the host's in-order submission. */
      UINT64                       DrainVisible;
@@ -406,7 +419,7 @@ diff --git a/src/virtio/neptune/triton/triton12.h b/src/virtio/neptune/triton/tr
      /* Auto-reset event the present-fence arm in t12Present waits on, so the
       * frame is not reported to the compositor until the GPU has finished it.
       * One per queue rather than one per frame -- each arm mints its own
-@@ -298,6 +338,15 @@
+@@ -298,6 +340,18 @@
      return hr;
  }
  
@@ -415,6 +428,9 @@ diff --git a/src/virtio/neptune/triton/triton12.h b/src/virtio/neptune/triton/tr
 +void vgpuSchedulerWaitPrepareDestroy(PTRITON12_QUEUE q);
 +void vgpuSchedulerWaitDestroy(PTRITON12_QUEUE q);
 +BOOL vgpuCancelDrainEvent(PTRITON12_QUEUE q, HANDLE event);
++HRESULT vgpuOpenSharedTexture12(ID3D12Device *device, const D3D12_RESOURCE_DESC *texture,
++                               const VIOGPU_RESOURCE_SHARED_TEXTURE_OPTIONS *options,
++                               UINT res_id, UINT64 size, ID3D12Resource **out);
 +BOOL vgpuSchedulerWaitSubmit(PTRITON12_QUEUE q, UINT64 value);
 +BOOL vgpuSchedulerWaitPresentBoundary(PTRITON12_QUEUE q);
 +#endif
@@ -422,7 +438,7 @@ diff --git a/src/virtio/neptune/triton/triton12.h b/src/virtio/neptune/triton/tr
  typedef struct TRITON12_ALLOCATOR
  {
      ID3D12CommandAllocator      *pAlloc;
-@@ -327,7 +376,7 @@
+@@ -327,7 +381,7 @@
       * recording entries do not QueryInterface per call.  IfaceTried marks
       * an index as resolved, NULL included.  A list records on one thread
       * at a time, so no lock. */
@@ -431,7 +447,7 @@ diff --git a/src/virtio/neptune/triton/triton12.h b/src/virtio/neptune/triton/tr
      UINT                         IfaceTried;
      PTRITON12_DEVICE             pDev;
      /* Recording-thread stamp, kept only under
-@@ -342,7 +391,25 @@
+@@ -342,7 +396,25 @@
       * list). */
      UINT                         ApiType;
      BOOL                         AwaitingReset;
@@ -457,6 +473,14 @@ diff --git a/src/virtio/neptune/triton/triton12.h b/src/virtio/neptune/triton/tr
  
  /* Each object family installs its own slots into the tables the runtime
   * hands to pfnFillDDITable. */
+@@ -393,6 +465,7 @@
+  * itself (the resource IS the shared surface — primaries), non-NULL
+  * exports that surface instead (the present-copy companion) while the
+  * allocation is still registered against r's runtime handle. */
++UINT triton12SharedCreateTraceMode(void);
+ BOOL triton12RegisterSharedBlob(PTRITON12_DEVICE p, PTRITON12_RESOURCE r,
+                                 BOOL primary, ID3D12Resource *pSurf);
+ 
 diff --git a/src/virtio/neptune/triton/tritonDDI.c b/src/virtio/neptune/triton/tritonDDI.c
 --- a/src/virtio/neptune/triton/tritonDDI.c
 +++ b/src/virtio/neptune/triton/tritonDDI.c
@@ -564,6 +588,16 @@ diff --git a/src/virtio/neptune/triton/tritonDDI.c b/src/virtio/neptune/triton/t
 +#endif
      return S_OK;
  }
+ 
+@@ -1289,6 +1349,9 @@
+     if (!pAdapter) return E_OUTOFMEMORY;
+ 
+     pAdapter->hRTAdapter  = pOpenData->hRTAdapter;
++#ifdef VGPU_DXVK_INPROC
++    pAdapter->AdapterLuid = vgpuRelayAdapterLuid(pAdapter->hRTAdapter.handle, pOpenData->pAdapterCallbacks);
++#endif
+ 
+     pOpenData->hAdapter.pDrvPrivate = pAdapter;
  
 diff --git a/src/virtio/neptune/triton/tritonDDI12.c b/src/virtio/neptune/triton/tritonDDI12.c
 --- a/src/virtio/neptune/triton/tritonDDI12.c
@@ -1149,21 +1183,12 @@ diff --git a/src/virtio/neptune/triton/tritonDDI12.c b/src/virtio/neptune/triton
      case D3D12DDI_TABLE_TYPE_DXGI:
          /* Every DXGI DDI revision is a prefix-compatible array of
           * HRESULT (*)(arg *) entries, so the newest layout stubs any. */
-@@ -1402,6 +1838,19 @@
+@@ -1402,6 +1838,10 @@
  
      pAdapter->hRTAdapter  = pOpenData->hRTAdapter;
  
 +#ifdef VGPU_DXVK_INPROC
-+    if (pOpenData->pAdapterCallbacks && pOpenData->pAdapterCallbacks->pfnQueryAdapterInfoCb) {
-+        VIOGPU_ADAPTERINFO info = {0};
-+        const D3DDDICB_QUERYADAPTERINFO query = {
-+            .pPrivateDriverData = &info,
-+            .PrivateDriverDataSize = sizeof(info),
-+        };
-+        if (SUCCEEDED(pOpenData->pAdapterCallbacks->pfnQueryAdapterInfoCb(
-+                pAdapter->hRTAdapter.handle, &query)) && info.IamVioGPU == VIOGPU_IAM)
-+            pAdapter->AdapterLuid = info.AdapterLuid;
-+    }
++    pAdapter->AdapterLuid = vgpuRelayAdapterLuid(pAdapter->hRTAdapter.handle, pOpenData->pAdapterCallbacks);
 +#endif
 +
      /* Latch the host capset bits: every host-backend-dependent cap
@@ -2728,7 +2753,7 @@ diff --git a/src/virtio/neptune/triton/tritonList12.c b/src/virtio/neptune/trito
 diff --git a/src/virtio/neptune/triton/tritonPresent12.c b/src/virtio/neptune/triton/tritonPresent12.c
 --- a/src/virtio/neptune/triton/tritonPresent12.c
 +++ b/src/virtio/neptune/triton/tritonPresent12.c
-@@ -70,14 +70,14 @@
+@@ -70,14 +70,22 @@
      d.CpuAccessFlags = 0;
      d.MiscFlags      = D3D11_RESOURCE_MISC_SHARED;
  
@@ -2736,6 +2761,14 @@ diff --git a/src/virtio/neptune/triton/tritonPresent12.c b/src/virtio/neptune/tr
 -    if (!tritonKmFillSharedExchange(&ax, pSurf, &d, primary))
 +    VIOGPU_CREATE_ALLOCATION_ALIAS alias;
 +    if (!tritonKmFillSharedExchange(&alias, pSurf, &d, primary))
++        return FALSE;
++
++    if (pSurf != r->pResource)
++        alias.Base.Base.OptionsShared.texture_layout = 0;
++    if (r->SharedTexture && !(r->Desc.Flags & D3D12DDI_RESOURCE_FLAG_0003_RENDER_TARGET))
++        alias.Base.Base.OptionsShared.bind_flags &= ~D3D11_BIND_RENDER_TARGET;
++    if (r->SharedTexture &&
++        alias.Base.Base.OptionsShared.texture_layout != TRITON_TEXTURE_LAYOUT_DRM_LINEAR)
          return FALSE;
  
      D3D12DDI_ALLOCATION_INFO_0022 ai;
@@ -2747,7 +2780,47 @@ diff --git a/src/virtio/neptune/triton/tritonPresent12.c b/src/virtio/neptune/tr
      if (primary) {
          ai.Flags = D3D12DDI_ALLOCATION_INFO_FLAGS_0022_PRIMARY;
          ai.VidPnSourceId = 0;
-@@ -100,7 +100,7 @@
+@@ -85,11 +93,38 @@
+ 
+     D3D12DDICB_ALLOCATE_0022 cb;
+     memset(&cb, 0, sizeof(cb));
++    VIOGPU_CREATE_RESOURCE_EXCHANGE shared_data = {0};
++    if (r->SharedTexture) {
++        cb.pPrivateDriverData = &shared_data;
++        cb.PrivateDriverDataSize = sizeof(shared_data);
++    }
+     cb.hResource        = r->hRTResource.handle;
+     cb.NumAllocations   = 1;
+     cb.pAllocationInfo  = &ai;
+ 
+-    HRESULT hr = p->pUMCallbacks->pfnAllocateCb(p->hRTDevice, &cb);
++    const UINT trace = triton12SharedCreateTraceMode();
++    HRESULT hr;
++    if (trace == 2 && r->SharedTexture && primary == FALSE && pSurf == r->pResource) {
++        const D3D12DDICB_ALLOCATE_0022 complete = cb;
++        cb.pPrivateDriverData = NULL;
++        cb.PrivateDriverDataSize = 0;
++        hr = p->pUMCallbacks->pfnAllocateCb(p->hRTDevice, &cb);
++        fprintf(stderr, "Triton share allocate without resource data: %llux%u fmt=%u hr=0x%08lx resource=%u allocation=%u\n",
++                (unsigned long long)r->Desc.Width, r->Desc.Height, (unsigned)r->Desc.Format,
++                (unsigned long)hr, !!cb.hKMResource, !!ai.hAllocation);
++        if (hr == E_INVALIDARG && !cb.hKMResource && !ai.hAllocation) {
++            cb = complete;
++            hr = p->pUMCallbacks->pfnAllocateCb(p->hRTDevice, &cb);
++        }
++    } else {
++        hr = p->pUMCallbacks->pfnAllocateCb(p->hRTDevice, &cb);
++    }
++    if (trace)
++        fprintf(stderr, "Triton share allocate: %llux%u fmt=%u primary=%u companion=%u bytes=%u "
++                "hr=0x%08lx resource=%u allocation=%u\n",
++                (unsigned long long)r->Desc.Width, r->Desc.Height, (unsigned)r->Desc.Format,
++                (unsigned)primary, pSurf != r->pResource, cb.PrivateDriverDataSize,
++                (unsigned long)hr, !!cb.hKMResource, !!ai.hAllocation);
+     if (FAILED(hr) || !ai.hAllocation) {
+         TR_LOG("12.shared: pfnAllocateCb failed hr=0x%08lx",
+                (unsigned long)hr);
+@@ -100,7 +135,7 @@
      r->hKMAllocation = ai.hAllocation;
      tritonKmRequestResidency(&p->Km, ai.hAllocation);
      TR_LOG_HOT("12.shared: exporter blob_id=0x%llx alloc=0x%x %llux%u primary=%d",
@@ -2756,7 +2829,7 @@ diff --git a/src/virtio/neptune/triton/tritonPresent12.c b/src/virtio/neptune/tr
             (unsigned long long)r->Desc.Width, r->Desc.Height, primary);
      return TRUE;
  }
-@@ -114,9 +114,14 @@
+@@ -114,9 +149,14 @@
  static ULONGLONG
  t12MintAllocCookie(void)
  {
@@ -2771,7 +2844,7 @@ diff --git a/src/virtio/neptune/triton/tritonPresent12.c b/src/virtio/neptune/tr
  }
  
  D3DKMT_HANDLE
-@@ -233,50 +238,71 @@
+@@ -233,50 +273,71 @@
  
  /* ---------- list-table pfnPresent ---------- */
  
@@ -2877,7 +2950,7 @@ diff --git a/src/virtio/neptune/triton/tritonPresent12.c b/src/virtio/neptune/tr
  }
  
  /* Wait until the drain fence reaches v, polling its completed value on the
-@@ -457,6 +483,11 @@
+@@ -457,6 +518,11 @@
      if (!pArgs || !q)
          return;
  
@@ -2889,7 +2962,7 @@ diff --git a/src/virtio/neptune/triton/tritonPresent12.c b/src/virtio/neptune/tr
      PTRITON12_RESOURCE src = NULL;
      if (pArgs->SurfacesToPresent && pArgs->phSurfacesToPresent)
          src = (PTRITON12_RESOURCE)
-@@ -480,7 +511,7 @@
+@@ -480,7 +546,7 @@
      if (src && src->pResource && !src->pCompanion && !src->CompanionFailed &&
          q->pDev && (src->ResidencyOnlyAlloc || !src->hKMAllocation)) {
          D3D12_RESOURCE_DESC desc;
@@ -2898,7 +2971,7 @@ diff --git a/src/virtio/neptune/triton/tritonPresent12.c b/src/virtio/neptune/tr
          HRESULT hr = E_INVALIDARG;
          BOOL resolvable = desc.SampleDesc.Count <= 1;
          if (!resolvable) {
-@@ -523,24 +554,50 @@
+@@ -523,24 +589,58 @@
      static LONG s_presentN;
      LONG n = InterlockedIncrement(&s_presentN);
  
@@ -2926,7 +2999,9 @@ diff --git a/src/virtio/neptune/triton/tritonPresent12.c b/src/virtio/neptune/tr
 +        pArgs->phSurfacesToPresent[0].SubResourceIndex == 0 &&
 +        src->Desc.SampleDesc.Count == 1 && src->Desc.ResourceType == D3D12DDI_RT_TEXTURE2D &&
 +        src->Desc.DepthOrArraySize == 1 && src->Desc.MipLevels <= 1;
-+    if (canReadback && (nv12 || (src->pCompanion && src->Desc.Format == DXGI_FORMAT_B8G8R8X8_UNORM))) {
++    const BOOL stagedBgrx = src && (src->pCompanion || src->SharedTexture) &&
++                            src->Desc.Format == DXGI_FORMAT_B8G8R8X8_UNORM;
++    if (canReadback && (nv12 || stagedBgrx)) {
 +        pOut->hSrcAllocation = 0;
 +        HRESULT hr = vgpuRecordBlt(l, src, t12MintAllocCookie(), &pOut->hSrcAllocation);
 +        if (FAILED(hr)) {
@@ -2938,6 +3013,12 @@ diff --git a/src/virtio/neptune/triton/tritonPresent12.c b/src/virtio/neptune/tr
 +            return;
 +        }
 +        copyPath = L"coherent";
++        pOut->AddedGpuWork = TRUE;
++    } else if (canReadback && src->SharedTexture && originalSrc &&
++               src->Desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM &&
++               vgpuNeedsBltShadow(q->pDev, originalSrc) &&
++               SUCCEEDED(vgpuRecordBlt(l, src, 0, NULL))) {
++        copyPath = L"direct-shadow";
 +        pOut->AddedGpuWork = TRUE;
 +    } else
 +#endif
@@ -2961,7 +3042,7 @@ diff --git a/src/virtio/neptune/triton/tritonPresent12.c b/src/virtio/neptune/tr
              t12PresentCompanionCopy(q, src);
              /* A blt present's copy went to the host queue directly, past
               * the gate ExecuteCommandLists would have submitted behind it;
-@@ -597,15 +654,15 @@
+@@ -597,15 +697,15 @@
       * carries a multi-ms floor, which polling the value on 1 ms slices
       * undercuts.  The wait is bounded so a lost completion degrades to a
       * late frame rather than a hung present. */
@@ -2980,7 +3061,7 @@ diff --git a/src/virtio/neptune/triton/tritonPresent12.c b/src/virtio/neptune/tr
          BOOL already = TRUE, gated = FALSE, timedOut = FALSE;
          if (SUCCEEDED(shr) && done < v) {
              already = FALSE;
-@@ -618,7 +675,8 @@
+@@ -618,7 +718,8 @@
              WaitForSingleObject(q->hPresentArmEvent, 0);
              ehr = ID3D12Fence_SetEventOnCompletion(q->pDrainFence, v,
                                                     q->hPresentArmEvent);
@@ -2990,7 +3071,7 @@ diff --git a/src/virtio/neptune/triton/tritonPresent12.c b/src/virtio/neptune/tr
              /* Packet gate: ask the KMD to park the flip present's own DMA
               * packet on the token the arm just stamped, so the frame-ready
               * signal dxgkrnl/DWM key on stays GPU-true while this thread
-@@ -632,6 +690,8 @@
+@@ -632,6 +733,8 @@
                  esc.DataLength = 0;
                  gated = SUCCEEDED(tritonKmEscape(&q->pDev->Km, &esc));
              }
@@ -2999,7 +3080,7 @@ diff --git a/src/virtio/neptune/triton/tritonPresent12.c b/src/virtio/neptune/tr
              const ULONGLONG deadline = GetTickCount64() + 1000;
              while (!gated && SUCCEEDED(ehr) &&
                     ID3D12Fence_GetCompletedValue(q->pDrainFence) < v) {
-@@ -657,9 +717,12 @@
+@@ -657,9 +760,12 @@
                      WaitForSingleObject(q->hPresentArmEvent, 1);
                  }
              }
@@ -3014,13 +3095,18 @@ diff --git a/src/virtio/neptune/triton/tritonPresent12.c b/src/virtio/neptune/tr
          if (n <= 8 || (n & 255) == 0 || timedOut)
              TR_LOG("12.PresentArm #%ld: tid=%lu v=%llu signal=0x%08lx "
                     "arm=0x%08lx already=%d gated=%d%s", (long)n,
-@@ -675,12 +738,38 @@
+@@ -675,12 +781,43 @@
                      (int)gated);
      }
  
 +#ifdef VGPU_DXVK_INPROC
 +    if (blt && l && pOut->AddedGpuWork)
 +        l->HasPresentCopy = TRUE;
++
++    if (n <= 8 && src && src->SharedTexture)
++        fprintf(stderr, "Triton shared present: path=%ls blt=%u readback=%u fmt=%u %llux%u dst=%u\n",
++                copyPath, (unsigned)blt, (unsigned)canReadback, (unsigned)src->Desc.Format,
++                (unsigned long long)src->Desc.Width, src->Desc.Height, !!pOut->hDstAllocation);
 +
 +    if (vgpuPresentTraceEnabled())
 +        vgpuPresentTrace(L"present %ld path=%ls flags=0x%x interval=%u composition=%u surfaces=%u rects=%u "
@@ -3702,10 +3788,17 @@ diff --git a/src/virtio/neptune/triton/tritonResource.c b/src/virtio/neptune/tri
      (void)h;
      if (pD && pD->pCtx1)
 diff --git a/src/virtio/neptune/triton/tritonResource12.c b/src/virtio/neptune/triton/tritonResource12.c
-index 2a23e5b..157be98 100644
 --- a/src/virtio/neptune/triton/tritonResource12.c
 +++ b/src/virtio/neptune/triton/tritonResource12.c
-@@ -99,6 +99,9 @@ t12ResourceDesc(const D3D12DDIARG_CREATERESOURCE_0003 *pR,
+@@ -15,6 +15,7 @@
+  */
+ 
+ #include "triton12.h"
++#include "tritonSharedBridge.h"
+ #include "triton_log.h"
+ 
+ /* ---------- DDI -> API translation helpers ---------- */
+@@ -99,6 +100,9 @@
          f |= D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER;
      if (pR->Flags & D3D12DDI_RESOURCE_FLAG_0003_SIMULTANEOUS_ACCESS)
          f |= D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;
@@ -3715,7 +3808,113 @@ index 2a23e5b..157be98 100644
      pDesc->Flags = f;
  }
  
-@@ -660,6 +663,10 @@ t12DestroyHeapAndResource(D3D12DDI_HDEVICE hDevice, D3D12DDI_HHEAP hHeap,
+@@ -129,6 +133,42 @@
+     s.Heap     = sizeof(TRITON12_HEAP);
+     s.Resource = sizeof(TRITON12_RESOURCE);
+     return s;
++}
++
++#ifdef VGPU_DXVK_INPROC
++static BOOL t12ShareTextureProbeEnabled(void)
++{
++    WCHAR option[2];
++    return GetEnvironmentVariableW(L"VGPU_D3D12_SHARE_TEXTURE_PROBE", option, ARRAYSIZE(option)) == 1 &&
++           option[0] == L'1';
++}
++
++static BOOL t12ShareableFormat(DXGI_FORMAT format)
++{
++    return format == DXGI_FORMAT_B8G8R8A8_UNORM || format == DXGI_FORMAT_B8G8R8X8_UNORM ||
++           format == DXGI_FORMAT_R8G8B8A8_UNORM;
++}
++#endif
++
++static BOOL CALLBACK
++t12InitSharedCreateTrace(PINIT_ONCE once, PVOID param, PVOID *context)
++{
++    WCHAR option[2];
++    UINT *mode = param;
++    (void)once;
++    (void)context;
++    if (GetEnvironmentVariableW(L"VGPU_D3D12_SHARE_CREATE_TRACE", option, ARRAYSIZE(option)) == 1 &&
++        (option[0] == L'1' || option[0] == L'2'))
++        *mode = option[0] - L'0';
++    return TRUE;
++}
++
++UINT triton12SharedCreateTraceMode(void)
++{
++    static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
++    static UINT mode;
++    InitOnceExecuteOnce(&once, t12InitSharedCreateTrace, &mode, NULL);
++    return mode;
+ }
+ 
+ /* ---------- create / destroy ---------- */
+@@ -352,6 +392,40 @@
+             hf = D3D12_HEAP_FLAG_ALLOW_DISPLAY | D3D12_HEAP_FLAG_SHARED |
+                  (D3D12_HEAP_FLAGS)0x40000000u;
+         }
++
++#ifdef VGPU_DXVK_INPROC
++        if (t12ShareTextureProbeEnabled() && !primary && r && t12IsSimpleTexture2D(pResDesc) &&
++            pResDesc->SampleDesc.Count == 1 && t12ShareableFormat(desc.Format) &&
++            pHeapDesc->CPUPageProperty == D3D12DDI_CPU_PAGE_PROPERTY_NOT_AVAILABLE &&
++            desc.Layout == D3D12_TEXTURE_LAYOUT_UNKNOWN &&
++            !(desc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER |
++                            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))) {
++            r->SharedTexture = TRUE;
++            desc.Flags |= D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;
++            const D3D12_HEAP_PROPERTIES sharedProps = {
++                .Type = D3D12_HEAP_TYPE_DEFAULT,
++                .CreationNodeMask = 1,
++                .VisibleNodeMask = 1,
++            };
++            HRESULT hr = ID3D12Device_CreateCommittedResource(p->pDev, &sharedProps, D3D12_HEAP_FLAG_SHARED,
++                &desc, (D3D12_RESOURCE_STATES)pResDesc->InitialResourceState, pClear,
++                &IID_ID3D12Resource, (void **)&r->pResource);
++            if (FAILED(hr)) {
++                fprintf(stderr, "Triton D3D12 shared create: inner texture failed 0x%08lx\n",
++                        (unsigned long)hr);
++                return hr;
++            }
++            if (!triton12RegisterSharedBlob(p, r, FALSE, NULL)) {
++                fprintf(stderr, "Triton D3D12 shared create: linear blob registration failed\n");
++                ID3D12Resource_Release(r->pResource);
++                r->pResource = NULL;
++                return E_FAIL;
++            }
++            if (h)
++                h->pResource = r->pResource;
++            return S_OK;
++        }
++#endif
+ 
+         /* ByteSize is not trustworthy in either direction: the runtime's
+          * implicit-heap creates leave it ~0, and real API CreateHeap does
+@@ -650,6 +724,21 @@
+                 triton12AllocResidencyOnly(p, hRTResource.handle);
+         }
+     }
++    if (triton12SharedCreateTraceMode() && pHeapDesc && pResDesc &&
++        pResDesc->ResourceType == D3D12DDI_RT_TEXTURE2D) {
++        const TRITON12_RESOURCE *r = hResource.pDrvPrivate;
++        const BOOL created = SUCCEEDED(hr) && r;
++        fprintf(stderr, "Triton share create: %llux%u fmt=%u mips=%u array=%u samples=%u "
++                "heap=0x%x resource=0x%x layout=%u cpu=%u pool=%u state=0x%x "
++                "shared=%u companion=%u residency=%u hr=0x%08lx\n",
++                (unsigned long long)pResDesc->Width, pResDesc->Height, (unsigned)pResDesc->Format,
++                (unsigned)pResDesc->MipLevels, (unsigned)pResDesc->DepthOrArraySize,
++                (unsigned)pResDesc->SampleDesc.Count, (unsigned)pHeapDesc->Flags,
++                (unsigned)pResDesc->Flags, (unsigned)pResDesc->Layout, (unsigned)pHeapDesc->CPUPageProperty,
++                (unsigned)pHeapDesc->MemoryPool, (unsigned)pResDesc->InitialResourceState,
++                created && r->SharedTexture, !!(created && r->pCompanion),
++                created && r->ResidencyOnlyAlloc, (unsigned long)hr);
++    }
+     return hr;
+ }
+ 
+@@ -660,6 +749,10 @@
      PTRITON12_DEVICE p = triton12Device(hDevice);
      PTRITON12_HEAP h = (PTRITON12_HEAP)hHeap.pDrvPrivate;
      PTRITON12_RESOURCE r = (PTRITON12_RESOURCE)hResource.pDrvPrivate;
@@ -3726,6 +3925,124 @@ index 2a23e5b..157be98 100644
      if (r && r->pCompanion) {
          ID3D12Resource_Release(r->pCompanion);
          r->pCompanion = NULL;
+@@ -670,7 +763,7 @@
+     }
+     /* The KM allocation owns the virtio blob; deallocating it unrefs the
+      * host resource once every opener has closed. */
+-    if (r)
++    if (r && !r->ImportedAllocation)
+         triton12DeallocateKM(p, &r->hKMAllocation);
+     if (h) {
+         /* h->pResource is a borrow of r->pResource (committed) -- the
+@@ -761,7 +854,12 @@
+     if (h && h->pResource) {
+         /* Committed resource's implicit heap: map the whole resource
+          * (engages the shmem zero-wire Map path of npt_d3d12_heap.c). */
+-        return ID3D12Resource_Map(h->pResource, 0, NULL, ppData);
++        HRESULT hr = ID3D12Resource_Map(h->pResource, 0, NULL, ppData);
++#ifdef VGPU_DXVK_INPROC
++        if (FAILED(hr) && t12ShareTextureProbeEnabled())
++            fprintf(stderr, "Triton D3D12 MapHeap: inner map failed 0x%08lx\n", (unsigned long)hr);
++#endif
++        return hr;
+     }
+     TR_LOG("12.MapHeap: standalone heap -- NOTIMPL");
+     return E_NOTIMPL;
+@@ -1064,9 +1162,93 @@
+                        D3D12DDI_HHEAP hHeap, D3D12DDI_HRTRESOURCE hRTResource,
+                        D3D12DDI_HRESOURCE hResource)
+ {
++#ifdef VGPU_DXVK_INPROC
++    PTRITON12_DEVICE device = triton12Device(hDevice);
++    PTRITON12_RESOURCE r = hResource.pDrvPrivate;
++    PTRITON12_HEAP h = hHeap.pDrvPrivate;
++    if (!device || !r || !pOpen || pOpen->NumAllocations != 1 || !pOpen->pOpenAllocationInfo)
++        return E_INVALIDARG;
++
++    fprintf(stderr, "Triton D3D12 shared open: allocations=%u resource-data=%u allocation-data=%u\n",
++            pOpen->NumAllocations, pOpen->PrivateDriverDataSize,
++            pOpen->pOpenAllocationInfo[0].PrivateDriverDataSize);
++    const D3DDDI_OPENALLOCATIONINFO *allocation = pOpen->pOpenAllocationInfo;
++    if (!allocation->hAllocation || !allocation->pPrivateDriverData ||
++        allocation->PrivateDriverDataSize != sizeof(VIOGPU_CREATE_ALLOCATION_ALIAS))
++        return E_NOTIMPL;
++    const VIOGPU_CREATE_ALLOCATION_ALIAS *alias = allocation->pPrivateDriverData;
++    const VIOGPU_RESOURCE_SHARED_TEXTURE_OPTIONS *metadata = &alias->Base.Base.OptionsShared;
++    if (alias->Base.Base.Type != VIOGPU_RESOURCE_TYPE_SHARED || !alias->SourceCookie ||
++        metadata->create_ctx_id != VIOGPU_SHARED_IMPORT_CTX ||
++        metadata->texture_layout != TRITON_TEXTURE_LAYOUT_DRM_LINEAR ||
++        metadata->plane_count != 1 || metadata->mip_levels != 1 || metadata->array_size != 1 ||
++        metadata->sample_count != 1 || metadata->usage != D3D11_USAGE_DEFAULT ||
++        metadata->cpu_access_flags || (metadata->bind_flags & D3D11_BIND_UNORDERED_ACCESS) ||
++        !t12ShareableFormat((DXGI_FORMAT)metadata->format) || !metadata->width || !metadata->height ||
++        metadata->planes[0].pitch < (UINT64)metadata->width * 4)
++        return E_NOTIMPL;
++
++    VIOGPU_ESCAPE query = { .Type = VIOGPU_RES_QUERY_INFO, .DataLength = sizeof(query.ResourceInfo) };
++    query.ResourceInfo.ResHandle = allocation->hAllocation;
++    query.ResourceInfo.LookupCookie = VioGpuSharedTexCookie(metadata->create_ctx_id, metadata->blob_id);
++    HRESULT hr = tritonKmEscape(&device->Km, &query);
++    if (FAILED(hr) || !query.ResourceInfo.IsCreated || query.ResourceInfo.Id != metadata->blob_id ||
++        query.ResourceInfo.Size != metadata->allocation_size ||
++        metadata->planes[0].offset >= query.ResourceInfo.Size ||
++        metadata->height > (query.ResourceInfo.Size - metadata->planes[0].offset) / metadata->planes[0].pitch)
++        return E_INVALIDARG;
++
++    D3D12_RESOURCE_DESC texture = {
++        .Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D,
++        .Width = metadata->width,
++        .Height = metadata->height,
++        .DepthOrArraySize = 1,
++        .MipLevels = 1,
++        .Format = (DXGI_FORMAT)metadata->format,
++        .SampleDesc.Count = 1,
++        .Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN,
++        .Flags = D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS,
++    };
++    if (metadata->bind_flags & D3D11_BIND_RENDER_TARGET)
++        texture.Flags |= D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
++    ID3D12Resource *inner = NULL;
++    hr = vgpuOpenSharedTexture12(device->pDev, &texture, metadata, query.ResourceInfo.Id,
++                                 query.ResourceInfo.Size, &inner);
++    if (FAILED(hr)) {
++        fprintf(stderr, "Triton D3D12 shared open: import failed hr=0x%08lx\n", (unsigned long)hr);
++        return hr;
++    }
++
++    memset(r, 0, sizeof(*r));
++    r->pResource = inner;
++    r->hRTResource = hRTResource;
++    r->hKMAllocation = allocation->hAllocation;
++    r->ImportedAllocation = TRUE;
++    r->Desc = (D3D12DDIARG_CREATERESOURCE_0003) {
++        .ResourceType = D3D12DDI_RT_TEXTURE2D,
++        .Width = texture.Width,
++        .Height = texture.Height,
++        .DepthOrArraySize = 1,
++        .MipLevels = 1,
++        .Format = texture.Format,
++        .SampleDesc.Count = 1,
++        .InitialResourceState = pOpen->InitialResourceState,
++        .Flags = D3D12DDI_RESOURCE_FLAG_0003_SIMULTANEOUS_ACCESS |
++                 D3D12DDI_RESOURCE_FLAG_0003_SHADER_RESOURCE,
++    };
++    if (texture.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)
++        r->Desc.Flags |= D3D12DDI_RESOURCE_FLAG_0003_RENDER_TARGET;
++    if (h) {
++        memset(h, 0, sizeof(*h));
++        h->pResource = inner;
++    }
++    fprintf(stderr, "Triton D3D12 shared open: aliased resource %ux%u fmt=%u pitch=%llu\n",
++            metadata->width, metadata->height, metadata->format, (unsigned long long)metadata->planes[0].pitch);
++    return S_OK;
++#else
+     (void)hDevice; (void)pOpen; (void)hHeap; (void)hRTResource; (void)hResource;
+-    TR_LOG("12.OpenHeapAndResource -- NOTIMPL");
+     return E_NOTIMPL;
++#endif
+ }
+ 
+ /* ---------- fences ---------- */
 diff --git a/src/virtio/virtio-gpu/wddm_hw.h b/src/virtio/virtio-gpu/wddm_hw.h
 --- a/src/virtio/virtio-gpu/wddm_hw.h
 +++ b/src/virtio/virtio-gpu/wddm_hw.h
@@ -9586,7 +9903,15 @@ index df41fd9..1b9d824 100644
 diff --git a/src/virtio/neptune/triton/tritonSharedBridge.h b/src/virtio/neptune/triton/tritonSharedBridge.h
 --- a/src/virtio/neptune/triton/tritonSharedBridge.h
 +++ b/src/virtio/neptune/triton/tritonSharedBridge.h
-@@ -58,6 +58,7 @@
+@@ -23,6 +23,7 @@
+ #endif
+ 
+ #define TRITON_SHARED_MAX_PLANES 4
++#define TRITON_TEXTURE_LAYOUT_DRM_LINEAR 0x56474c31u
+ 
+ /* Host capset capability bits carried by triton_adapter_probe.caps_flags
+  * (mirror of npt_common.h NPT_CAPSET_CAP_* -- Triton TUs cannot include
+@@ -58,6 +59,7 @@
  struct triton_shared_texture_desc {
     /* Filled by tritonSharedBridgeExportBlob. */
     uint64_t blob_id;

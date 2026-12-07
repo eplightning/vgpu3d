@@ -3,6 +3,7 @@
 #include <d3d9.h>
 #include <d3d11.h>
 #include <d3d12.h>
+#include <dxgi.h>
 #include <wrl/client.h>
 #include <cstdint>
 #include <cstdio>
@@ -65,7 +66,8 @@ static bool init(Device9 &ctx)
     auto create = reinterpret_cast<Create9On12Ex>(
         reinterpret_cast<void *>(GetProcAddress(module, "Direct3DCreate9On12Ex")));
     ComPtr<IDirect3D9Ex> api;
-    On12Args args = {TRUE};
+    On12Args args = {};
+    args.enable = TRUE;
     if (!create || !check("Direct3DCreate9On12Ex", create(D3D_SDK_VERSION, &args, 1, &api)))
         return false;
 
@@ -117,7 +119,24 @@ static uint32_t color(UINT index)
     return index % 2 ? 0xffc03010 : 0xff2050d0;
 }
 
-static bool d3d11_handoff(Device9 &consumer, HANDLE shared, IDirect3DSurface9 *surface)
+static std::wstring event_name(DWORD pid, const wchar_t *suffix);
+
+static bool start_legacy_consumer(const wchar_t *peer, HANDLE shared, Handle &child)
+{
+    auto command = L"\"" + std::wstring(peer) + L"\" --consume " +
+        std::to_wstring(GetCurrentProcessId()) + L" " + std::to_wstring(reinterpret_cast<uintptr_t>(shared));
+    STARTUPINFOW startup = {};
+    startup.cb = sizeof(startup);
+    PROCESS_INFORMATION info = {};
+    if (!CreateProcessW(peer, command.data(), nullptr, nullptr, TRUE, 0, nullptr, nullptr, &startup, &info))
+        return check("start D3D9 consumer", HRESULT_FROM_WIN32(GetLastError()));
+    child.value = info.hProcess;
+    CloseHandle(info.hThread);
+    return true;
+}
+
+static bool d3d11_handoff(Device9 &consumer, HANDLE shared, IDirect3DSurface9 *surface,
+                          const wchar_t *peer = nullptr)
 {
     ComPtr<ID3D11Device> producer;
     ComPtr<ID3D11DeviceContext> context;
@@ -126,12 +145,44 @@ static bool d3d11_handoff(Device9 &consumer, HANDLE shared, IDirect3DSurface9 *s
     ComPtr<ID3D11Query> query;
     const D3D11_QUERY_DESC query_desc = {D3D11_QUERY_EVENT, 0};
     if (!check("create D3D11 producer", D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
-            0, nullptr, 0, D3D11_SDK_VERSION, &producer, nullptr, &context)) ||
-        !check("D3D11 open D3D9 texture", producer->OpenSharedResource(shared, IID_PPV_ARGS(&texture))) ||
-        !check("create D3D11 RTV", producer->CreateRenderTargetView(texture.Get(), nullptr, &target)) ||
+            0, nullptr, 0, D3D11_SDK_VERSION, &producer, nullptr, &context)))
+        return false;
+    ComPtr<IDirect3DTexture9> opened9;
+    ComPtr<IDirect3DSurface9> surface9;
+    if (shared) {
+        if (!check("D3D11 open D3D9 texture", producer->OpenSharedResource(shared, IID_PPV_ARGS(&texture))))
+            return false;
+    } else {
+        D3D11_TEXTURE2D_DESC desc = {};
+        desc.Width = desc.Height = side;
+        desc.MipLevels = desc.ArraySize = desc.SampleDesc.Count = 1;
+        desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
+        ComPtr<IDXGIResource> resource;
+        if (!check("create D3D11 legacy texture", producer->CreateTexture2D(&desc, nullptr, &texture)) ||
+            !check("find legacy DXGI resource", texture.As(&resource)) ||
+            !check("export D3D11 legacy handle", resource->GetSharedHandle(&shared)))
+            return false;
+        if (!peer) {
+            if (!texture9(consumer, opened9, shared) ||
+                !check("get opened D3D9 surface", opened9->GetSurfaceLevel(0, &surface9)))
+                return false;
+            surface = surface9.Get();
+        }
+    }
+    if (!check("create D3D11 RTV", producer->CreateRenderTargetView(texture.Get(), nullptr, &target)) ||
         !check("create D3D11 event query", producer->CreateQuery(&query_desc, &query)))
         return false;
 
+    Handle request{}, ready{}, child{};
+    if (peer) {
+        const DWORD pid = GetCurrentProcessId();
+        request.value = CreateEventW(nullptr, FALSE, FALSE, event_name(pid, L"-request").c_str());
+        ready.value = CreateEventW(nullptr, FALSE, FALSE, event_name(pid, L"-ready").c_str());
+        if (!request.value || !ready.value || !start_legacy_consumer(peer, shared, child))
+            return false;
+    }
     for (UINT i = 0; i < iterations; ++i) {
         const uint32_t pixel = color(i);
         const FLOAT rgba[] = {(pixel & 255) / 255.f, ((pixel >> 8) & 255) / 255.f,
@@ -146,7 +197,21 @@ static bool d3d11_handoff(Device9 &consumer, HANDLE shared, IDirect3DSurface9 *s
             Sleep(1);
         if (hr != S_OK)
             return check("D3D11 producer query", hr == S_FALSE ? HRESULT_FROM_WIN32(WAIT_TIMEOUT) : hr);
-        if (!read_pixel(consumer, surface, pixel))
+        if (peer) {
+            const HANDLE wait[] = {ready.value, child.value};
+            if (!SetEvent(request.value) ||
+                WaitForMultipleObjects(ARRAYSIZE(wait), wait, FALSE, timeout_ms * 2) != WAIT_OBJECT_0) {
+                printf("FAIL D3D9 consumer handoff %u\n", i + 1);
+                return false;
+            }
+        } else if (!read_pixel(consumer, surface, pixel)) {
+            return false;
+        }
+    }
+    if (peer) {
+        DWORD code = 1;
+        if (WaitForSingleObject(child.value, timeout_ms) != WAIT_OBJECT_0 ||
+            !GetExitCodeProcess(child.value, &code) || code)
             return false;
     }
     printf("PASS D3D11 to D3D9On12 synchronized handoffs=%u\n", iterations);
@@ -156,6 +221,85 @@ static bool d3d11_handoff(Device9 &consumer, HANDLE shared, IDirect3DSurface9 *s
 static std::wstring event_name(DWORD pid, const wchar_t *suffix)
 {
     return L"Local\\vgpu-d3d9on12-" + std::to_wstring(pid) + suffix;
+}
+
+static bool d3d9_consumer(DWORD parent, HANDLE shared)
+{
+    Handle request{OpenEventW(SYNCHRONIZE, FALSE, event_name(parent, L"-request").c_str())};
+    Handle ready{OpenEventW(EVENT_MODIFY_STATE, FALSE, event_name(parent, L"-ready").c_str())};
+    Device9 ctx;
+    ComPtr<IDirect3DTexture9> texture;
+    ComPtr<IDirect3DSurface9> surface;
+    if (!request.value || !ready.value || !init(ctx) || !texture9(ctx, texture, shared) ||
+        !check("consumer surface", texture->GetSurfaceLevel(0, &surface)))
+        return false;
+    for (UINT i = 0; i < iterations; ++i) {
+        if (WaitForSingleObject(request.value, timeout_ms) != WAIT_OBJECT_0 ||
+            !read_pixel(ctx, surface.Get(), color(i)) || !SetEvent(ready.value))
+            return false;
+    }
+    return true;
+}
+
+static bool fill9(Device9 &ctx, IDirect3DSurface9 *surface, IDirect3DQuery9 *query, uint32_t pixel)
+{
+    const D3DCOLOR fill = D3DCOLOR_XRGB(pixel & 255, (pixel >> 8) & 255, (pixel >> 16) & 255);
+    if (!check("producer ColorFill", ctx.device->ColorFill(surface, nullptr, fill)) ||
+        !check("issue D3D9 event query", query->Issue(D3DISSUE_END)))
+        return false;
+
+    const ULONGLONG deadline = GetTickCount64() + timeout_ms;
+    HRESULT hr;
+    while ((hr = query->GetData(nullptr, 0, D3DGETDATA_FLUSH)) == S_FALSE &&
+           GetTickCount64() < deadline)
+        Sleep(1);
+    if (hr != S_OK)
+        return check("D3D9 producer query", hr == S_FALSE ? HRESULT_FROM_WIN32(WAIT_TIMEOUT) : hr);
+    return true;
+}
+
+static bool d3d9_to_d3d11(Device9 &producer, HANDLE shared, IDirect3DSurface9 *source)
+{
+    ComPtr<IDirect3DQuery9> query;
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11DeviceContext> context;
+    ComPtr<ID3D11Texture2D> texture, staging;
+    if (!check("create D3D9 event query", producer.device->CreateQuery(D3DQUERYTYPE_EVENT, &query)) ||
+        !check("create D3D11 consumer", D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
+            0, nullptr, 0, D3D11_SDK_VERSION, &device, nullptr, &context)) ||
+        !check("D3D11 open D3D9 texture", device->OpenSharedResource(shared, IID_PPV_ARGS(&texture))))
+        return false;
+
+    D3D11_TEXTURE2D_DESC desc = {};
+    texture->GetDesc(&desc);
+    if (desc.Width != side || desc.Height != side || desc.Format != DXGI_FORMAT_R8G8B8A8_UNORM) {
+        puts("FAIL D3D9 texture descriptor in D3D11");
+        return false;
+    }
+    desc.Usage = D3D11_USAGE_STAGING;
+    desc.BindFlags = desc.MiscFlags = 0;
+    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    if (!check("create D3D11 staging texture", device->CreateTexture2D(&desc, nullptr, &staging)))
+        return false;
+
+    for (UINT i = 0; i < iterations; ++i) {
+        const uint32_t expected = color(i);
+        if (!fill9(producer, source, query.Get(), expected))
+            return false;
+        context->CopyResource(staging.Get(), texture.Get());
+        D3D11_MAPPED_SUBRESOURCE view = {};
+        if (!check("map D3D11 staging texture", context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &view)))
+            return false;
+        const auto *row = reinterpret_cast<const uint32_t *>(static_cast<char *>(view.pData) + (side / 2) * view.RowPitch);
+        const auto actual = row[side / 2];
+        context->Unmap(staging.Get(), 0);
+        if (actual != expected) {
+            printf("FAIL D3D11 pixel actual=%08x expected=%08x\n", actual, expected);
+            return false;
+        }
+    }
+    printf("PASS D3D9On12 to D3D11 synchronized handoffs=%u\n", iterations);
+    return true;
 }
 
 static bool d3d9_producer(DWORD parent, HANDLE shared)
@@ -175,25 +319,15 @@ static bool d3d9_producer(DWORD parent, HANDLE shared)
         if (WaitForSingleObject(request.value, timeout_ms) != WAIT_OBJECT_0)
             return false;
         const uint32_t pixel = color(i);
-        const D3DCOLOR fill = D3DCOLOR_XRGB(pixel & 255, (pixel >> 8) & 255, (pixel >> 16) & 255);
-        if (!check("producer ColorFill", ctx.device->ColorFill(surface.Get(), nullptr, fill)) ||
-            !check("issue D3D9 event query", query->Issue(D3DISSUE_END)))
+        if (!fill9(ctx, surface.Get(), query.Get(), pixel))
             return false;
-
-        const ULONGLONG deadline = GetTickCount64() + timeout_ms;
-        HRESULT hr;
-        while ((hr = query->GetData(nullptr, 0, D3DGETDATA_FLUSH)) == S_FALSE &&
-               GetTickCount64() < deadline)
-            Sleep(1);
-        if (hr != S_OK)
-            return check("D3D9 producer query", hr == S_FALSE ? HRESULT_FROM_WIN32(WAIT_TIMEOUT) : hr);
         if (!SetEvent(ready.value))
             return false;
     }
     return true;
 }
 
-static bool cross_process(Device9 &consumer, HANDLE shared, IDirect3DSurface9 *surface)
+static bool cross_process(Device9 &consumer, HANDLE shared, IDirect3DSurface9 *surface, const wchar_t *peer)
 {
     const DWORD parent = GetCurrentProcessId();
     Handle request{CreateEventW(nullptr, FALSE, FALSE, event_name(parent, L"-request").c_str())};
@@ -201,12 +335,14 @@ static bool cross_process(Device9 &consumer, HANDLE shared, IDirect3DSurface9 *s
     wchar_t image[MAX_PATH];
     if (!request.value || !ready.value || !GetModuleFileNameW(nullptr, image, ARRAYSIZE(image)))
         return false;
-    auto command = L"\"" + std::wstring(image) + L"\" --produce " + std::to_wstring(parent) +
+    if (!peer)
+        peer = image;
+    auto command = L"\"" + std::wstring(peer) + L"\" --produce " + std::to_wstring(parent) +
         L" " + std::to_wstring(reinterpret_cast<uintptr_t>(shared));
     STARTUPINFOW startup = {};
     startup.cb = sizeof(startup);
     PROCESS_INFORMATION info = {};
-    if (!CreateProcessW(image, command.data(), nullptr, nullptr, TRUE, 0, nullptr, nullptr, &startup, &info))
+    if (!CreateProcessW(peer, command.data(), nullptr, nullptr, TRUE, 0, nullptr, nullptr, &startup, &info))
         return check("start D3D9 producer", HRESULT_FROM_WIN32(GetLastError()));
 
     Handle child{info.hProcess};
@@ -316,6 +452,16 @@ int wmain(int argc, wchar_t **argv)
             reinterpret_cast<HANDLE>(wcstoull(argv[3], nullptr, 10))) ? 0 : 1;
     }
 
+    if (argc == 4 && !wcscmp(argv[1], L"--consume")) {
+        return d3d9_consumer(wcstoul(argv[2], nullptr, 10),
+            reinterpret_cast<HANDLE>(wcstoull(argv[3], nullptr, 10))) ? 0 : 1;
+    }
+    if ((argc == 2 || argc == 3) && !wcscmp(argv[1], L"--d3d11-owned")) {
+        Device9 consumer;
+        const wchar_t *peer = argc == 3 ? argv[2] : nullptr;
+        return (peer || init(consumer)) && d3d11_handoff(consumer, nullptr, nullptr, peer) ? 0 : 1;
+    }
+
     Device9 ctx;
     if (!init(ctx))
         return 1;
@@ -327,9 +473,15 @@ int wmain(int argc, wchar_t **argv)
     ComPtr<IDirect3DSurface9> surface;
     if (!texture9(ctx, texture, shared) || !check("consumer surface", texture->GetSurfaceLevel(0, &surface)))
         return 1;
+    if (argc == 2 && !wcscmp(argv[1], L"--trace-create")) {
+        puts("PASS D3D9On12 created legacy shared texture");
+        return 0;
+    }
     if (argc == 2 && !wcscmp(argv[1], L"--d3d11"))
         return d3d11_handoff(ctx, shared, surface.Get()) ? 0 : 1;
-    if (argc == 2 && !wcscmp(argv[1], L"--cross-process"))
-        return cross_process(ctx, shared, surface.Get()) ? 0 : 1;
+    if (argc == 2 && !wcscmp(argv[1], L"--to-d3d11"))
+        return d3d9_to_d3d11(ctx, shared, surface.Get()) ? 0 : 1;
+    if ((argc == 2 || argc == 3) && !wcscmp(argv[1], L"--cross-process"))
+        return cross_process(ctx, shared, surface.Get(), argc == 3 ? argv[2] : nullptr) ? 0 : 1;
     return 2;
 }
