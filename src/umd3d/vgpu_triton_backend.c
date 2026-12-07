@@ -649,37 +649,63 @@ struct vgpu_explicit_fence_relay {
    BOOL event_registered;
 };
 
+static void
+vgpu_explicit_relay_publish(struct vgpu_explicit_fence_relay *relay)
+{
+   PTRITON_DEVICE pD = relay->device;
+   if (relay->published >= relay->submitted)
+      return;
+
+   const HRESULT removed = ID3D11Device1_GetDeviceRemovedReason(pD->pDev1);
+   /* Once the inner device is lost, release private waits so teardown can
+    * proceed. Keep the failure status for the next DDI on this device. */
+   const UINT64 value = FAILED(removed) ? relay->submitted :
+                        min(relay->completed(pD->pCtx1), relay->submitted);
+   if (FAILED(removed))
+      relay->status = removed;
+   if (value <= relay->published)
+      return;
+
+   const D3DDDICB_SIGNALSYNCHRONIZATIONOBJECTFROMCPU signal = {
+      .ObjectCount = 1,
+      .ObjectHandleArray = &relay->outer,
+      .FenceValueArray = &value,
+   };
+   const HRESULT hr = pD->KTCallbacks.pfnSignalSynchronizationObjectFromCpuCb(pD->hRTDevice.handle, &signal);
+   if (SUCCEEDED(hr)) {
+      if (!relay->published && SUCCEEDED(removed))
+         fputs("Triton explicit fence: inner completion published\n", stderr);
+      relay->published = value;
+   } else {
+      if (SUCCEEDED(relay->status))
+         relay->status = hr;
+      fprintf(stderr, "Triton explicit fence: publish inner completion failed hr=0x%08lx\n", hr);
+   }
+}
+
 static VOID CALLBACK
 vgpu_explicit_relay_complete(PTP_CALLBACK_INSTANCE instance, PVOID data,
                              PTP_WAIT wait, TP_WAIT_RESULT result)
 {
    struct vgpu_explicit_fence_relay *relay = data;
-   PTRITON_DEVICE pD = relay->device;
    AcquireSRWLockExclusive(&relay->lock);
-   if (result == WAIT_OBJECT_0 && !relay->stopping &&
-       SUCCEEDED(relay->status) && relay->published < relay->submitted) {
-      const UINT64 completed = relay->completed(pD->pCtx1);
-      relay->status = ID3D11Device1_GetDeviceRemovedReason(pD->pDev1);
-      if (SUCCEEDED(relay->status) && completed > relay->published) {
-         const UINT64 value = min(completed, relay->submitted);
-         const D3DDDICB_SIGNALSYNCHRONIZATIONOBJECTFROMCPU signal = {
-            .ObjectCount = 1,
-            .ObjectHandleArray = &relay->outer,
-            .FenceValueArray = &value,
-         };
-         relay->status = pD->KTCallbacks.pfnSignalSynchronizationObjectFromCpuCb(pD->hRTDevice.handle, &signal);
-         if (SUCCEEDED(relay->status)) {
-            if (!relay->published)
-               fputs("Triton explicit fence: inner completion published\n", stderr);
-            relay->published = value;
-         }
-      }
-      if (FAILED(relay->status))
-         fprintf(stderr, "Triton explicit fence: publish inner completion failed hr=0x%08lx\n", relay->status);
-      else if (relay->published < relay->submitted)
+   if (result == WAIT_OBJECT_0 && !relay->stopping) {
+      vgpu_explicit_relay_publish(relay);
+      if (relay->published < relay->submitted)
          SetThreadpoolWait(relay->completion_wait, relay->completion_event, NULL);
    }
    ReleaseSRWLockExclusive(&relay->lock);
+}
+
+void
+vgpuExplicitFencePrepareDestroy(PTRITON_DEVICE pD)
+{
+   struct vgpu_explicit_fence_relay *relay = pD->explicitOutgoing;
+   if (relay) {
+      AcquireSRWLockExclusive(&relay->lock);
+      vgpu_explicit_relay_publish(relay);
+      ReleaseSRWLockExclusive(&relay->lock);
+   }
 }
 
 static void
@@ -1127,7 +1153,9 @@ vgpuExplicitFenceFlush(PTRITON_DEVICE pD)
    AcquireSRWLockExclusive(&relay->lock);
    const BOOL was_idle = relay->submitted == relay->published;
    relay->submitted = value;
-   if (was_idle) {
+   if (FAILED(relay->status))
+      vgpu_explicit_relay_publish(relay);
+   if (was_idle && relay->published < relay->submitted) {
       /* Late registration can miss a submission that had already completed. */
       const UINT64 completed = relay->completed(pD->pCtx1);
       if (pD->explicitFenceTrace)

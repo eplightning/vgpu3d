@@ -104,7 +104,7 @@ diff --git a/src/virtio/neptune/triton/triton.h b/src/virtio/neptune/triton/trit
  
  /* Defines a CalcPrivate*Size DDI whose private object has a fixed size. */
  #define TR_CALC_PRIVATE_SIZE(name, type, ...)                          \
-@@ -338,7 +417,189 @@
+@@ -338,7 +417,190 @@
  
      /* Head of the intrusive list of live views wrapping this resource. */
      TRITON_VIEWLINK       *pViewList;
@@ -145,6 +145,7 @@ diff --git a/src/virtio/neptune/triton/triton.h b/src/virtio/neptune/triton/trit
 +void vgpuSharedOrderForgetInbound(PTRITON_DEVICE device, PTRITON_RESOURCE resource);
 +BOOL vgpuSharedOrderFirstAccess(PTRITON_DEVICE device, ID3D11Resource *resource);
 +BOOL vgpuSharedOrderFirstShader(PTRITON_DEVICE device, BOOL compute);
++void vgpuExplicitFencePrepareDestroy(PTRITON_DEVICE device);
 +void vgpuExplicitFenceDestroy(PTRITON_DEVICE device);
 +BOOL vgpuExplicitFenceFlush(PTRITON_DEVICE device);
 +void vgpuExplicitFenceAcquire(PTRITON_DEVICE device, HANDLE token, BOOL hasResource);
@@ -297,7 +298,7 @@ diff --git a/src/virtio/neptune/triton/triton.h b/src/virtio/neptune/triton/trit
 diff --git a/src/virtio/neptune/triton/triton12.h b/src/virtio/neptune/triton/triton12.h
 --- a/src/virtio/neptune/triton/triton12.h
 +++ b/src/virtio/neptune/triton/triton12.h
-@@ -15,13 +15,28 @@
+@@ -15,23 +15,43 @@
  #include "triton.h"   /* windows.h, d3dkmthk.h, TR_LOG plumbing */
  
  #include <d3d12.h>
@@ -328,7 +329,13 @@ diff --git a/src/virtio/neptune/triton/triton12.h b/src/virtio/neptune/triton/tr
  
  typedef struct TRITON12_ADAPTER
  {
-@@ -32,6 +47,8 @@
+     D3D12DDI_HRTADAPTER     hRTAdapter;
++#ifdef VGPU_DXVK_INPROC
++    LUID                   AdapterLuid;
++#endif
+     /* Runtime handles of the filled COMMAND_LIST_3D tables (num=0
+      * direct, num=1 bundle), captured in pfnFillDDITable.
+      * pfnCreateCommandList must hand the right one back through
       * pfnSetCommandListDDITableCb or the runtime dispatches through a
       * NULL table. */
      D3D12DDI_HRTTABLE       hRTTableCmdList[2];
@@ -337,7 +344,7 @@ diff --git a/src/virtio/neptune/triton/triton12.h b/src/virtio/neptune/triton/tr
      /* Host capset TRITON_HOSTCAP_* bits (tritonSharedBridgeAdapterProbe),
       * latched at OpenAdapter12.  Gates every capability whose backing
       * varies by host backend (DXIL/SM6, FL 12_0). */
-@@ -83,6 +100,8 @@
+@@ -83,6 +103,8 @@
       * ScratchLock holds across that create and Close, which are host
       * calls; it is separate from QueueLock so submissions never wait on
       * a list create. */
@@ -346,7 +353,7 @@ diff --git a/src/virtio/neptune/triton/triton12.h b/src/virtio/neptune/triton/tr
      ID3D12CommandAllocator      *pScratchAlloc[TRITON12_POOL_TYPES];
      CRITICAL_SECTION             ScratchLock;
      /* Escapes, runtime virtio context and residency requests on the
-@@ -105,6 +124,13 @@
+@@ -105,6 +127,13 @@
      BOOL                         QueueLockInit;
      struct TRITON12_QUEUE       *Queues[TRITON12_MAX_QUEUES];
      UINT                         QueueCount;
@@ -360,7 +367,7 @@ diff --git a/src/virtio/neptune/triton/triton12.h b/src/virtio/neptune/triton/tr
  
      /* ---- tile-mapping decode edge (see t12UpdateTileMappings) ----
       *
-@@ -125,6 +151,7 @@
+@@ -125,6 +154,7 @@
  /* Whether textures on CPU-visible heaps are built ROW_MAJOR for CPU access
   * (see TRITON12_ADAPTER). */
  BOOL triton12CpuVisibleTextures(PTRITON12_ADAPTER pAdapter);
@@ -368,7 +375,7 @@ diff --git a/src/virtio/neptune/triton/triton12.h b/src/virtio/neptune/triton/tr
  
  typedef struct TRITON12_DESCRIPTOR_HEAP
  {
-@@ -192,6 +219,9 @@
+@@ -192,6 +222,9 @@
       * a present source a companion in its place where the source's shape
       * allows one. */
      BOOL                         ResidencyOnlyAlloc;
@@ -378,7 +385,7 @@ diff --git a/src/virtio/neptune/triton/triton12.h b/src/virtio/neptune/triton/tr
  } TRITON12_RESOURCE, *PTRITON12_RESOURCE;
  
  typedef struct TRITON12_QUERYHEAP
-@@ -207,6 +237,10 @@
+@@ -207,6 +240,10 @@
  typedef struct TRITON12_QUEUE
  {
      ID3D12CommandQueue          *pQueue;
@@ -389,7 +396,7 @@ diff --git a/src/virtio/neptune/triton/triton12.h b/src/virtio/neptune/triton/tr
      PTRITON12_DEVICE             pDev;
      /* Per-queue kernel context (pfnCreateContextVirtualCb): the runtime
       * binds it to hRTCommandQueue and performs its kernel-side fence
-@@ -229,6 +263,9 @@
+@@ -229,6 +266,9 @@
       * actually sent: a Wait on a value whose Signal is not yet in the
       * ring is never resolved by the host's in-order submission. */
      UINT64                       DrainVisible;
@@ -399,13 +406,15 @@ diff --git a/src/virtio/neptune/triton/triton12.h b/src/virtio/neptune/triton/tr
      /* Auto-reset event the present-fence arm in t12Present waits on, so the
       * frame is not reported to the compositor until the GPU has finished it.
       * One per queue rather than one per frame -- each arm mints its own
-@@ -298,6 +335,13 @@
+@@ -298,6 +338,15 @@
      return hr;
  }
  
 +#ifdef VGPU_DXVK_INPROC
 +void vgpuSchedulerWaitInit(PTRITON12_QUEUE q);
++void vgpuSchedulerWaitPrepareDestroy(PTRITON12_QUEUE q);
 +void vgpuSchedulerWaitDestroy(PTRITON12_QUEUE q);
++BOOL vgpuCancelDrainEvent(PTRITON12_QUEUE q, HANDLE event);
 +BOOL vgpuSchedulerWaitSubmit(PTRITON12_QUEUE q, UINT64 value);
 +BOOL vgpuSchedulerWaitPresentBoundary(PTRITON12_QUEUE q);
 +#endif
@@ -413,7 +422,7 @@ diff --git a/src/virtio/neptune/triton/triton12.h b/src/virtio/neptune/triton/tr
  typedef struct TRITON12_ALLOCATOR
  {
      ID3D12CommandAllocator      *pAlloc;
-@@ -327,7 +371,7 @@
+@@ -327,7 +376,7 @@
       * recording entries do not QueryInterface per call.  IfaceTried marks
       * an index as resolved, NULL included.  A list records on one thread
       * at a time, so no lock. */
@@ -422,7 +431,7 @@ diff --git a/src/virtio/neptune/triton/triton12.h b/src/virtio/neptune/triton/tr
      UINT                         IfaceTried;
      PTRITON12_DEVICE             pDev;
      /* Recording-thread stamp, kept only under
-@@ -342,7 +386,25 @@
+@@ -342,7 +391,25 @@
       * list). */
      UINT                         ApiType;
      BOOL                         AwaitingReset;
@@ -469,12 +478,12 @@ diff --git a/src/virtio/neptune/triton/tritonDDI.c b/src/virtio/neptune/triton/t
 +    /* stop the framebuffer present worker before its device goes away */
 +    vgpuFbDeviceDestroy(p);
 +    vgpuSharedOrderDestroy(p);
-+    vgpuExplicitFenceDestroy(p);
++    vgpuExplicitFencePrepareDestroy(p);
 +#endif
      if (p->pCtx1)
          ID3D11DeviceContext1_Flush(p->pCtx1);
      /* Tear down the present kernel context before the device goes away, under
-@@ -695,6 +704,13 @@
+@@ -695,9 +704,20 @@
              EnterCriticalSection(&p->kmCtxLock);
          p->KTCallbacks.pfnDestroyContextCb(p->hRTDevice.handle, &dc);
          p->hKMContext = NULL;
@@ -488,7 +497,14 @@ diff --git a/src/virtio/neptune/triton/tritonDDI.c b/src/virtio/neptune/triton/t
          if (p->presentLockInit)
              LeaveCriticalSection(&p->kmCtxLock);
      }
-@@ -742,6 +758,23 @@
++
++#ifdef VGPU_DXVK_INPROC
++    vgpuExplicitFenceDestroy(p);
++#endif
+ 
+     /* The residency requests the paging queue granted die with this
+      * device's allocations. */
+@@ -742,6 +762,23 @@
  
  /* ---------- pfnCreateDevice ---------- */
  
@@ -512,7 +528,7 @@ diff --git a/src/virtio/neptune/triton/tritonDDI.c b/src/virtio/neptune/triton/t
  static HRESULT APIENTRY tritonCreateDevice(D3D10DDI_HADAPTER hAdapter,
                                             D3D10DDIARG_CREATEDEVICE *pArgs)
  {
-@@ -762,6 +795,26 @@
+@@ -762,6 +799,26 @@
       * struct, and is safe because this is opaque driver-owned storage that
       * nothing reads a pre-existing value out of. */
      memset(p, 0, sizeof(*p));
@@ -539,7 +555,7 @@ diff --git a/src/virtio/neptune/triton/tritonDDI.c b/src/virtio/neptune/triton/t
  
      TR_LOG("CreateDevice: Interface=0x%08x Version=0x%08x Flags=0x%08x",
             pArgs->Interface, pArgs->Version, pArgs->Flags);
-@@ -915,6 +968,9 @@
+@@ -915,6 +972,9 @@
       * lazy creation on the first present. */
      if (p->KTCallbacks.pfnCreateContextVirtualCb)
          tritonPresentEnsureKernelContext(p);
@@ -1133,6 +1149,26 @@ diff --git a/src/virtio/neptune/triton/tritonDDI12.c b/src/virtio/neptune/triton
      case D3D12DDI_TABLE_TYPE_DXGI:
          /* Every DXGI DDI revision is a prefix-compatible array of
           * HRESULT (*)(arg *) entries, so the newest layout stubs any. */
+@@ -1402,6 +1838,19 @@
+ 
+     pAdapter->hRTAdapter  = pOpenData->hRTAdapter;
+ 
++#ifdef VGPU_DXVK_INPROC
++    if (pOpenData->pAdapterCallbacks && pOpenData->pAdapterCallbacks->pfnQueryAdapterInfoCb) {
++        VIOGPU_ADAPTERINFO info = {0};
++        const D3DDDICB_QUERYADAPTERINFO query = {
++            .pPrivateDriverData = &info,
++            .PrivateDriverDataSize = sizeof(info),
++        };
++        if (SUCCEEDED(pOpenData->pAdapterCallbacks->pfnQueryAdapterInfoCb(
++                pAdapter->hRTAdapter.handle, &query)) && info.IamVioGPU == VIOGPU_IAM)
++            pAdapter->AdapterLuid = info.AdapterLuid;
++    }
++#endif
++
+     /* Latch the host capset bits: every host-backend-dependent cap
+      * answer (SM6/DXIL, FL 12_0) gates on them. */
+     {
 diff --git a/src/virtio/neptune/triton/tritonDescriptor12.c b/src/virtio/neptune/triton/tritonDescriptor12.c
 index 537df8d..480106a 100644
 --- a/src/virtio/neptune/triton/tritonDescriptor12.c
@@ -3099,7 +3135,18 @@ diff --git a/src/virtio/neptune/triton/tritonQueue12.c b/src/virtio/neptune/trit
      /* Event for the present-fence arm in t12Present.  Not fatal if it fails:
       * the arm is simply skipped and flips fall back to today's ungated
       * behaviour rather than the queue failing to create. */
-@@ -221,6 +242,9 @@
+@@ -213,6 +234,10 @@
+         LeaveCriticalSection(&p->QueueLock);
+     }
+ 
++#ifdef VGPU_DXVK_INPROC
++    /* Destruction can still need the relay to retire this context's waits. */
++    vgpuSchedulerWaitPrepareDestroy(q);
++#endif
+     if (q->hKMContext && p && p->pUMCallbacks &&
+         p->pUMCallbacks->pfnDestroyContextCb) {
+         D3DDDICB_DESTROYCONTEXT dc;
+@@ -221,6 +246,9 @@
          p->pUMCallbacks->pfnDestroyContextCb(q->hRTCommandQueue, &dc);
          q->hKMContext = NULL;
      }
@@ -3109,7 +3156,7 @@ diff --git a/src/virtio/neptune/triton/tritonQueue12.c b/src/virtio/neptune/trit
      if (q->pCopyList) {
          ID3D12GraphicsCommandList_Release(q->pCopyList);
          q->pCopyList = NULL;
-@@ -239,6 +263,13 @@
+@@ -239,6 +267,13 @@
          ID3D12CommandQueue_Release(q->pQueue);
          q->pQueue = NULL;
      }
@@ -3123,9 +3170,9 @@ diff --git a/src/virtio/neptune/triton/tritonQueue12.c b/src/virtio/neptune/trit
      if (q->hPresentArmEvent) {
          CloseHandle(q->hPresentArmEvent);
          q->hPresentArmEvent = NULL;
-@@ -250,6 +281,40 @@
+@@ -250,6 +285,47 @@
  }
-
+ 
  /* ---------- queue table (D3D12DDI_COMMAND_QUEUE_FUNCS_CORE_0001) ---------- */
 +
 +#ifdef VGPU_DXVK_INPROC
@@ -3141,13 +3188,20 @@ diff --git a/src/virtio/neptune/triton/tritonQueue12.c b/src/virtio/neptune/trit
 +        event = CreateEventW(NULL, FALSE, FALSE, NULL);
 +    if (event) {
 +        DWORD wait = WAIT_FAILED;
-+        if (SUCCEEDED(ID3D12Fence_SetEventOnCompletion(q->pDrainFence, value, event)))
++        const HRESULT hr = ID3D12Fence_SetEventOnCompletion(q->pDrainFence, value, event);
++        if (SUCCEEDED(hr))
 +            wait = WaitForSingleObject(event, 5000);
 +
 +        // Only a consumed auto-reset event can be reused. Completion can
 +        // become visible before the notification for a timed-out wait arrives.
-+        if (wait != WAIT_OBJECT_0 || InterlockedCompareExchangePointer(&q->DrainEvent, event, NULL))
++        if (wait == WAIT_OBJECT_0) {
++            if (InterlockedCompareExchangePointer(&q->DrainEvent, event, NULL))
++                CloseHandle(event);
++        } else if (FAILED(hr) || vgpuCancelDrainEvent(q, event)) {
 +            CloseHandle(event);
++        } else {
++            TR_LOG("12.QueueGate: could not cancel timed-out drain event");
++        }
 +    }
 +
 +    completed = ID3D12Fence_GetCompletedValue(q->pDrainFence);
@@ -3161,10 +3215,10 @@ diff --git a/src/virtio/neptune/triton/tritonQueue12.c b/src/virtio/neptune/trit
 +    return TRUE;
 +}
 +#endif
-
+ 
  /*
   * Monitored-fence gate, once per ECL batch.  The runtime never calls
-@@ -269,8 +334,8 @@
+@@ -269,8 +345,8 @@
   * fires, so dxgkrnl's fence packets (and CPU waiters/GetCompletedValue)
   * only observe values the GPU truly reached.
   */
@@ -3175,7 +3229,7 @@ diff --git a/src/virtio/neptune/triton/tritonQueue12.c b/src/virtio/neptune/trit
  {
      if (!q->pDrainFence || !q->hKMContext || !q->pDev ||
          !q->pDev->KTCallbacks.pfnSubmitCommandCb) {
-@@ -287,6 +352,12 @@
+@@ -287,6 +363,12 @@
                 (unsigned long)hr, (unsigned long long)v);
          return FALSE;
      }
@@ -3188,7 +3242,7 @@ diff --git a/src/virtio/neptune/triton/tritonQueue12.c b/src/virtio/neptune/trit
  
      UINT64 kmdToken = 0;
      if (!npt_d3d12_ecl_gate_arm(q->pDrainFence, v, &kmdToken)) {
-@@ -341,6 +412,13 @@
+@@ -341,6 +423,13 @@
                 (unsigned long long)v, (unsigned long long)kmdToken); }
      return TRUE;
  }
@@ -3202,7 +3256,7 @@ diff --git a/src/virtio/neptune/triton/tritonQueue12.c b/src/virtio/neptune/trit
  
  /*
   * Cross-queue submission ordering.
-@@ -448,19 +526,64 @@
+@@ -448,19 +537,64 @@
       * would drop the whole batch. */
      ID3D12CommandList *lists[64];
      UINT n = 0, total = 0;
@@ -3270,7 +3324,7 @@ diff --git a/src/virtio/neptune/triton/tritonQueue12.c b/src/virtio/neptune/trit
  }
  
  static void APIENTRY
-@@ -528,8 +651,9 @@
+@@ -528,8 +662,9 @@
  t12CalcPrivateCommandQueueSize##ver(D3D12DDI_HDEVICE hDevice,                  \
                                      const D3D12DDIARG_CREATECOMMANDQUEUE_##ver *pArgs) \
  {                                                                              \
@@ -3282,7 +3336,7 @@ diff --git a/src/virtio/neptune/triton/tritonQueue12.c b/src/virtio/neptune/trit
  }                                                                              \
  static HRESULT APIENTRY                                                        \
  t12CreateCommandQueue##ver(D3D12DDI_HDEVICE hDevice,                           \
-@@ -710,6 +834,16 @@
+@@ -710,6 +845,16 @@
  }
  
  void

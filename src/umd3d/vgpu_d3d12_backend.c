@@ -7,7 +7,10 @@
  * SPDX-License-Identifier: MIT
  */
 #define COBJMACROS
+#define WIN32_NO_STATUS
 #include <windows.h>
+#undef WIN32_NO_STATUS
+#include <ntstatus.h>
 #include <d3d12.h>
 #include <winternl.h>
 #include <d3dkmthk.h>
@@ -61,8 +64,14 @@ struct vgpu_scheduler_relay {
    PTRITON12_QUEUE queue;
    vgpu_cancel_fence_event cancel;
    SRWLOCK lock;
-   UINT64 published;
-   UINT queued, delivered, busy, failed;
+   D3DKMT_HANDLE signal_adapter, signal_device, signal_fence;
+   PFND3DKMT_CLOSEADAPTER close_adapter;
+   PFND3DKMT_DESTROYDEVICE destroy_device;
+   PFND3DKMT_DESTROYSYNCHRONIZATIONOBJECT destroy_sync;
+   PFND3DKMT_SIGNALSYNCHRONIZATIONOBJECTFROMCPU signal_cpu;
+   UINT64 armed, published;
+   BOOL stopping;
+   UINT queued, delivered, busy, failed, abandoned, peak_pending;
    struct vgpu_scheduler_slot slots[8];
 };
 
@@ -80,6 +89,61 @@ struct vgpu_scheduler_wait {
    BOOL async_present;
 };
 
+static HRESULT
+vgpuSchedulerRelayPublish(struct vgpu_scheduler_wait *wait, UINT64 value)
+{
+   struct vgpu_scheduler_relay *relay = wait->relay;
+   if (value <= relay->published)
+      return S_OK;
+
+   HRESULT hr;
+   if (relay->signal_fence) {
+      const D3DKMT_SIGNALSYNCHRONIZATIONOBJECTFROMCPU signal = {
+         .hDevice = relay->signal_device,
+         .ObjectCount = 1,
+         .ObjectHandleArray = &relay->signal_fence,
+         .FenceValueArray = &value,
+      };
+      const NTSTATUS status = relay->signal_cpu(&signal);
+      hr = status >= 0 ? S_OK : HRESULT_FROM_NT(status);
+   } else {
+      PTRITON12_DEVICE device = relay->queue->pDev;
+      const D3DDDICB_SIGNALSYNCHRONIZATIONOBJECTFROMCPU signal = {
+         .ObjectCount = 1,
+         .ObjectHandleArray = &wait->consumer_fence,
+         .FenceValueArray = &value,
+      };
+      hr = device->KTCallbacks.pfnSignalSynchronizationObjectFromCpuCb(device->hRTDevice.handle, &signal);
+   }
+   if (SUCCEEDED(hr)) {
+      relay->published = value;
+      if (++relay->delivered == 1 && wait->log) {
+         fputs(relay->signal_fence ?
+               "Triton scheduler wait: first inner drain fence relayed from private device\n" :
+               "Triton scheduler wait: first inner drain fence relayed\n", stderr);
+      }
+   } else {
+      relay->failed++;
+      InterlockedExchange(&wait->disabled, TRUE);
+      TR_LOG("12.SchedulerWait: relay signal failed hr=0x%08lx", (unsigned long)hr);
+   }
+   return hr;
+}
+
+static BOOL
+vgpuSchedulerRelayLost(struct vgpu_scheduler_wait *wait, UINT64 completed)
+{
+   struct vgpu_scheduler_relay *relay = wait->relay;
+   if (completed != UINT64_MAX &&
+       SUCCEEDED(ID3D12Device_GetDeviceRemovedReason(relay->queue->pDev->pDev)))
+      return FALSE;
+
+   InterlockedExchange(&wait->disabled, TRUE);
+   if (relay->published < relay->armed && SUCCEEDED(vgpuSchedulerRelayPublish(wait, relay->armed)))
+      relay->abandoned++;
+   return TRUE;
+}
+
 static VOID CALLBACK
 vgpuSchedulerRelayComplete(PTP_CALLBACK_INSTANCE instance, PVOID data,
                            PTP_WAIT callback, TP_WAIT_RESULT result)
@@ -87,35 +151,50 @@ vgpuSchedulerRelayComplete(PTP_CALLBACK_INSTANCE instance, PVOID data,
    struct vgpu_scheduler_slot *slot = data;
    struct vgpu_scheduler_wait *wait = slot->owner;
    struct vgpu_scheduler_relay *relay = wait->relay;
-   PTRITON12_DEVICE device = relay->queue->pDev;
-   const UINT64 completed = ID3D12Fence_GetCompletedValue(relay->queue->pDrainFence);
+   ID3D12Fence *fence = relay->queue->pDrainFence;
 
    AcquireSRWLockExclusive(&relay->lock);
-   if (result == WAIT_OBJECT_0 && completed != UINT64_MAX && completed >= slot->value) {
-      if (slot->value > relay->published) {
-         const D3DDDICB_SIGNALSYNCHRONIZATIONOBJECTFROMCPU signal = {
-            .ObjectCount = 1,
-            .ObjectHandleArray = &wait->consumer_fence,
-            .FenceValueArray = &slot->value,
-         };
-         const HRESULT hr = device->KTCallbacks.pfnSignalSynchronizationObjectFromCpuCb(
-            device->hRTDevice.handle, &signal);
-         if (SUCCEEDED(hr)) {
-            relay->published = slot->value;
-            if (++relay->delivered == 1 && wait->log)
-               fputs("Triton scheduler wait: first inner drain fence relayed\n", stderr);
-         } else {
-            relay->failed++;
-            InterlockedExchange(&wait->disabled, TRUE);
-            if (wait->log)
-               fprintf(stderr, "Triton scheduler wait: relay signal failed hr=0x%08lx\n", (unsigned long)hr);
-         }
+   if (relay->stopping) {
+      ReleaseSRWLockExclusive(&relay->lock);
+      return;
+   }
+   const UINT64 completed = ID3D12Fence_GetCompletedValue(fence);
+   if (completed != UINT64_MAX && completed >= slot->value) {
+      vgpuSchedulerRelayPublish(wait, min(completed, relay->armed));
+   } else if (!vgpuSchedulerRelayLost(wait, completed)) {
+      /* A stale wake cannot certify completion or free a slot whose event
+       * still belongs to an inner-fence registration. */
+      HRESULT hr = relay->cancel(fence, slot->event);
+      if (SUCCEEDED(hr))
+         hr = ID3D12Fence_SetEventOnCompletion(fence, slot->value, slot->event);
+      if (SUCCEEDED(hr))
+         SetThreadpoolWait(callback, slot->event, NULL);
+      else {
+         relay->failed++;
+         InterlockedExchange(&wait->disabled, TRUE);
+         TR_LOG("12.SchedulerWait: rearm failed hr=0x%08lx", (unsigned long)hr);
       }
-   } else {
-      relay->failed++;
-      InterlockedExchange(&wait->disabled, TRUE);
+      ReleaseSRWLockExclusive(&relay->lock);
+      return;
    }
    slot->busy = FALSE;
+   ReleaseSRWLockExclusive(&relay->lock);
+}
+
+void
+vgpuSchedulerWaitPrepareDestroy(PTRITON12_QUEUE q)
+{
+   struct vgpu_scheduler_wait *wait = q->SchedulerWait;
+   if (!wait || !wait->relay)
+      return;
+
+   struct vgpu_scheduler_relay *relay = wait->relay;
+   AcquireSRWLockExclusive(&relay->lock);
+   if (relay->published < relay->armed) {
+      const UINT64 completed = ID3D12Fence_GetCompletedValue(q->pDrainFence);
+      if (!vgpuSchedulerRelayLost(wait, completed))
+         vgpuSchedulerRelayPublish(wait, min(completed, relay->armed));
+   }
    ReleaseSRWLockExclusive(&relay->lock);
 }
 
@@ -123,11 +202,14 @@ static void
 vgpuSchedulerRelayDestroy(struct vgpu_scheduler_wait *wait)
 {
    struct vgpu_scheduler_relay *relay = wait->relay;
+   AcquireSRWLockExclusive(&relay->lock);
+   relay->stopping = TRUE;
    for (UINT i = 0; i < ARRAYSIZE(relay->slots); ++i) {
       struct vgpu_scheduler_slot *slot = &relay->slots[i];
       if (slot->callback)
          SetThreadpoolWait(slot->callback, NULL, NULL);
    }
+   ReleaseSRWLockExclusive(&relay->lock);
    for (UINT i = 0; i < ARRAYSIZE(relay->slots); ++i) {
       struct vgpu_scheduler_slot *slot = &relay->slots[i];
       if (slot->callback) {
@@ -143,24 +225,137 @@ vgpuSchedulerRelayDestroy(struct vgpu_scheduler_wait *wait)
             TR_LOG("12.SchedulerWait: event cancellation failed hr=0x%08lx", (unsigned long)hr);
       }
    }
+   if (relay->signal_fence) {
+      const D3DKMT_DESTROYSYNCHRONIZATIONOBJECT destroy = { .hSyncObject = relay->signal_fence };
+      const NTSTATUS status = relay->destroy_sync(&destroy);
+      if (status < 0)
+         TR_LOG("12.SchedulerWait: private fence destroy failed status=0x%08lx", (unsigned long)status);
+   }
+   if (relay->signal_device) {
+      const D3DKMT_DESTROYDEVICE destroy = { .hDevice = relay->signal_device };
+      const NTSTATUS status = relay->destroy_device(&destroy);
+      if (status < 0)
+         TR_LOG("12.SchedulerWait: private device destroy failed status=0x%08lx", (unsigned long)status);
+   }
+   if (relay->signal_adapter) {
+      const D3DKMT_CLOSEADAPTER close = { .hAdapter = relay->signal_adapter };
+      const NTSTATUS status = relay->close_adapter(&close);
+      if (status < 0)
+         TR_LOG("12.SchedulerWait: private adapter close failed status=0x%08lx", (unsigned long)status);
+   }
    if (wait->log)
       fprintf(stderr, "Triton scheduler relay: queued=%u published=%u busy=%u failed=%u\n",
               relay->queued, relay->delivered, relay->busy, relay->failed);
+   if (wait->log)
+      fprintf(stderr, "Triton scheduler relay state: peak_pending=%u abandoned=%u armed=%llu value=%llu\n",
+              relay->peak_pending, relay->abandoned, (unsigned long long)relay->armed,
+              (unsigned long long)relay->published);
    HeapFree(GetProcessHeap(), 0, relay);
 }
 
-static BOOL
-vgpuSchedulerRelayInit(PTRITON12_QUEUE q, struct vgpu_scheduler_wait *wait)
+static vgpu_cancel_fence_event
+vgpuDrainFenceCancelExport(void)
 {
 #ifdef _WIN64
    HMODULE core = GetModuleHandleW(L"vkd3d_d3d12core.dll");
 #else
    HMODULE core = GetModuleHandleW(L"vkd3d32_d3d12core.dll");
 #endif
-   vgpu_cancel_fence_event cancel = core ?
-      (void *)GetProcAddress(core, "vkd3d_vgpu_cancel_fence_event") : NULL;
+   return core ? (void *)GetProcAddress(core, "vkd3d_vgpu_cancel_fence_event") : NULL;
+}
+
+BOOL
+vgpuCancelDrainEvent(PTRITON12_QUEUE q, HANDLE event)
+{
+   vgpu_cancel_fence_event cancel = vgpuDrainFenceCancelExport();
+   return cancel && SUCCEEDED(cancel(q->pDrainFence, event));
+}
+
+static HRESULT
+vgpuSchedulerRelayOpenSignalDevice(struct vgpu_scheduler_wait *wait)
+{
+   struct vgpu_scheduler_relay *relay = wait->relay;
+   HMODULE gdi = GetModuleHandleW(L"gdi32.dll");
+   if (!gdi)
+      return E_NOINTERFACE;
+
+   PFND3DKMT_OPENADAPTERFROMLUID open_adapter = (void *)GetProcAddress(gdi, "D3DKMTOpenAdapterFromLuid");
+   PFND3DKMT_CREATEDEVICE create_device = (void *)GetProcAddress(gdi, "D3DKMTCreateDevice");
+   PFND3DKMT_SHAREOBJECTS share = (void *)GetProcAddress(gdi, "D3DKMTShareObjects");
+   PFND3DKMT_OPENSYNCOBJECTFROMNTHANDLE2 open_sync = (void *)GetProcAddress(gdi, "D3DKMTOpenSyncObjectFromNtHandle2");
+   relay->close_adapter = (void *)GetProcAddress(gdi, "D3DKMTCloseAdapter");
+   relay->destroy_device = (void *)GetProcAddress(gdi, "D3DKMTDestroyDevice");
+   relay->destroy_sync = (void *)GetProcAddress(gdi, "D3DKMTDestroySynchronizationObject");
+   relay->signal_cpu = (void *)GetProcAddress(gdi, "D3DKMTSignalSynchronizationObjectFromCpu");
+   if (!open_adapter || !create_device || !share || !open_sync ||
+       !relay->close_adapter || !relay->destroy_device || !relay->destroy_sync || !relay->signal_cpu)
+      return E_NOINTERFACE;
+
+   PTRITON12_DEVICE app_device = relay->queue->pDev;
+   D3DKMT_OPENADAPTERFROMLUID adapter = { .AdapterLuid = app_device->pAdapter->AdapterLuid };
+   const BOOL outer_luid = adapter.AdapterLuid.HighPart || adapter.AdapterLuid.LowPart;
+   if (!outer_luid)
+      app_device->pDev->lpVtbl->GetAdapterLuid(app_device->pDev, &adapter.AdapterLuid);
+   NTSTATUS status = open_adapter(&adapter);
+   if (wait->log)
+      fprintf(stderr, "Triton scheduler wait: private OpenAdapterFromLuid (%s) status=0x%08lx\n",
+              outer_luid ? "outer" : "inner", (unsigned long)status);
+   if (status < 0)
+      return HRESULT_FROM_NT(status);
+   relay->signal_adapter = adapter.hAdapter;
+
+   D3DKMT_CREATEDEVICE device = { .hAdapter = adapter.hAdapter };
+   status = create_device(&device);
+   if (wait->log)
+      fprintf(stderr, "Triton scheduler wait: private CreateDevice status=0x%08lx\n", (unsigned long)status);
+   if (status < 0)
+      return HRESULT_FROM_NT(status);
+   relay->signal_device = device.hDevice;
+
+   HANDLE shared = NULL;
+   OBJECT_ATTRIBUTES attributes = { .Length = sizeof(attributes) };
+   status = share(1, &wait->consumer_fence, &attributes,
+                  STANDARD_RIGHTS_READ | D3DDDI_SYNC_OBJECT_SIGNAL, &shared);
+   if (wait->log)
+      fprintf(stderr, "Triton scheduler wait: private ShareObjects status=0x%08lx\n", (unsigned long)status);
+   if (status < 0)
+      return HRESULT_FROM_NT(status);
+
+   /* Present can flush the scheduler while holding the app device resource.
+    * Open a separate device-local handle to the same fence for the relay. */
+   D3DKMT_OPENSYNCOBJECTFROMNTHANDLE2 open = {
+      .hNtHandle = shared,
+      .hDevice = device.hDevice,
+      .Flags.NoWait = 1,
+      .MonitoredFence.EngineAffinity = 1,
+   };
+   status = open_sync(&open);
+   if (wait->log)
+      fprintf(stderr, "Triton scheduler wait: private OpenSyncObject producer status=0x%08lx\n", (unsigned long)status);
+   if (status == STATUS_INVALID_PARAMETER) {
+      open = (D3DKMT_OPENSYNCOBJECTFROMNTHANDLE2) {
+         .hNtHandle = shared,
+         .hDevice = device.hDevice,
+         .Flags.NoGPUAccess = 1,
+      };
+      status = open_sync(&open);
+      if (wait->log)
+         fprintf(stderr, "Triton scheduler wait: private OpenSyncObject packet-only status=0x%08lx\n",
+                 (unsigned long)status);
+   }
+   CloseHandle(shared);
+   if (status < 0)
+      return HRESULT_FROM_NT(status);
+   relay->signal_fence = open.hSyncObject;
+   return S_OK;
+}
+
+static BOOL
+vgpuSchedulerRelayInit(PTRITON12_QUEUE q, struct vgpu_scheduler_wait *wait, BOOL private_device)
+{
+   vgpu_cancel_fence_event cancel = vgpuDrainFenceCancelExport();
    PTRITON12_DEVICE device = q->pDev;
-   if (!cancel || !device->KTCallbacks.pfnSignalSynchronizationObjectFromCpuCb)
+   if (!cancel || (!private_device && !device->KTCallbacks.pfnSignalSynchronizationObjectFromCpuCb))
       return FALSE;
 
    struct vgpu_scheduler_relay *relay = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*relay));
@@ -181,10 +376,24 @@ vgpuSchedulerRelayInit(PTRITON12_QUEUE q, struct vgpu_scheduler_wait *wait)
          return FALSE;
    }
 
-   D3DDDICB_CREATESYNCHRONIZATIONOBJECT2 create = { .Info.Type = D3DDDI_MONITORED_FENCE };
-   if (FAILED(device->KTCallbacks.pfnCreateSynchronizationObject2Cb(device->hRTDevice.handle, &create)))
+   D3DDDICB_CREATESYNCHRONIZATIONOBJECT2 create = {
+      .Info.Type = D3DDDI_MONITORED_FENCE,
+      .Info.Flags.Shared = private_device,
+      .Info.Flags.NtSecuritySharing = private_device,
+   };
+   const HRESULT created = device->KTCallbacks.pfnCreateSynchronizationObject2Cb(device->hRTDevice.handle, &create);
+   if (private_device && wait->log)
+      fprintf(stderr, "Triton scheduler wait: private consumer fence create hr=0x%08lx\n", (unsigned long)created);
+   if (FAILED(created))
       return FALSE;
    wait->consumer_fence = create.hSyncObject;
+   if (private_device) {
+      const HRESULT hr = vgpuSchedulerRelayOpenSignalDevice(wait);
+      if (FAILED(hr)) {
+         fprintf(stderr, "Triton scheduler wait: private device setup failed hr=0x%08lx\n", (unsigned long)hr);
+         return FALSE;
+      }
+   }
    return TRUE;
 }
 
@@ -193,12 +402,17 @@ vgpuSchedulerRelayArm(struct vgpu_scheduler_wait *wait, UINT64 value)
 {
    struct vgpu_scheduler_relay *relay = wait->relay;
    AcquireSRWLockExclusive(&relay->lock);
+   if (InterlockedCompareExchange(&wait->disabled, 0, 0)) {
+      ReleaseSRWLockExclusive(&relay->lock);
+      return FALSE;
+   }
    struct vgpu_scheduler_slot *slot = NULL;
+   UINT pending = 0;
    for (UINT i = 0; i < ARRAYSIZE(relay->slots); ++i) {
-      if (!relay->slots[i].busy) {
+      if (relay->slots[i].busy)
+         pending++;
+      else if (!slot)
          slot = &relay->slots[i];
-         break;
-      }
    }
    if (!slot) {
       relay->busy++;
@@ -209,12 +423,15 @@ vgpuSchedulerRelayArm(struct vgpu_scheduler_wait *wait, UINT64 value)
    if (FAILED(hr)) {
       relay->failed++;
       InterlockedExchange(&wait->disabled, TRUE);
+      vgpuSchedulerRelayLost(wait, ID3D12Fence_GetCompletedValue(relay->queue->pDrainFence));
       ReleaseSRWLockExclusive(&relay->lock);
       return FALSE;
    }
    slot->value = value;
    slot->busy = TRUE;
+   relay->armed = max(relay->armed, value);
    relay->queued++;
+   relay->peak_pending = max(relay->peak_pending, pending + 1);
    SetThreadpoolWait(slot->callback, slot->event, NULL);
    ReleaseSRWLockExclusive(&relay->lock);
    return TRUE;
@@ -272,10 +489,16 @@ vgpuSchedulerWaitInit(PTRITON12_QUEUE q)
                                        ARRAYSIZE(option)) == 1 && option[0] == L'1';
    wait->async_present = GetEnvironmentVariableW(L"VGPU_D3D12_ASYNC_PRESENT_COPY", option,
                                                  ARRAYSIZE(option)) == 1 && option[0] == L'1';
-   const BOOL packet_signal = GetEnvironmentVariableW(L"VGPU_D3D12_DRAIN_FENCE_RELAY", option,
-                                                      ARRAYSIZE(option)) == 1 && option[0] == L'0';
+   const DWORD relay_option = GetEnvironmentVariableW(L"VGPU_D3D12_DRAIN_FENCE_RELAY", option,
+                                                      ARRAYSIZE(option));
+   const WCHAR mode = relay_option == 1 ? option[0] : 0;
+   const BOOL packet_signal = mode == L'0';
+   /* Present can hold the app device lock while waiting for a queued fence.
+    * Use the private relay for D3D9On12 so it can publish during that wait. */
+   const BOOL private_device = mode == L'2' ||
+      (!packet_signal && mode != L'1' && GetModuleHandleW(L"d3d9on12.dll") != NULL);
    if (!packet_signal) {
-      if (vgpuSchedulerRelayInit(q, wait))
+      if (vgpuSchedulerRelayInit(q, wait, private_device))
          return;
       goto unavailable;
    }

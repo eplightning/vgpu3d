@@ -130,6 +130,17 @@ main(int argc, char **argv)
     int blt = argc > 5 ? atoi(argv[5]) : 0;
     int fs = argc > 6 ? atoi(argv[6]) : 0;
     const int target_hz = argc > 7 ? atoi(argv[7]) : 0;
+    char stress_option[2];
+    const BOOL blt_pressure =
+        GetEnvironmentVariableA("VGPU_TEARCHECK_BLT_PRESSURE", stress_option, ARRAYSIZE(stress_option)) == 1 &&
+        stress_option[0] == '1';
+    if (blt_pressure) {
+        setvbuf(stdout, NULL, _IONBF, 0);
+        if (!blt || target_hz) {
+            puts("[FAIL] BLT pressure requires a legacy BLT swap chain without an application frame cap");
+            return 1;
+        }
+    }
     char target[12];
     const DWORD target_len = GetEnvironmentVariableA("VGPU_TEARCHECK_COUNTS_ONLY", target, sizeof(target));
     if (target_len && target_len < sizeof(target)) {
@@ -190,6 +201,19 @@ main(int argc, char **argv)
     if (target_hz && !paced_show_venus())
         return 1;
     IDXGIDevice *xdev;
+    if (blt_pressure) {
+        IDXGIDevice1 *latency_device = NULL;
+        HRESULT hr = ID3D11Device_QueryInterface(dev, &IID_IDXGIDevice1, (void **)&latency_device);
+        if (SUCCEEDED(hr)) {
+            hr = IDXGIDevice1_SetMaximumFrameLatency(latency_device, 1);
+            IDXGIDevice1_Release(latency_device);
+        }
+        if (FAILED(hr)) {
+            printf("[FAIL] BLT maximum frame latency: 0x%08lx\n", (unsigned long)hr);
+            return 1;
+        }
+        puts("BLT maximum frame latency=1");
+    }
     IDXGIAdapter *ad;
     IDXGIFactory2 *fac;
     ID3D11Device_QueryInterface(dev, &IID_IDXGIDevice, (void **)&xdev);
@@ -334,6 +358,10 @@ main(int argc, char **argv)
         ? CreateThread(NULL, 0, capture_thread, NULL, 0, NULL) : NULL;
     const ULONGLONG start = GetTickCount64(), end = start + (ULONGLONG)seconds * 1000;
     UINT frame = 0;
+    UINT blocked_presents = 0;
+    LARGE_INTEGER present_frequency;
+    if (blt_pressure)
+        QueryPerformanceFrequency(&present_frequency);
     UINT waits = 0;
     LONGLONG wait_ticks = 0;
     LARGE_INTEGER wait_frequency;
@@ -400,7 +428,20 @@ main(int argc, char **argv)
         ID3D11DeviceContext_Draw(ctx, 3, 0);
         ID3D11RenderTargetView_Release(rtv);
         ID3D11Texture2D_Release(bb);
+        if (blt_pressure)
+            ID3D11DeviceContext_Flush(ctx);
+        const LONGLONG present_start = blt_pressure ? paced_ticks() : 0;
         hr = IDXGISwapChain1_Present(sc, interval, 0);
+        if (blt_pressure) {
+            if (paced_ticks() - present_start >= present_frequency.QuadPart / 1000)
+                ++blocked_presents;
+            if (hr != S_OK) {
+                printf("[FAIL] BLT Present frame=%u hr=0x%08lx\n", frame, (unsigned long)hr);
+                return 1;
+            }
+            if ((frame + 1) % 120 == 0)
+                printf("BLT progress frames=%u presents_over_1ms=%u\n", frame + 1, blocked_presents);
+        }
         if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET ||
             (paced.hz && hr != S_OK)) {
             printf("device lost at present: 0x%08lx (removed reason 0x%08lx)\n", (unsigned long)hr,
@@ -436,7 +477,9 @@ main(int argc, char **argv)
                g_mixed, g_other);
         printf("[%s] mixed-frame captures: %ld of %ld\n", g_mixed ? "FAIL" : "PASS", g_mixed, g_captures);
     }
-    if (paced.hz && FAILED(ID3D11Device_GetDeviceRemovedReason(dev))) {
+    if (blt_pressure)
+        printf("BLT pressure frames=%u presents_over_1ms=%u\n", frame, blocked_presents);
+    if ((paced.hz || blt_pressure) && FAILED(ID3D11Device_GetDeviceRemovedReason(dev))) {
         puts("[FAIL] D3D11 device was removed");
         return 1;
     }
