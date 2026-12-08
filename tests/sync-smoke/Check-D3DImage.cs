@@ -196,7 +196,7 @@ public static class D3DImageSmoke
             int hr = CreateD3DImageSurface(hwnd, source, out state, out surface);
             Console.WriteLine("D3D9On12 {0} BGRA back buffer: 0x{1:x8}", source == 2 ? "D3D11 legacy" : source == 1 ? "legacy" : "private", hr);
             Marshal.ThrowExceptionForHR(hr);
-            if (source == 1) {
+            if (source == 1 && Environment.GetEnvironmentVariable("VGPU_D3D12_LATE_SHARE") != "1") {
                 Console.WriteLine("Native WPF-style BGRA transfer completed={0}",
                                   CheckD3DImageTransfer(hwnd, state, 0) != 0);
                 Console.WriteLine("Native WPF-style BGRX transfer completed={0}",

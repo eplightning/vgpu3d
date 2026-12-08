@@ -1,7 +1,7 @@
-param([switch]$Producer11Only)
+param([switch]$Producer11Only, [switch]$LateShare)
 
 $ErrorActionPreference = 'Stop'
-$version = if ($Producer11Only) { '1.0.26335.2499' } else { '1.0.26335.2496' }
+$version = if ($LateShare) { '1.0.26335.2500' } elseif ($Producer11Only) { '1.0.26335.2499' } else { '1.0.26335.2496' }
 $adapter = Get-CimInstance Win32_VideoController | Where-Object {
     $_.PNPDeviceID -like 'PCI\VEN_1AF4&DEV_1050*' -and $_.DriverVersion -eq $version -and
     $_.ConfigManagerErrorCode -eq 0
@@ -20,7 +20,7 @@ function Report([string]$line) {
 }
 
 foreach ($name in 'VK_DRIVER_FILES','VK_ICD_FILENAMES','VK_ADD_DRIVER_FILES',
-                  'VGPU_D3D12_SCHEDULER_WAIT','VGPU_D3D12_DRAIN_FENCE_RELAY') {
+                  'VGPU_D3D12_SCHEDULER_WAIT','VGPU_D3D12_DRAIN_FENCE_RELAY','VGPU_D3D12_LATE_SHARE') {
     Remove-Item -LiteralPath "Env:$name" -ErrorAction SilentlyContinue
 }
 $overall = $true
@@ -28,10 +28,15 @@ foreach ($arch in 'x64','x86') {
     $root = if ($arch -eq 'x86') { 'SysWOW64' } elseif ([Environment]::Is64BitProcess) { 'System32' } else { 'Sysnative' }
     $ps = Join-Path $env:WINDIR "$root\WindowsPowerShell\v1.0\powershell.exe"
     $script = Join-Path $PSScriptRoot "$arch\Check-D3DImage.ps1"
-    $cases = if ($Producer11Only) { 'd3d11' } elseif ($arch -eq 'x64') { 'plain-stock','plain-shared','software','shared','private' } else { 'shared' }
+    $cases = if ($LateShare) { 'plain-stock','private','shared','d3d11' } elseif ($Producer11Only) { 'd3d11' } elseif ($arch -eq 'x64') { 'plain-stock','plain-shared','software','shared','private' } else { 'shared' }
     foreach ($source in $cases) {
         Remove-Item Env:VGPU_D3D12_SHARE_TEXTURE_PROBE -ErrorAction SilentlyContinue
-        if ($source -in 'plain-shared','shared','private') { $env:VGPU_D3D12_SHARE_TEXTURE_PROBE = '1' }
+        Remove-Item Env:VGPU_D3D12_LATE_SHARE -ErrorAction SilentlyContinue
+        if ($LateShare -and $source -ne 'plain-stock') {
+            $env:VGPU_D3D12_LATE_SHARE = '1'
+            $env:VGPU_D3D12_SHARE_CREATE_TRACE = '1'
+        }
+        if (!$LateShare -and $source -in 'plain-shared','shared','private') { $env:VGPU_D3D12_SHARE_TEXTURE_PROBE = '1' }
         $mode = if ($source -like 'plain-*') { 'plain' } else { $source }
         $stdout = Join-Path $folder "$arch-$source.stdout.txt"
         $stderr = Join-Path $folder "$arch-$source.stderr.txt"
@@ -51,9 +56,11 @@ foreach ($arch in 'x64','x86') {
             $passed = $proc.ExitCode -eq 0 -and $out -match 'PASS: (WPF D3DImage displayed all four frames|plain WPF window displayed green)'
             $aliased = $err -match 'Triton D3D12 shared open: aliased resource \d+x\d+ fmt=\d+ pitch=\d+'
             if ($Producer11Only) { $passed = $passed -and $aliased }
-            Report "$arch $source WPF pixels=$passed D3D12AliasLogged=$aliased exit=$($proc.ExitCode)"
+            $promoted = $err -match 'Triton D3D12 companion open: promoted'
+            if ($LateShare -and $source -ne 'plain-stock') { $passed = $passed -and $promoted }
+            Report "$arch $source WPF pixels=$passed D3D12AliasLogged=$aliased CompanionPromoted=$promoted exit=$($proc.ExitCode)"
             Get-Content -LiteralPath $stdout | ForEach-Object { Report $_ }
-            Get-Content -LiteralPath $stderr | Select-String 'Triton shared present:' |
+            Get-Content -LiteralPath $stderr | Select-String 'Triton shared present:|Triton D3D12 (shared|companion) open:' |
                 ForEach-Object { Report $_.Line }
             $overall = $overall -and $passed
         } finally {

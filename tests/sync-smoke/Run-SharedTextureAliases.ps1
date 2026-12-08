@@ -1,7 +1,8 @@
-param([switch]$Producer11Only)
+param([switch]$Producer11Only, [string]$ExpectedVersion)
 
 $ErrorActionPreference = 'Stop'
 $version = if ($Producer11Only) { '1.0.26335.2499' } else { '1.0.26335.2495' }
+if ($ExpectedVersion) { $version = $ExpectedVersion }
 $adapter = Get-CimInstance Win32_VideoController | Where-Object {
     $_.PNPDeviceID -like 'PCI\VEN_1AF4&DEV_1050*' -and $_.DriverVersion -eq $version -and
     $_.ConfigManagerErrorCode -eq 0
@@ -14,7 +15,7 @@ $null = New-Item -ItemType Directory -Path $folder
 $summary = Join-Path $folder 'summary.txt'
 "DriverVersion=$($adapter.DriverVersion)" | Set-Content -LiteralPath $summary -Encoding UTF8
 foreach ($name in 'VK_DRIVER_FILES','VK_ICD_FILENAMES','VK_ADD_DRIVER_FILES',
-    'VGPU_D3D12_SCHEDULER_WAIT','VGPU_D3D12_DRAIN_FENCE_RELAY','VGPU_D3D12_SHARE_TEXTURE_PROBE') {
+    'VGPU_D3D12_SCHEDULER_WAIT','VGPU_D3D12_DRAIN_FENCE_RELAY','VGPU_D3D12_SHARE_TEXTURE_PROBE','VGPU_D3D12_LATE_SHARE') {
     Remove-Item -LiteralPath "Env:$name" -ErrorAction SilentlyContinue
 }
 
