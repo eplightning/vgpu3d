@@ -151,12 +151,10 @@ VioGpuAllocation::VioGpuAllocation(VioGpuAdapter *adapter, VIOGPU_RESOURCE_SHARE
     m_SharedWidth = options->width;
     m_SharedHeight = options->height;
     m_SharedFormat = options->format;
-    // vgpu: for an adopted resource `modifier` carries the exporter's D3DKMT
-    // share handle, not a DRM modifier.  Passing the real one (LINEAR) to the
-    // virgl PIPE_RESOURCE_SET_TYPE import of blt presents made the host GL
-    // copy hang the whole VM (2026-11-07), so adopted blobs keep an invalid
-    // modifier and that import fails fast; blt presents of them need another path.
-    m_BlobModifier = options->modifier;
+    // Adopted allocations carry a KMT handle in the shared exchange.
+    // It has no meaning as a DRM modifier in the kernel blit command.
+    if (!adopt)
+        m_BlobModifier = options->modifier;
     m_CreateCtxId = adopt ? 0 : options->create_ctx_id;
     m_IsBlob = TRUE;
     RtlZeroMemory(&m_Blob.Options, sizeof(m_Blob.Options));
@@ -411,6 +409,11 @@ VioGpuAllocation::~VioGpuAllocation(void)
     // callback pointing at freed memory.
     KeRemoveQueueDpc(&m_deferReleaseDpc);
     VioGpuBltShadow::Free(m_BltShadow);
+    if (m_BarBltCompletion)
+    {
+        KeSetEvent(m_BarBltCompletion, IO_NO_INCREMENT, FALSE);
+        ObDereferenceObject(m_BarBltCompletion);
+    }
     // Drop any stale pending-create entry (created but never opened) and
     // any KMT-map bindings a dead process left behind.
     m_adapter->PendingCreateRemove(this);
@@ -983,10 +986,10 @@ BOOLEAN VioGpuAllocation::CanCpuBltTo(VioGpuAllocation *dst)
     return dst && dst != this && AcceptsCpuBlt() && dst->AcceptsCpuBlt();
 }
 
-static void CopyBltRows(const UCHAR *s, LONG sw, LONG sh, UCHAR *d, LONG dw, LONG dh,
+static void CopyBltRows(const UCHAR *s, LONG sw, LONG sh, SIZE_T sstride, UCHAR *d, LONG dw, LONG dh,
                         const RECT *rects, UINT count, INT dx, INT dy)
 {
-    const SIZE_T sstride = (SIZE_T)sw * 4, dstride = (SIZE_T)dw * 4;
+    const SIZE_T dstride = (SIZE_T)dw * 4;
 
     for (UINT i = 0; i < count; i++)
     {
@@ -1008,6 +1011,158 @@ static void CopyBltRows(const UCHAR *s, LONG sw, LONG sh, UCHAR *d, LONG dw, LON
                           s + (SIZE_T)(y + dy) * sstride + (SIZE_T)(x0 + dx) * 4, row);
         }
     }
+}
+
+NTSTATUS VioGpuAllocation::RegisterBarBltSource(const VIOGPU_BLT_BAR_SOURCE_REQ &request)
+{
+    PAGED_CODE();
+    auto guard = LockGuard();
+
+    // Only plain host buffers can opt into a packed BGRA8 source.
+    const LONG epoch = m_adapter->BarViewEpoch();
+    if (!IsHost3dBlob() || IsGuestBlob() || m_IsShared || m_Blob.InfoValid || !IsMappable() ||
+        !m_KmdShmem.Placed || !m_Blob.Mapped || m_adapter->BarViewsBlocked() || m_BarBltWidth ||
+        !request.Width || !request.Height || request.Width > 4096 || request.Height > 4096 ||
+        request.Pitch < request.Width * 4 || ((request.Pitch | request.Offset) & 3))
+        return STATUS_INVALID_PARAMETER;
+
+    const ULONGLONG end = (ULONGLONG)request.Offset +
+        (ULONGLONG)(request.Height - 1) * request.Pitch + request.Width * 4;
+    if (end > m_KmdShmem.MapSize || end > 64 * 1024 * 1024)
+        return STATUS_INVALID_BUFFER_SIZE;
+
+    m_BarBltEpoch = epoch;
+    m_BarBltOffset = request.Offset;
+    m_BarBltPitch = request.Pitch;
+    m_BarBltHeight = request.Height;
+    InterlockedExchange(&m_BarBltWidth, (LONG)request.Width);
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS VioGpuAllocation::SetBarBltLease(HANDLE handle, ULONGLONG serial, UINT width, UINT height)
+{
+    PAGED_CODE();
+    if (!IsBarBltSource() || !serial)
+        return STATUS_INVALID_PARAMETER;
+
+    if (handle)
+    {
+        const auto *storage = m_AliasSource ? m_AliasSource : this;
+        if ((width == 0) != (height == 0) ||
+            width > (UINT)ReadAcquire(&storage->m_BarBltWidth) || height > storage->m_BarBltHeight ||
+            (m_AliasSource && (width > m_SharedWidth || height > m_SharedHeight)))
+            return STATUS_INVALID_PARAMETER;
+
+        PKEVENT event = NULL;
+        // Resolve the event before taking the fast mutex, which raises IRQL.
+        NTSTATUS status = ObReferenceObjectByHandle(handle, EVENT_MODIFY_STATE, *ExEventObjectType,
+                                                    UserMode, reinterpret_cast<PVOID *>(&event), NULL);
+        if (!NT_SUCCESS(status))
+            return status;
+
+        {
+            auto lock = LockGuard();
+            if (!m_adapter->BarViewsBlocked() && serial > m_BarBltSerial &&
+                (m_BarBltLeaseState == BarBltLeaseState::Unmanaged ||
+                 m_BarBltLeaseState == BarBltLeaseState::Idle))
+            {
+                KeClearEvent(event);
+                m_BarBltCompletion = event;
+                m_BarBltSerial = serial;
+                m_BarLeaseWidth = width;
+                m_BarLeaseHeight = height;
+                m_BarBltLeaseState = BarBltLeaseState::Armed;
+                return STATUS_SUCCESS;
+            }
+        }
+        ObDereferenceObject(event);
+        return STATUS_DEVICE_BUSY;
+    }
+
+    PKEVENT event;
+    {
+        auto lock = LockGuard();
+        if (serial != m_BarBltSerial || m_BarBltLeaseState != BarBltLeaseState::Armed)
+            return STATUS_NOT_FOUND;
+
+        event = m_BarBltCompletion;
+        m_BarBltCompletion = NULL;
+        m_BarBltLeaseState = BarBltLeaseState::Idle;
+        KeSetEvent(event, IO_NO_INCREMENT, FALSE);
+    }
+    ObDereferenceObject(event);
+    return STATUS_SUCCESS;
+}
+
+BOOLEAN VioGpuAllocation::ClaimBarBltLease()
+{
+    PAGED_CODE();
+    auto lock = LockGuard();
+    if (m_BarBltLeaseState == BarBltLeaseState::Unmanaged)
+        return TRUE;
+    if (m_BarBltLeaseState != BarBltLeaseState::Armed)
+        return FALSE;
+
+    m_BarBltLeaseState = BarBltLeaseState::Claimed;
+    return TRUE;
+}
+
+void VioGpuAllocation::CompleteBarBltLease()
+{
+    PAGED_CODE();
+    PKEVENT event;
+    {
+        auto lock = LockGuard();
+        if (m_BarBltLeaseState != BarBltLeaseState::Claimed)
+            return;
+
+        event = m_BarBltCompletion;
+        m_BarBltCompletion = NULL;
+        m_BarBltLeaseState = BarBltLeaseState::Idle;
+        KeSetEvent(event, IO_NO_INCREMENT, FALSE);
+    }
+    ObDereferenceObject(event);
+}
+
+BOOLEAN VioGpuAllocation::CpuBltBarTo(VioGpuAllocation *dst, const RECT *rects, UINT count, INT dx, INT dy,
+                                     UINT width, UINT height)
+{
+    PAGED_CODE();
+    if (m_AliasSource && ReadAcquire(&m_AliasSource->m_BarBltWidth))
+        return m_AliasSource->CpuBltBarTo(dst, rects, count, dx, dy,
+                                        m_BarLeaseWidth ? m_BarLeaseWidth : m_SharedWidth,
+                                        m_BarLeaseHeight ? m_BarLeaseHeight : m_SharedHeight);
+
+    if (!rects || dst == this || !dst->IsCoherent() || dst->IsPrimary() || !dst->AcceptsCpuBlt())
+        return FALSE;
+
+    VioGpuAllocation *first = (this < dst) ? this : dst;
+    VioGpuAllocation *second = (this < dst) ? dst : this;
+    auto firstLock = first->LockGuard();
+    auto secondLock = second->LockGuard();
+    if (!m_BarBltWidth || !m_KmdShmem.Placed || !m_Blob.Mapped ||
+        m_adapter->BarViewsBlocked() || m_BarBltEpoch != m_adapter->BarViewEpoch())
+        return FALSE;
+
+    auto *dest = static_cast<UCHAR *>(dst->CpuMapLocked());
+    if (!dest)
+        return FALSE;
+
+    const UINT activeWidth = width ? min(width, (UINT)m_BarBltWidth)
+                                   : m_BarLeaseWidth ? m_BarLeaseWidth : (UINT)m_BarBltWidth;
+    const UINT activeHeight = height ? min(height, m_BarBltHeight)
+                                     : m_BarLeaseHeight ? m_BarLeaseHeight : m_BarBltHeight;
+    const SIZE_T span = m_BarBltOffset + (SIZE_T)(activeHeight - 1) * m_BarBltPitch + activeWidth * 4;
+    PHYSICAL_ADDRESS bar;
+    bar.QuadPart = m_adapter->GetShmemPA() + m_Blob.MapOffset;
+    auto *pixels = static_cast<UCHAR *>(MmMapIoSpace(bar, span, MmCached));
+    if (!pixels)
+        return FALSE;
+
+    CopyBltRows(pixels + m_BarBltOffset, (LONG)activeWidth, (LONG)activeHeight, m_BarBltPitch,
+                dest, (LONG)dst->m_3dOptions.width, (LONG)dst->m_3dOptions.height, rects, count, dx, dy);
+    MmUnmapIoSpace(pixels, span);
+    return TRUE;
 }
 
 BOOLEAN VioGpuAllocation::CpuBltTo(VioGpuAllocation *dst, const RECT *rects, UINT count, INT dx, INT dy)
@@ -1033,7 +1188,7 @@ BOOLEAN VioGpuAllocation::CpuBltTo(VioGpuAllocation *dst, const RECT *rects, UIN
     {
         return FALSE;
     }
-    CopyBltRows(s, sw, sh, d, dw, dh, rects, count, dx, dy);
+    CopyBltRows(s, sw, sh, (SIZE_T)sw * 4, d, dw, dh, rects, count, dx, dy);
     return TRUE;
 }
 
@@ -1051,7 +1206,8 @@ BOOLEAN VioGpuAllocation::CpuBltFrom(const VioGpuBltShadow *shadow, const RECT *
     {
         return FALSE;
     }
-    CopyBltRows(shadow->Pixels, shadow->Width, shadow->Height, dest, (LONG)m_3dOptions.width,
+    CopyBltRows(shadow->Pixels, shadow->Width, shadow->Height, (SIZE_T)shadow->Width * 4,
+                dest, (LONG)m_3dOptions.width,
                 (LONG)m_3dOptions.height, rects, count, dx, dy);
     return TRUE;
 }
@@ -1120,7 +1276,9 @@ BOOLEAN VioGpuAllocation::UnmapBlobLocked(UINT ctx_id, void (*complete_cb)(void 
     // adopting the same res_id) or a duplicate Close path — returns
     // INVALID_RESOURCE_ID. Gating on the local Mapped flag matches the host
     // semantics and makes Close idempotent across cross-context sharers.
-    if (!m_Blob.Mapped) return FALSE;
+    // BAR present aliases retain the source allocation after the exporting
+    // device closes its handle. Keep its mapping until the final reference.
+    if (m_BarBltWidth || !m_Blob.Mapped) return FALSE;
     if (m_Id == 0)
     {
         // Phantom allocations (shared-registry backing) never created a
@@ -1483,6 +1641,19 @@ NTSTATUS VioGpuAllocation::DxgkCreateAllocation(VioGpuAdapter *adapter, DXGKARG_
         }
     }
 
+    if (aliasSource && ReadAcquire(&aliasSource->m_BarBltWidth))
+    {
+        const auto &shared = resourceExchange->OptionsShared;
+        if (!adoptedShare || shared.primary || shared.format != 87 ||
+            !shared.width || !shared.height || shared.width > (ULONG)aliasSource->m_BarBltWidth ||
+            shared.height > aliasSource->m_BarBltHeight ||
+            resourceExchange->Size != aliasSource->GetSize())
+        {
+            aliasSource->Release();
+            return STATUS_INVALID_PARAMETER;
+        }
+    }
+
     switch (resourceExchange->Type) {
         case VIOGPU_RESOURCE_TYPE_3D:
             allocation = new (NonPagedPoolNx) VioGpuAllocation(adapter, &resourceExchange->Options3D, resourceExchange->Size);
@@ -1780,6 +1951,17 @@ NTSTATUS VioGpuAllocation::DescribeAllocation(DXGKARG_DESCRIBEALLOCATION *pDescr
         // Same rate as every other allocation: a primary described at a
         // different rate than the committed mode makes the compositor
         // treat the device as stale.
+        pDescribeAllocation->RefreshRate = m_adapter->vidpn.GetActiveRefreshRate();
+        return STATUS_SUCCESS;
+    }
+
+    if (m_BarBltWidth) {
+        pDescribeAllocation->Width = m_BarBltWidth;
+        pDescribeAllocation->Height = m_BarBltHeight;
+        pDescribeAllocation->Format = D3DDDIFMT_A8R8G8B8;
+        pDescribeAllocation->PrivateDriverFormatAttribute = 0;
+        pDescribeAllocation->MultisampleMethod.NumQualityLevels = 0;
+        pDescribeAllocation->MultisampleMethod.NumSamples = 1;
         pDescribeAllocation->RefreshRate = m_adapter->vidpn.GetActiveRefreshRate();
         return STATUS_SUCCESS;
     }
@@ -2149,6 +2331,9 @@ NTSTATUS VioGpuAllocation::EscapeReleaseWindow(VioGpuDevice *pDevice)
         // trail a racing destroy.
         return STATUS_SUCCESS;
     }
+
+    if (m_BarBltWidth)
+        return STATUS_DEVICE_BUSY;
 
     // The window backs every process's mapping of this blob, so it can only
     // come down while the caller is the sole live mapper -- tearing it out

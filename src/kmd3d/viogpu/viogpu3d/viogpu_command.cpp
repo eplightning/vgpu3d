@@ -74,6 +74,11 @@ VioGpuCommand::~VioGpuCommand()
     }
 
     VioGpuBltShadow::Free(m_BltShadow);
+    if (m_BarBltSource)
+    {
+        m_BarBltSource->CompleteBarBltLease();
+        m_BarBltSource->Release();
+    }
     m_pCommander->Unstamp(this);
 }
 
@@ -703,7 +708,7 @@ void VioGpuCommand::Run()
                         break;
                     }
                     auto *timing = m_BltTiming.BuildQpc ? &m_BltTiming : NULL;
-                    m_pAdapter->CopyBlt(src, dst, m_BltShadow, body, timing);
+                    m_pAdapter->CopyBlt(src, dst, m_BltShadow, body, timing, m_BarBltSource == src);
                     break;
                 }
 

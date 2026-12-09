@@ -194,6 +194,17 @@ class VioGpuAllocation final : public HandleBase<"VIOGALLO"_M, VioGpuAllocation>
     NTSTATUS PublishBltShadow(const VIOGPU_BLT_SHADOW_REQ &request);
     VioGpuBltShadow *TakeBltShadow();
     BOOLEAN AcceptsCpuBlt() const;
+    NTSTATUS RegisterBarBltSource(const VIOGPU_BLT_BAR_SOURCE_REQ &request);
+    BOOLEAN IsBarBltSource()
+    {
+        return ReadAcquire(&m_BarBltWidth) != 0 ||
+               (m_AliasSource && ReadAcquire(&m_AliasSource->m_BarBltWidth) != 0);
+    }
+    NTSTATUS SetBarBltLease(HANDLE event, ULONGLONG serial, UINT width, UINT height);
+    BOOLEAN ClaimBarBltLease();
+    void CompleteBarBltLease();
+    BOOLEAN CpuBltBarTo(VioGpuAllocation *dst, const RECT *rects, UINT count, INT dx, INT dy,
+                        UINT width = 0, UINT height = 0);
     BOOLEAN IsStandardStaging() const { return m_StandardAllocationType == D3DKMDT_STANDARDALLOCATION_STAGINGSURFACE; }
     ULONG StandardType() const { return m_StandardAllocationType; }
     ULONG GdiSurfaceType() const { return m_GdiSurfaceType; }
@@ -364,6 +375,17 @@ class VioGpuAllocation final : public HandleBase<"VIOGALLO"_M, VioGpuAllocation>
     void EndBltBackingLocked();
     size_t m_GpummuFilled = 0;
 
+    enum class BarBltLeaseState { Unmanaged, Idle, Armed, Claimed };
+    BarBltLeaseState m_BarBltLeaseState = BarBltLeaseState::Unmanaged;
+    PKEVENT m_BarBltCompletion = NULL;
+    ULONGLONG m_BarBltSerial = 0;
+    ULONG m_BarBltOffset = 0;
+    UINT m_BarLeaseWidth = 0;
+    UINT m_BarLeaseHeight = 0;
+    ULONG m_BarBltPitch = 0;
+    ULONG m_BarBltHeight = 0;
+    LONG m_BarBltWidth = 0;
+    LONG m_BarBltEpoch = 0;
     LONG m_BltShadowNeeded = 0;
     VioGpuBltShadow *m_BltShadow = NULL;
 

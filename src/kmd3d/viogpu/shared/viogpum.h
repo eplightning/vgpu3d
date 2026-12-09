@@ -196,6 +196,9 @@ typedef struct _VIOGPU_ADAPTERINFO
 // Id == 0 begins a compositor frame and returns its ID; a nonzero ID retires it.
 #define VIOGPU_DWM_FRAME             0x503
 #define VIOGPU_BLT_SHADOW            0x504
+#define VIOGPU_BLT_BAR_SOURCE        0x505
+#define VIOGPU_BLT_BAR_LEASE         0x506
+#define VIOGPU_BLT_BAR_ABANDON_TEST  0x507
 
 #pragma pack(1)
 typedef struct _VIOGPU_DISP_MODE
@@ -634,6 +637,30 @@ typedef struct _VIOGPU_BLT_SHADOW_REQ
 } VIOGPU_BLT_SHADOW_REQ;
 #pragma pack()
 
+#pragma pack(1)
+typedef struct _VIOGPU_BLT_BAR_SOURCE_REQ
+{
+    ULONGLONG LookupCookie;
+    ULONG Allocation;
+    ULONG Offset;
+    ULONG Pitch;
+    ULONG Width;
+    ULONG Height;
+} VIOGPU_BLT_BAR_SOURCE_REQ;
+#pragma pack()
+
+#pragma pack(1)
+typedef struct _VIOGPU_BLT_BAR_LEASE_REQ
+{
+    ULONGLONG LookupCookie;
+    VIOGPU_UM_HANDLE CompletionEvent; // zero cancels an unclaimed lease
+    ULONGLONG Serial;
+    D3DKMT_HANDLE Allocation;
+    UINT Width;
+    UINT Height;
+} VIOGPU_BLT_BAR_LEASE_REQ;
+#pragma pack()
+
 typedef struct _VIOGPU_ESCAPE
 {
     USHORT Type;
@@ -678,6 +705,8 @@ typedef struct _VIOGPU_ESCAPE
 
         VIOGPU_BLT_ASYNC_REQ BltAsync;
         VIOGPU_BLT_SHADOW_REQ BltShadow;
+        VIOGPU_BLT_BAR_SOURCE_REQ BltBarSource;
+        VIOGPU_BLT_BAR_LEASE_REQ BltBarLease;
     } DUMMYUNIONNAME;
 } VIOGPU_ESCAPE, *PVIOGPU_ESCAPE;
 #pragma pack()
@@ -778,7 +807,7 @@ typedef struct _VIOGPU_RESOURCE_SHARED_TEXTURE_OPTIONS
     ULONG misc_flags;
     ULONG texture_layout;   // D3D11_TEXTURE_LAYOUT
     ULONG plane_count;
-    ULONGLONG modifier;     // DRM format modifier of the export
+    ULONGLONG modifier;     // DRM modifier, or a KMT handle for adopted resources
     ULONGLONG allocation_size;
     struct {
         ULONGLONG offset;

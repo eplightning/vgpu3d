@@ -170,6 +170,7 @@ class VioGpuCommand final : public HandleBase<"VIOGCOMM"_M, VioGpuCommand>
     VioGpuDevice *m_pDevice;
 
     VioGpuBltShadow *m_BltShadow = NULL;
+    VioGpuAllocation *m_BarBltSource = NULL;
     VIOGPU_SYNC_BLT_SAMPLE_REQ m_BltTiming = {};
     VIOGPU_CDD_ROUTE_REQ m_CddPresent = {};
     VioGpuAllocation **m_allocations;

@@ -312,7 +312,7 @@ class VioGpuAdapter final : public HandleBase<"VIOGADAP"_M, VioGpuAdapter>, IVio
     NTSTATUS StopDeviceAndReleasePostDisplayOwnership(_In_ D3DDDI_VIDEO_PRESENT_TARGET_ID TargetId,
                                                       _Out_ DXGK_DISPLAY_INFORMATION *pDisplayInfo);
     void CopyBlt(VioGpuAllocation *src, VioGpuAllocation *dst, const VioGpuBltShadow *shadow,
-                 const VIOGPU_BLT_CPU_COPY_CMD &body, VIOGPU_SYNC_BLT_SAMPLE_REQ *timing);
+                 const VIOGPU_BLT_CPU_COPY_CMD &body, VIOGPU_SYNC_BLT_SAMPLE_REQ *timing, BOOLEAN barSource);
     void RecordBltTiming(const VIOGPU_SYNC_BLT_SAMPLE_REQ &timing);
     bool CddProbeEnabled() const { return m_CddProbeEnabled != FALSE; }
     void RecordCddRoute(VIOGPU_CDD_ROUTE_REQ &route);

@@ -1715,6 +1715,40 @@ NTSTATUS VioGpuAdapter::Escape(_In_ CONST DXGKARG_ESCAPE *pEscape)
                 KeReleaseSpinLock(&m_PendingCreateLock, irql);
                 break;
             }
+        case VIOGPU_BLT_BAR_LEASE:
+            {
+                const auto &request = pVioGpuEscape->BltBarLease;
+                if (pVioGpuEscape->DataLength < FIELD_OFFSET(VIOGPU_BLT_BAR_LEASE_REQ, Width) ||
+                    !pEscape->hDevice || !request.LookupCookie)
+                    return STATUS_INVALID_PARAMETER;
+
+                auto *allocation = EscapeAllocationRef(request.LookupCookie, request.Allocation);
+                if (!allocation)
+                    return STATUS_INVALID_PARAMETER;
+
+                const BOOLEAN hasBounds = pVioGpuEscape->DataLength >= sizeof(request);
+                status = allocation->IsOpenOn(VioGpuDevice::FromHandle(pEscape->hDevice))
+                    ? allocation->SetBarBltLease(VioGpuUmHandleValue(request.CompletionEvent), request.Serial,
+                                                hasBounds ? request.Width : 0, hasBounds ? request.Height : 0)
+                    : STATUS_ACCESS_DENIED;
+                allocation->Release();
+                break;
+            }
+        case VIOGPU_BLT_BAR_SOURCE:
+            {
+                const auto &request = pVioGpuEscape->BltBarSource;
+                if (pVioGpuEscape->DataLength < sizeof(request) || !pEscape->hDevice || !request.LookupCookie)
+                    return STATUS_INVALID_PARAMETER;
+
+                VioGpuAllocation *allocation = EscapeAllocationRef(request.LookupCookie, request.Allocation);
+                if (!allocation)
+                    return STATUS_INVALID_PARAMETER;
+
+                status = allocation->IsOpenOn(VioGpuDevice::FromHandle(pEscape->hDevice))
+                    ? allocation->RegisterBarBltSource(request) : STATUS_ACCESS_DENIED;
+                allocation->Release();
+                break;
+            }
         case VIOGPU_BLT_SHADOW:
             {
                 VIOGPU_BLT_SHADOW_REQ &request = pVioGpuEscape->BltShadow;
@@ -4332,7 +4366,7 @@ NTSTATUS VioGpuAdapter::SetPointerPosition(_In_ CONST DXGKARG_SETPOINTERPOSITION
 // ---------------------------------------------------------------------------
 
 void VioGpuAdapter::CopyBlt(VioGpuAllocation *src, VioGpuAllocation *dst, const VioGpuBltShadow *shadow,
-                            const VIOGPU_BLT_CPU_COPY_CMD &body, VIOGPU_SYNC_BLT_SAMPLE_REQ *timing)
+                            const VIOGPU_BLT_CPU_COPY_CMD &body, VIOGPU_SYNC_BLT_SAMPLE_REQ *timing, BOOLEAN barSource)
 {
     PAGED_CODE();
 
@@ -4345,8 +4379,11 @@ void VioGpuAdapter::CopyBlt(VioGpuAllocation *src, VioGpuAllocation *dst, const 
         timing->CopyStartQpc = KeQueryPerformanceCounter(NULL).QuadPart;
     }
 
-    if (!(shadow ? dst->CpuBltFrom(shadow, body.rects, body.count, body.dx, body.dy)
-                 : src->CpuBltTo(dst, body.rects, body.count, body.dx, body.dy)))
+    const BOOLEAN copied = barSource
+        ? src->CpuBltBarTo(dst, body.rects, body.count, body.dx, body.dy)
+        : shadow ? dst->CpuBltFrom(shadow, body.rects, body.count, body.dx, body.dy)
+                 : src->CpuBltTo(dst, body.rects, body.count, body.dx, body.dy);
+    if (!copied)
         DbgPrint(TRACE_LEVEL_ERROR, ("%s inline blt copy failed\n", __FUNCTION__));
 
     if (timing && m_SyncQpcFrequency)

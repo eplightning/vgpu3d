@@ -1,0 +1,24 @@
+diff --git a/subprojects/dxil-spirv/opcodes/dxil/dxil_arithmetic.cpp b/subprojects/dxil-spirv/opcodes/dxil/dxil_arithmetic.cpp
+--- a/subprojects/dxil-spirv/opcodes/dxil/dxil_arithmetic.cpp
++++ b/subprojects/dxil-spirv/opcodes/dxil/dxil_arithmetic.cpp
+@@ -572,7 +572,7 @@
+ 	spv::Id id0 = impl.get_id_for_value(instruction->getOperand(1));
+ 	spv::Id id1 = impl.get_id_for_value(instruction->getOperand(2));
+ 
+-	spv::Id type_id = impl.get_type_id(instruction->getType());
++	spv::Id type_id = builder.makeUintType(32);
+ 	spv::Id quot_id = impl.spirv_module.get_helper_call_id(HelperCall::UDiv, type_id);
+ 	spv::Id rem_id = impl.spirv_module.get_helper_call_id(HelperCall::UMod, type_id);
+ 
+diff --git a/libs/vkd3d-shader/vkd3d_shader_main.c b/libs/vkd3d-shader/vkd3d_shader_main.c
+--- a/libs/vkd3d-shader/vkd3d_shader_main.c
++++ b/libs/vkd3d-shader/vkd3d_shader_main.c
+@@ -545,7 +545,7 @@
+     if (aux_quirks)
+         *aux_quirks = quirks;
+ 
+-    return quirk_hash ^ 1;
++    return quirk_hash ^ 2;
+ }
+ 
+ struct vkd3d_shader_stage_io_entry *vkd3d_shader_stage_io_map_append(struct vkd3d_shader_stage_io_map *map,

@@ -17,6 +17,7 @@
 #include "triton12.h"
 #include "triton_log.h"
 #include "vgpu_blt.h"
+#include "vgpu_blt_pixels.h"
 #include "vgpu_fence_relay.h"
 
 typedef struct vgpu_vk_interop vgpu_vk_interop;
@@ -239,6 +240,35 @@ vgpuCancelDrainEvent(PTRITON12_QUEUE q, HANDLE event)
 {
    vgpu_cancel_fence_event cancel = vgpuDrainFenceCancelExport();
    return cancel && SUCCEEDED(cancel(q->pDrainFence, event));
+}
+
+HRESULT
+vgpuWaitCompanionFence(ID3D12Device *device, ID3D12Fence *fence)
+{
+   vgpu_cancel_fence_event cancel = vgpuDrainFenceCancelExport();
+   if (!cancel)
+      return E_NOINTERFACE;
+
+   HANDLE event = CreateEventW(NULL, FALSE, FALSE, NULL);
+   if (!event)
+      return HRESULT_FROM_WIN32(GetLastError());
+
+   HRESULT hr = ID3D12Fence_SetEventOnCompletion(fence, 1, event);
+   if (FAILED(hr)) {
+      CloseHandle(event);
+      return hr;
+   }
+
+   const DWORD wait = WaitForSingleObject(event, 2000);
+   const DWORD error = wait == WAIT_FAILED ? GetLastError() : ERROR_TIMEOUT;
+   // The event is a borrowed handle in vkd3d until notification or cancellation.
+   if (wait == WAIT_OBJECT_0 || SUCCEEDED(cancel(fence, event)))
+      CloseHandle(event);
+
+   hr = ID3D12Device_GetDeviceRemovedReason(device);
+   if (FAILED(hr))
+      return hr;
+   return ID3D12Fence_GetCompletedValue(fence) == 1 ? S_OK : HRESULT_FROM_WIN32(error);
 }
 
 static BOOL
@@ -580,6 +610,16 @@ npt_D3D12SerializeVersionedRootSignature(const D3D12_VERSIONED_ROOT_SIGNATURE_DE
    return pfn(pRootSignature, ppBlob, ppErrorBlob);
 }
 
+struct vgpu_bar_readback {
+   ID3D12Resource *buffer;
+   D3DKMT_HANDLE allocation;
+   HANDLE retired;
+   ULONGLONG serial;
+   VIOGPU_CREATE_ALLOCATION_ALIAS alias;
+   D3D12_PLACED_SUBRESOURCE_FOOTPRINT layout;
+   BOOL inUse;
+};
+
 struct vgpu_blt_frame {
    struct vgpu_blt_frame *next;
    struct vgpu_blt_frame *failedNext;
@@ -588,12 +628,14 @@ struct vgpu_blt_frame {
    D3DKMT_HANDLE allocation;
    D3DKMT_HANDLE shadowFor;
    ID3D12Resource *readback;
+   struct vgpu_bar_readback *pooled;
    D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprints[2];
    UINT64 capacity;
    SIZE_T readSize;
    UINT rowBytes;
-   BOOL nv12;
+   DXGI_FORMAT srcFormat;
    BOOL published;
+   BOOL bar;
 };
 
 static ID3D12Resource *
@@ -621,7 +663,7 @@ static void
 vgpu_retire_readback(PTRITON12_DEVICE dev, struct vgpu_blt_frame *frame)
 {
    ID3D12Resource *release = frame->readback;
-   if (release && frame->published && !frame->heldAfterFailure && frame->capacity <= 32ull * 1024 * 1024) {
+   if (release && !frame->bar && frame->published && !frame->heldAfterFailure && frame->capacity <= 32ull * 1024 * 1024) {
       UINT i;
       EnterCriticalSection(&dev->QueueLock);
       for (i = 0; i < ARRAYSIZE(dev->idleReadbacks); ++i)
@@ -638,9 +680,26 @@ vgpu_retire_readback(PTRITON12_DEVICE dev, struct vgpu_blt_frame *frame)
       ID3D12Resource_Release(release);
 }
 
+static void
+vgpu_destroy_bar_readback(PTRITON12_DEVICE dev, struct vgpu_bar_readback *slot)
+{
+   if (!slot)
+      return;
+   if (slot->allocation && vgpuPresentTraceEnabled())
+      vgpuPresentTrace(L"Blt12 pool destroy allocation=0x%x serial=%llu", slot->allocation, slot->serial);
+   triton12DeallocateKM(dev, &slot->allocation);
+   if (slot->buffer)
+      ID3D12Resource_Release(slot->buffer);
+   if (slot->retired)
+      CloseHandle(slot->retired);
+   HeapFree(GetProcessHeap(), 0, slot);
+}
+
 void
 vgpuDestroyReadbacks(PTRITON12_DEVICE dev)
 {
+   for (UINT i = 0; i < ARRAYSIZE(dev->barReadbacks); ++i)
+      vgpu_destroy_bar_readback(dev, dev->barReadbacks[i]);
    for (UINT i = 0; i < ARRAYSIZE(dev->idleReadbacks); ++i)
       if (dev->idleReadbacks[i].buffer)
          ID3D12Resource_Release(dev->idleReadbacks[i].buffer);
@@ -654,8 +713,32 @@ vgpuReleaseBlt(PTRITON12_DEVICE dev, struct vgpu_blt_frame *frame)
 {
    while (frame && !InterlockedDecrement(&frame->refs)) {
       struct vgpu_blt_frame *next = frame->next;
+      if (frame->pooled) {
+         // A failed or unsubmitted frame may still have GPU references or an armed lease.
+         if (frame->published && !frame->heldAfterFailure) {
+            EnterCriticalSection(&dev->QueueLock);
+            frame->pooled->inUse = FALSE;
+            LeaveCriticalSection(&dev->QueueLock);
+         }
+         HeapFree(GetProcessHeap(), 0, frame);
+         frame = next;
+         continue;
+      }
+      const BOOL trace = frame->allocation && vgpuPresentTraceEnabled();
+      const D3DKMT_HANDLE allocation = frame->allocation;
+      LARGE_INTEGER start, released, end;
+      if (trace)
+         QueryPerformanceCounter(&start);
       vgpu_retire_readback(dev, frame);
+      if (trace)
+         QueryPerformanceCounter(&released);
       triton12DeallocateKM(dev, &frame->allocation);
+      if (trace) {
+         QueryPerformanceCounter(&end);
+         vgpuPresentTrace(L"Blt12 retire bar=%u allocation=0x%x bytes=%llu release=%lld deallocate=%lld",
+                          frame->bar, allocation, (unsigned long long)frame->readSize,
+                          released.QuadPart - start.QuadPart, end.QuadPart - released.QuadPart);
+      }
       HeapFree(GetProcessHeap(), 0, frame);
       frame = next;
    }
@@ -739,6 +822,193 @@ vgpu_allocate_blt_source(PTRITON12_DEVICE dev, UINT width, UINT height,
    return SUCCEEDED(hr) && !map.VirtualAddress ? E_FAIL : hr;
 }
 
+static D3DKMT_HANDLE
+vgpu_allocate_d3d12_bar_alias(PTRITON12_DEVICE dev, const VIOGPU_CREATE_ALLOCATION_ALIAS *alias)
+{
+   D3D12DDI_ALLOCATION_INFO_0022 info = {
+      .pPrivateDriverData = alias, .PrivateDriverDataSize = sizeof(*alias),
+   };
+   D3D12DDICB_ALLOCATE_0022 alloc = {.NumAllocations = 1, .pAllocationInfo = &info};
+   const HRESULT hr = dev->pUMCallbacks->pfnAllocateCb(dev->hRTDevice, &alloc);
+   if (SUCCEEDED(hr) && info.hAllocation && SUCCEEDED(tritonKmRequestResidency(&dev->Km, info.hAllocation)))
+      return info.hAllocation;
+   triton12DeallocateKM(dev, &info.hAllocation);
+   return 0;
+}
+
+static BOOL
+vgpu_allocate_bar_blt(PTRITON12_DEVICE dev, struct vgpu_blt_frame *frame, UINT width, UINT height,
+                      VIOGPU_CREATE_ALLOCATION_ALIAS *createdAlias)
+{
+#ifdef _WIN64
+   HMODULE core = GetModuleHandleW(L"vkd3d_d3d12core.dll");
+#else
+   HMODULE core = GetModuleHandleW(L"vkd3d32_d3d12core.dll");
+#endif
+   HRESULT (WINAPI *create)(ID3D12Device *, UINT64, ID3D12Resource **) =
+      core ? (void *)GetProcAddress(core, "vkd3d_vgpu_create_blt_readback") : NULL;
+   HANDLE (WINAPI *get_share)(ID3D12Resource *) =
+      core ? (void *)GetProcAddress(core, "vkd3d_vgpu_resource_kmt") : NULL;
+   if (!create || !get_share)
+      return FALSE;
+
+   const BOOL trace = vgpuPresentTraceEnabled();
+   LARGE_INTEGER start, created, exported, registered, end;
+   if (trace)
+      QueryPerformanceCounter(&start);
+   HRESULT hr = create(dev->pDev, frame->readSize, &frame->readback);
+   if (FAILED(hr))
+      return FALSE;
+
+   const D3D12_PLACED_SUBRESOURCE_FOOTPRINT *fp = &frame->footprints[0];
+   VIOGPU_CREATE_ALLOCATION_ALIAS alias;
+   if (trace)
+      QueryPerformanceCounter(&created);
+   HANDLE share = get_share(frame->readback);
+   if (trace)
+      QueryPerformanceCounter(&exported);
+   if (fp->Offset <= UINT_MAX &&
+       vgpuPrepareBarBltAlias(share, width, height, fp->Footprint.RowPitch, (UINT)fp->Offset, &alias)) {
+      if (trace)
+         QueryPerformanceCounter(&registered);
+      frame->allocation = vgpu_allocate_d3d12_bar_alias(dev, &alias);
+      if (frame->allocation) {
+         frame->bar = TRUE;
+         *createdAlias = alias;
+         if (trace) {
+            QueryPerformanceCounter(&end);
+            vgpuPresentTrace(L"Blt12 setup allocation=0x%x size=%ux%u create_export=%lld handle=%lld register=%lld alias=%lld",
+                             frame->allocation, width, height, created.QuadPart - start.QuadPart,
+                             exported.QuadPart - created.QuadPart, registered.QuadPart - exported.QuadPart,
+                             end.QuadPart - registered.QuadPart);
+         }
+         return TRUE;
+      }
+   }
+
+   ID3D12Resource_Release(frame->readback);
+   frame->readback = NULL;
+   return FALSE;
+}
+
+static BOOL
+vgpu_bar_readback_matches(const struct vgpu_bar_readback *slot, const struct vgpu_blt_frame *frame)
+{
+   const D3D12_PLACED_SUBRESOURCE_FOOTPRINT *a = &slot->layout, *b = &frame->footprints[0];
+   return a->Offset == b->Offset && a->Footprint.Width >= b->Footprint.Width &&
+          a->Footprint.Height >= b->Footprint.Height && a->Footprint.Depth == b->Footprint.Depth &&
+          a->Footprint.RowPitch >= b->Footprint.RowPitch && a->Footprint.Format == b->Footprint.Format;
+}
+
+static BOOL
+vgpu_acquire_bar_readback(PTRITON12_DEVICE dev, struct vgpu_blt_frame *frame, UINT width, UINT height)
+{
+   struct vgpu_bar_readback *slot = NULL, *evicted = NULL;
+   UINT index = ARRAYSIZE(dev->barReadbacks);
+   BOOL fresh = FALSE;
+   BOOL largerBusy = FALSE;
+
+   EnterCriticalSection(&dev->QueueLock);
+   for (UINT i = 0; i < ARRAYSIZE(dev->barReadbacks); ++i) {
+      struct vgpu_bar_readback *candidate = dev->barReadbacks[i];
+      if (!candidate) {
+         index = i;
+         continue;
+      }
+      const BOOL fits = vgpu_bar_readback_matches(candidate, frame);
+      if (candidate->inUse || WaitForSingleObject(candidate->retired, 0) != WAIT_OBJECT_0) {
+         if (fits && (candidate->layout.Footprint.Width > width || candidate->layout.Footprint.Height > height))
+            largerBusy = TRUE;
+         continue;
+      }
+      if (fits) {
+         slot = candidate;
+         index = i;
+         break;
+      }
+      if (index == ARRAYSIZE(dev->barReadbacks))
+         index = i;
+   }
+   if (!slot && !largerBusy && index < ARRAYSIZE(dev->barReadbacks)) {
+      slot = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*slot));
+      if (slot) {
+         evicted = dev->barReadbacks[index];
+         dev->barReadbacks[index] = slot;
+         fresh = TRUE;
+      }
+   }
+   if (slot)
+      slot->inUse = TRUE;
+   LeaveCriticalSection(&dev->QueueLock);
+
+   if (!slot) {
+      if (vgpuPresentTraceEnabled())
+         vgpuPresentTrace(L"Blt12 pool fallback size=%ux%u reason=no-retired-slot", width, height);
+      return FALSE;
+   }
+
+   vgpu_destroy_bar_readback(dev, evicted);
+   if (fresh) {
+      slot->layout = frame->footprints[0];
+      slot->retired = CreateEventW(NULL, TRUE, TRUE, NULL);
+      if (!slot->retired || !vgpu_allocate_bar_blt(dev, frame, width, height, &slot->alias)) {
+         if (vgpuPresentTraceEnabled())
+            vgpuPresentTrace(L"Blt12 pool fallback size=%ux%u reason=allocation", width, height);
+         EnterCriticalSection(&dev->QueueLock);
+         dev->barReadbacks[index] = NULL;
+         LeaveCriticalSection(&dev->QueueLock);
+         vgpu_destroy_bar_readback(dev, slot);
+         return FALSE;
+      }
+      slot->buffer = frame->readback;
+      slot->allocation = frame->allocation;
+   } else if (slot->alias.Base.Base.OptionsShared.width != width ||
+              slot->alias.Base.Base.OptionsShared.height != height) {
+      VIOGPU_CREATE_ALLOCATION_ALIAS alias = slot->alias;
+      vgpuResizeBarBltAlias(&alias, width, height);
+      D3DKMT_HANDLE replacement = vgpu_allocate_d3d12_bar_alias(dev, &alias);
+      if (!replacement) {
+         EnterCriticalSection(&dev->QueueLock);
+         slot->inUse = FALSE;
+         LeaveCriticalSection(&dev->QueueLock);
+         if (vgpuPresentTraceEnabled())
+            vgpuPresentTrace(L"Blt12 pool fallback size=%ux%u reason=resize-alias", width, height);
+         return FALSE;
+      }
+      triton12DeallocateKM(dev, &slot->allocation);
+      slot->allocation = replacement;
+      slot->alias = alias;
+   }
+
+   VIOGPU_ESCAPE lease = { .Type = VIOGPU_BLT_BAR_LEASE, .DataLength = sizeof(lease.BltBarLease) };
+   lease.BltBarLease.Allocation = slot->allocation;
+   lease.BltBarLease.LookupCookie = slot->alias.Base.LookupCookie;
+   lease.BltBarLease.Serial = ++slot->serial;
+   lease.BltBarLease.CompletionEvent = VioGpuUmHandle(slot->retired);
+   lease.BltBarLease.Width = width;
+   lease.BltBarLease.Height = height;
+   const HRESULT hr = tritonKmEscape(&dev->Km, &lease);
+   if (FAILED(hr)) {
+      frame->bar = FALSE;
+      frame->readback = NULL;
+      frame->allocation = 0;
+      if (vgpuPresentTraceEnabled())
+         vgpuPresentTrace(L"Blt12 pool fallback size=%ux%u reason=lease hr=0x%08lx", width, height, (unsigned long)hr);
+      return FALSE;
+   }
+
+   frame->readback = slot->buffer;
+   frame->allocation = slot->allocation;
+   frame->bar = TRUE;
+   frame->pooled = slot;
+   frame->footprints[0].Footprint.RowPitch = slot->layout.Footprint.RowPitch;
+   if (vgpuPresentTraceEnabled())
+      vgpuPresentTrace(L"Blt12 pool frame allocation=0x%x size=%ux%u capacity=%ux%u serial=%llu reused=%u",
+                       slot->allocation, width, height, slot->layout.Footprint.Width,
+                       slot->layout.Footprint.Height, slot->serial, !fresh);
+   return TRUE;
+}
+
 BOOL
 vgpuNeedsBltShadow(PTRITON12_DEVICE dev, D3DKMT_HANDLE allocation)
 {
@@ -747,8 +1017,8 @@ vgpuNeedsBltShadow(PTRITON12_DEVICE dev, D3DKMT_HANDLE allocation)
    return SUCCEEDED(tritonKmEscape(&dev->Km, &esc)) && esc.BltShadow.Needed;
 }
 
-HRESULT
-vgpuRecordBlt(PTRITON12_LIST list, PTRITON12_RESOURCE src, ULONGLONG cookie, D3DKMT_HANDLE *handle)
+static HRESULT
+vgpu_record_blt(PTRITON12_LIST list, PTRITON12_RESOURCE src, ULONGLONG cookie, D3DKMT_HANDLE *handle, BOOL tryBar)
 {
    PTRITON12_DEVICE dev = list->pDev;
    if (handle && (!dev->pUMCallbacks->pfnAllocateCb || !dev->pUMCallbacks->pfnDeallocateCb ||
@@ -767,7 +1037,7 @@ vgpuRecordBlt(PTRITON12_LIST list, PTRITON12_RESOURCE src, ULONGLONG cookie, D3D
    if (!frame)
       return E_OUTOFMEMORY;
    frame->refs = 1;
-   frame->nv12 = nv12;
+   frame->srcFormat = tex.Format;
    frame->shadowFor = handle ? 0 : src->hKMAllocation;
    frame->rowBytes = (UINT)tex.Width * 4;
    const UINT planes = nv12 ? 2 : 1;
@@ -797,7 +1067,10 @@ vgpuRecordBlt(PTRITON12_LIST list, PTRITON12_RESOURCE src, ULONGLONG cookie, D3D
    buf.Width = size;
    buf.Height = buf.DepthOrArraySize = buf.MipLevels = buf.SampleDesc.Count = 1;
    buf.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-   frame->readback = vgpu_take_readback(dev, size, &frame->capacity);
+   if (tryBar)
+      vgpu_acquire_bar_readback(dev, frame, (UINT)tex.Width, tex.Height);
+   if (!frame->bar)
+      frame->readback = vgpu_take_readback(dev, size, &frame->capacity);
    if (!frame->readback) {
       hr = ID3D12Device_CreateCommittedResource(dev->pDev, &heap, D3D12_HEAP_FLAG_NONE, &buf,
                                                 D3D12_RESOURCE_STATE_COPY_DEST, NULL, &IID_ID3D12Resource,
@@ -806,7 +1079,7 @@ vgpuRecordBlt(PTRITON12_LIST list, PTRITON12_RESOURCE src, ULONGLONG cookie, D3D
          goto fail;
       frame->capacity = size;
    }
-   if (handle) {
+   if (handle && !frame->bar) {
       hr = vgpu_allocate_blt_source(dev, (UINT)tex.Width, tex.Height, cookie, &frame->allocation);
       if (FAILED(hr))
          goto fail;
@@ -830,8 +1103,8 @@ vgpuRecordBlt(PTRITON12_LIST list, PTRITON12_RESOURCE src, ULONGLONG cookie, D3D
    LeaveCriticalSection(&dev->QueueLock);
 
    /* The runtime submits the kernel present after the DDI returns. Keep its
-    * handle alive across list reset. Each present gets immutable storage;
-    * VidMm retires prior allocations behind outstanding kernel packets. */
+    * handle alive across list reset. A pooled buffer also needs its kernel
+    * lease to retire before a later present can write to it. */
    if (handle) {
       struct vgpu_blt_frame *previous = InterlockedExchangePointer((void *volatile *)&src->lastBlt, frame);
       *handle = frame->allocation;
@@ -841,6 +1114,18 @@ vgpuRecordBlt(PTRITON12_LIST list, PTRITON12_RESOURCE src, ULONGLONG cookie, D3D
 fail:
    vgpuReleaseBlt(dev, frame);
    return hr;
+}
+
+HRESULT
+vgpuRecordBlt(PTRITON12_LIST list, PTRITON12_RESOURCE src, ULONGLONG cookie, D3DKMT_HANDLE *handle)
+{
+   return vgpu_record_blt(list, src, cookie, handle, FALSE);
+}
+
+HRESULT
+vgpuRecordLegacyBlt(PTRITON12_LIST list, PTRITON12_RESOURCE src, ULONGLONG cookie, D3DKMT_HANDLE *handle)
+{
+   return vgpu_record_blt(list, src, cookie, handle, TRUE);
 }
 
 static BYTE
@@ -886,6 +1171,13 @@ vgpuFinishBlts(PTRITON12_DEVICE dev, struct vgpu_blt_frame *frames)
    for (struct vgpu_blt_frame *f = frames; f; f = f->next) {
       if (f->published)
          continue;
+      if (f->bar) {
+         if (vgpuPresentTraceEnabled())
+            vgpuPresentTrace(L"BAR readback ready alloc=0x%x bytes=%llu fmt=%u",
+                             f->allocation, (unsigned long long)f->readSize, f->srcFormat);
+         f->published = TRUE;
+         continue;
+      }
       BYTE *mapped = NULL;
       D3D12_RANGE read = {0, f->readSize};
       HRESULT hr = ID3D12Resource_Map(f->readback, 0, &read, (void **)&mapped);
@@ -921,14 +1213,20 @@ vgpuFinishBlts(PTRITON12_DEVICE dev, struct vgpu_blt_frame *frames)
          if (lock.pData && mapped) {
             BYTE *dst = lock.pData;
             const BYTE *src = mapped + fp->Offset;
-            if (f->nv12)
+            if (f->srcFormat == DXGI_FORMAT_NV12) {
                vgpu_convert_nv12(dst, f->rowBytes, fp->Footprint.Height,
                                  src, fp->Footprint.RowPitch, mapped + f->footprints[1].Offset,
                                  f->footprints[1].Footprint.RowPitch);
-            else
-               for (UINT y = 0; y < fp->Footprint.Height; y++)
-                  memcpy(dst + (SIZE_T)y * f->rowBytes, src + (SIZE_T)y * fp->Footprint.RowPitch,
-                         f->rowBytes);
+            } else {
+               for (UINT y = 0; y < fp->Footprint.Height; y++) {
+                  BYTE *dstRow = dst + (SIZE_T)y * f->rowBytes;
+                  const BYTE *srcRow = src + (SIZE_T)y * fp->Footprint.RowPitch;
+                  if (f->srcFormat == DXGI_FORMAT_R10G10B10A2_UNORM)
+                     vgpu_r10g10b10a2_to_bgra8(dstRow, srcRow, f->rowBytes / 4);
+                  else
+                     memcpy(dstRow, srcRow, f->rowBytes);
+               }
+            }
             if (vgpuPresentTraceEnabled()) {
                UINT nonblack = 0, alpha = 0;
                const UINT width = f->rowBytes / 4;
@@ -940,8 +1238,9 @@ vgpuFinishBlts(PTRITON12_DEVICE dev, struct vgpu_blt_frame *frames)
                      nonblack += (pixel[0] | pixel[1] | pixel[2]) != 0;
                      alpha += pixel[3] != 0;
                   }
-               vgpuPresentTrace(L"coherent ready alloc=0x%x %ux%u nv12=%u rgb=%u/25 alpha=%u/25",
-                                f->allocation, width, height, (unsigned)f->nv12, nonblack, alpha);
+               vgpuPresentTrace(L"coherent ready alloc=0x%x %ux%u nv12=%u rgb=%u/25 alpha=%u/25 fmt=%u",
+                                f->allocation, width, height, f->srcFormat == DXGI_FORMAT_NV12,
+                                nonblack, alpha, (unsigned)f->srcFormat);
             }
          } else {
             hr = E_FAIL;
@@ -959,9 +1258,10 @@ vgpuFinishBlts(PTRITON12_DEVICE dev, struct vgpu_blt_frame *frames)
       f->published = TRUE;
       static LONG count;
       static LONG nv12Count;
-      LONG n = InterlockedIncrement(f->nv12 ? &nv12Count : &count);
+      const BOOL nv12 = f->srcFormat == DXGI_FORMAT_NV12;
+      LONG n = InterlockedIncrement(nv12 ? &nv12Count : &count);
       if (n <= 4 || !(n & 255))
-         TR_LOG("12.Blt: %sreadback #%ld %ux%u alloc=0x%x", f->nv12 ? "NV12 " : "", n,
+         TR_LOG("12.Blt: %sreadback #%ld %ux%u alloc=0x%x", nv12 ? "NV12 " : "", n,
                 f->rowBytes / 4, fp->Footprint.Height, f->allocation);
    }
    return S_OK;

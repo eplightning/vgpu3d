@@ -191,6 +191,10 @@ NTSTATUS VioGpuDevice::GenerateBltPresent(DXGKARG_PRESENT *pPresent, VioGpuDevic
     DbgPrint(TRACE_LEVEL_VERBOSE, ("<--> %s srcCoherent=%d dstCoherent=%d src=%d blob=%d %llu dst=%d blob=%d %llu\n", __FUNCTION__, src->IsCoherent(), dst->IsCoherent(),
                                    src->GetId(), src->IsBlob(), src->GetSize(), dst->GetId(), dst->IsBlob(), dst->GetSize()));
 
+    const BOOLEAN barSource = src->IsBarBltSource();
+    if (barSource && (!pPresent->SubRectCnt || !pPresent->pDstSubRects))
+        return STATUS_INVALID_PARAMETER;
+
     UCHAR *dmaBuf = (UCHAR *)pPresent->pDmaBuffer;
 
     // The virgl shadow context is normally created by the UMD's
@@ -241,8 +245,11 @@ NTSTATUS VioGpuDevice::GenerateBltPresent(DXGKARG_PRESENT *pPresent, VioGpuDevic
     //
     // Copy inside the present packet so its DMA fence follows the CPU write.
     const BOOLEAN cpuDst = dst->IsCoherent() && !dst->IsPrimary() && dst->AcceptsCpuBlt();
-    VioGpuBltShadow *shadow = cpuDst ? src->TakeBltShadow() : NULL;
-    if (cpuDst && (shadow || (src->IsCoherent() && src->CanCpuBltTo(dst))))
+    if (barSource && !cpuDst)
+        return STATUS_NOT_SUPPORTED;
+
+    VioGpuBltShadow *shadow = cpuDst && !barSource ? src->TakeBltShadow() : NULL;
+    if (cpuDst && (barSource || shadow || (src->IsCoherent() && src->CanCpuBltTo(dst))))
     {
         VIOGPU_BLT_CPU_COPY_CMD body;
         RtlZeroMemory(&body, sizeof(body));
@@ -263,6 +270,12 @@ NTSTATUS VioGpuDevice::GenerateBltPresent(DXGKARG_PRESENT *pPresent, VioGpuDevic
         {
             VIOGPU_COMMAND_HDR *cmd_hdr = (VIOGPU_COMMAND_HDR *)dmaBuf;
             cmd->m_BltShadow = shadow;
+            if (barSource) {
+                if (!src->ClaimBarBltLease())
+                    return STATUS_DEVICE_BUSY;
+                src->AddRef();
+                cmd->m_BarBltSource = src;
+            }
             if (g_VioGpuSyncTiming)
                 cmd->m_BltTiming.BuildQpc = KeQueryPerformanceCounter(NULL).QuadPart;
             cmd_hdr->type = VIOGPU_CMD_BLT_CPU_COPY;
@@ -275,6 +288,15 @@ NTSTATUS VioGpuDevice::GenerateBltPresent(DXGKARG_PRESENT *pPresent, VioGpuDevic
             pPresent->pDmaBuffer = dmaBuf;
             return STATUS_SUCCESS;
         }
+        if (barSource)
+        {
+            if (!src->ClaimBarBltLease())
+                return STATUS_DEVICE_BUSY;
+            const BOOLEAN copied = src->CpuBltBarTo(dst, pPresent->pDstSubRects, pPresent->SubRectCnt, dx, dy);
+            src->CompleteBarBltLease();
+            return copied ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
+        }
+
         const BOOLEAN copied = shadow
             ? dst->CpuBltFrom(shadow, pPresent->pDstSubRects, pPresent->SubRectCnt, dx, dy)
             : src->CpuBltTo(dst, pPresent->pDstSubRects, pPresent->SubRectCnt, dx, dy);
@@ -735,10 +757,19 @@ NTSTATUS VioGpuDevice::Present(_Inout_ DXGKARG_PRESENT *pPresent)
                                                pPresent->SubRectCnt));
             }
         }
+        if (src && src->GetAllocation()->IsBarBltSource() && (!pPresent->pDmaBuffer || !dst))
+        {
+            cmd->FreeUnrun();
+            return STATUS_NOT_SUPPORTED;
+        }
         if (pPresent->pDmaBuffer && dst && src)
         {
             char *bodyStart = (char *)pPresent->pDmaBuffer;
-            GenerateBltPresent(pPresent, src, dst, cmd);
+            const NTSTATUS status = GenerateBltPresent(pPresent, src, dst, cmd);
+            if (!NT_SUCCESS(status) && src->GetAllocation()->IsBarBltSource()) {
+                cmd->FreeUnrun();
+                return status;
+            }
             // Built here, never by the UMD: the body may carry BLT_CPU_COPY.
             cmd->SetKmdAuthored();
             // Carry the just-built body to SubmitCommandVirtual by
