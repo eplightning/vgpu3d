@@ -8,6 +8,7 @@
  * fs: 0 window, 1 borderless fullscreen window, 2 exclusive fullscreen (screen captures then show only
  * DWM's desktop; the driver's TearCheck counters see the frames).
  * An optional Hz argument after fs enables fixed-frame pacing.
+ * The next argument selects the color depth, 8 by default or 10 for RGB10A2.
  * Build: build/build_tests.sh.
  * SPDX-License-Identifier: MIT
  */
@@ -36,6 +37,7 @@ typedef HRESULT(WINAPI *PFN_D3DCompile)(LPCVOID, SIZE_T, LPCSTR, const D3D_SHADE
 static HWND g_hwnd;
 static volatile LONG g_stop;
 static LONG g_captures, g_mixed, g_red, g_blue, g_other;
+static LONG g_visible_red, g_visible_blue;
 static const UINT MAX_BUFFERS = 4;
 
 static LRESULT CALLBACK
@@ -79,7 +81,10 @@ capture_thread(void *)
     Sleep(1500);
     int saved = 0;
     while (!g_stop) {
-        BitBlt(mem, 0, 0, w, h, screen, o.x, o.y, SRCCOPY);
+        if (!BitBlt(mem, 0, 0, w, h, screen, o.x, o.y, SRCCOPY)) {
+            Sleep(10);
+            continue;
+        }
         GdiFlush();
         int red = 0, blue = 0, other = 0, n = 0;
         for (int y = h / 40; y < h; y += h / 20)
@@ -94,6 +99,8 @@ capture_thread(void *)
                 n++;
             }
         g_captures++;
+        g_visible_red += red > n / 2;
+        g_visible_blue += blue > n / 2;
         g_other += other > n / 2;
         if (red > n / 33 && blue > n / 33) {
             g_mixed++;
@@ -169,6 +176,10 @@ main(int argc, char **argv)
         buffers = 3;
     int fs = argc > 5 ? atoi(argv[5]) : 0;
     const int target_hz = argc > 6 ? atoi(argv[6]) : 0;
+    const int color_depth = argc > 7 ? atoi(argv[7]) : 8;
+    if (color_depth != 8 && color_depth != 10)
+        return 1;
+    const DXGI_FORMAT format = color_depth == 10 ? DXGI_FORMAT_R10G10B10A2_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM;
     SetProcessDPIAware();
 
     WNDCLASSA wc = {};
@@ -211,7 +222,7 @@ main(int argc, char **argv)
     IDXGIFactory4 *fac;
     CreateDXGIFactory1(IID_PPV_ARGS(&fac));
     DXGI_SWAP_CHAIN_DESC1 sd = {};
-    sd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    sd.Format = format;
     sd.SampleDesc.Count = 1;
     sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
     sd.BufferCount = buffers;
@@ -282,7 +293,7 @@ main(int argc, char **argv)
     pd.RasterizerState.DepthClipEnable = TRUE;
     pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
     pd.NumRenderTargets = 1;
-    pd.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+    pd.RTVFormats[0] = format;
     pd.SampleDesc.Count = 1;
     ID3D12PipelineState *pso;
     if (FAILED(dev->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&pso)))) {
@@ -444,6 +455,7 @@ main(int argc, char **argv)
     if (cap) {
         printf("captures %ld: red %ld, blue %ld, mixed %ld, mostly-other %ld\n", g_captures, g_red, g_blue, g_mixed,
                g_other);
+        printf("Visible colors: red=%ld blue=%ld format=%u\n", g_visible_red, g_visible_blue, (UINT)format);
         printf("[%s] mixed-frame captures: %ld of %ld\n", g_mixed ? "FAIL" : "PASS", g_mixed, g_captures);
         CloseHandle(cap);
     }

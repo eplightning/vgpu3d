@@ -1,7 +1,7 @@
-param([switch]$Producer11Only, [switch]$LateShare)
+param([switch]$Producer11Only, [switch]$LateShare, [switch]$DefaultLateShare)
 
 $ErrorActionPreference = 'Stop'
-$version = if ($LateShare) { '1.0.26335.2500' } elseif ($Producer11Only) { '1.0.26335.2499' } else { '1.0.26335.2496' }
+$version = if ($DefaultLateShare) { '1.0.26335.2505' } elseif ($LateShare) { '1.0.26335.2500' } elseif ($Producer11Only) { '1.0.26335.2499' } else { '1.0.26335.2496' }
 $adapter = Get-CimInstance Win32_VideoController | Where-Object {
     $_.PNPDeviceID -like 'PCI\VEN_1AF4&DEV_1050*' -and $_.DriverVersion -eq $version -and
     $_.ConfigManagerErrorCode -eq 0
@@ -28,7 +28,7 @@ foreach ($arch in 'x64','x86') {
     $root = if ($arch -eq 'x86') { 'SysWOW64' } elseif ([Environment]::Is64BitProcess) { 'System32' } else { 'Sysnative' }
     $ps = Join-Path $env:WINDIR "$root\WindowsPowerShell\v1.0\powershell.exe"
     $script = Join-Path $PSScriptRoot "$arch\Check-D3DImage.ps1"
-    $cases = if ($LateShare) { 'plain-stock','private','shared','d3d11' } elseif ($Producer11Only) { 'd3d11' } elseif ($arch -eq 'x64') { 'plain-stock','plain-shared','software','shared','private' } else { 'shared' }
+    $cases = if ($DefaultLateShare) { 'plain-stock','private','shared','d3d11','shared-off' } elseif ($LateShare) { 'plain-stock','private','shared','d3d11' } elseif ($Producer11Only) { 'd3d11' } elseif ($arch -eq 'x64') { 'plain-stock','plain-shared','software','shared','private' } else { 'shared' }
     foreach ($source in $cases) {
         Remove-Item Env:VGPU_D3D12_SHARE_TEXTURE_PROBE -ErrorAction SilentlyContinue
         Remove-Item Env:VGPU_D3D12_LATE_SHARE -ErrorAction SilentlyContinue
@@ -36,8 +36,14 @@ foreach ($arch in 'x64','x86') {
             $env:VGPU_D3D12_LATE_SHARE = '1'
             $env:VGPU_D3D12_SHARE_CREATE_TRACE = '1'
         }
-        if (!$LateShare -and $source -in 'plain-shared','shared','private') { $env:VGPU_D3D12_SHARE_TEXTURE_PROBE = '1' }
-        $mode = if ($source -like 'plain-*') { 'plain' } else { $source }
+        if ($DefaultLateShare) {
+            $env:VGPU_D3D12_SHARE_CREATE_TRACE = '1'
+            $env:VGPU_WPF_SKIP_NATIVE_TRANSFER = '1'
+            if ($source -eq 'shared-off') { $env:VGPU_D3D12_LATE_SHARE = '0' }
+        } elseif (!$LateShare -and $source -in 'plain-shared','shared','private') {
+            $env:VGPU_D3D12_SHARE_TEXTURE_PROBE = '1'
+        }
+        $mode = if ($source -like 'plain-*') { 'plain' } elseif ($source -eq 'shared-off') { 'shared' } else { $source }
         $stdout = Join-Path $folder "$arch-$source.stdout.txt"
         $stderr = Join-Path $folder "$arch-$source.stderr.txt"
         Report "Starting $arch WPF case $source. Leave the test window visible."
@@ -57,8 +63,10 @@ foreach ($arch in 'x64','x86') {
             $aliased = $err -match 'Triton D3D12 shared open: aliased resource \d+x\d+ fmt=\d+ pitch=\d+'
             if ($Producer11Only) { $passed = $passed -and $aliased }
             $promoted = $err -match 'Triton D3D12 companion open: promoted'
-            if ($LateShare -and $source -ne 'plain-stock') { $passed = $passed -and $promoted }
-            Report "$arch $source WPF pixels=$passed D3D12AliasLogged=$aliased CompanionPromoted=$promoted exit=$($proc.ExitCode)"
+            $pixels = $passed
+            if (($LateShare -or $DefaultLateShare) -and $source -ne 'plain-stock') { $passed = $passed -and $promoted }
+            if ($source -eq 'shared-off') { $passed = !$promoted -and $err -match 'Triton D3D12 shared open: unsupported metadata' }
+            Report "$arch $source WPF pixels=$pixels casePass=$passed D3D12AliasLogged=$aliased CompanionPromoted=$promoted exit=$($proc.ExitCode)"
             Get-Content -LiteralPath $stdout | ForEach-Object { Report $_ }
             Get-Content -LiteralPath $stderr | Select-String 'Triton shared present:|Triton D3D12 (shared|companion) open:' |
                 ForEach-Object { Report $_.Line }

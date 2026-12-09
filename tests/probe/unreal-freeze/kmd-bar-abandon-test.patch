@@ -1,0 +1,75 @@
+--- a/viogpu/viogpu3d/viogpu_allocation.h
++++ b/viogpu/viogpu3d/viogpu_allocation.h
+@@ -200,6 +200,17 @@
+         return ReadAcquire(&m_BarBltWidth) != 0 ||
+                (m_AliasSource && ReadAcquire(&m_AliasSource->m_BarBltWidth) != 0);
+     }
++    bool ArmBarBltAbandonTest()
++    {
++        if (ReadAcquire(&m_BarBltWidth) != 320 || m_BarBltHeight != 240)
++            return false;
++        InterlockedExchange(&m_BarBltAbandonTest, 1);
++        return true;
++    }
++    bool BarBltAbandonTest()
++    {
++        return m_AliasSource && ReadAcquire(&m_AliasSource->m_BarBltAbandonTest);
++    }
+     NTSTATUS SetBarBltLease(HANDLE event, ULONGLONG serial, UINT width, UINT height);
+     BOOLEAN ClaimBarBltLease();
+     void CompleteBarBltLease();
+@@ -374,6 +385,7 @@
+     void EndBltBackingLocked();
+     size_t m_GpummuFilled = 0;
+ 
++    LONG m_BarBltAbandonTest = 0;
+     enum class BarBltLeaseState { Unmanaged, Idle, Armed, Claimed };
+     BarBltLeaseState m_BarBltLeaseState = BarBltLeaseState::Unmanaged;
+     PKEVENT m_BarBltCompletion = NULL;
+--- a/viogpu/viogpu3d/viogpu_adapter.cpp
++++ b/viogpu/viogpu3d/viogpu_adapter.cpp
+@@ -1731,6 +1731,19 @@
+                 allocation->Release();
+                 break;
+             }
++        case VIOGPU_BLT_BAR_ABANDON_TEST:
++            {
++                const auto &request = pVioGpuEscape->BltBarSource;
++                if (pVioGpuEscape->DataLength < sizeof(request) || !pEscape->hDevice || !request.LookupCookie)
++                    return STATUS_INVALID_PARAMETER;
++                auto *allocation = EscapeAllocationRef(request.LookupCookie, request.Allocation);
++                if (!allocation)
++                    return STATUS_INVALID_PARAMETER;
++                status = allocation->IsOpenOn(VioGpuDevice::FromHandle(pEscape->hDevice)) &&
++                         allocation->ArmBarBltAbandonTest() ? STATUS_SUCCESS : STATUS_ACCESS_DENIED;
++                allocation->Release();
++                break;
++            }
+         case VIOGPU_BLT_BAR_SOURCE:
+             {
+                 const auto &request = pVioGpuEscape->BltBarSource;
+--- a/viogpu/viogpu3d/viogpu_device.cpp
++++ b/viogpu/viogpu3d/viogpu_device.cpp
+@@ -790,6 +790,22 @@
+                 cmd->FreeUnrun();
+                 return status;
+             }
++            // Keep the prepared packet on the device's stamp list so process
++            // teardown must free it. The scheduler receives an empty packet.
++            if (cmd->m_BarBltSource && cmd->m_BarBltSource->BarBltAbandonTest() &&
++                pPresent->pDmaBufferPrivateData && pPresent->DmaBufferPrivateDataSize >= sizeof(VIOGPU_DMA_PRIVATE))
++            {
++                auto *header = reinterpret_cast<VIOGPU_COMMAND_HDR *>(bodyStart);
++                header->type = VIOGPU_CMD_NOP;
++                header->size = 0;
++                pPresent->pDmaBuffer = bodyStart + sizeof(*header);
++                auto *priv = static_cast<VIOGPU_DMA_PRIVATE *>(pPresent->pDmaBufferPrivateData);
++                priv->cmdRaw = 0;
++                cmd->MirrorBody(priv, pPresent->DmaBufferPrivateDataSize, bodyStart, sizeof(*header));
++                if (g_VioGpuBltImportTrace)
++                    EtwWriteString(g_VioGpuBltImportTrace, 4, 0, NULL, L"bar-blt packet held for discard");
++                return STATUS_SUCCESS;
++            }
+             // Built here, never by the UMD: the body may carry BLT_CPU_COPY.
+             cmd->SetKmdAuthored();
+             // Carry the just-built body to SubmitCommandVirtual by

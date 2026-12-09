@@ -1,0 +1,60 @@
+--- a/viogpu/viogpu3d/viogpu_adapter.cpp
++++ b/viogpu/viogpu3d/viogpu_adapter.cpp
+@@ -4362,6 +4362,8 @@
+ // CPU copy runs in the present packet before its DMA fence is reported.
+ // ---------------------------------------------------------------------------
+ 
++extern REGHANDLE g_VioGpuBltImportTrace;
++
+ void VioGpuAdapter::CopyBlt(VioGpuAllocation *src, VioGpuAllocation *dst, const VioGpuBltShadow *shadow,
+                             const VIOGPU_BLT_CPU_COPY_CMD &body, VIOGPU_SYNC_BLT_SAMPLE_REQ *timing, BOOLEAN barSource)
+ {
+@@ -4380,6 +4382,8 @@
+         ? src->CpuBltBarTo(dst, body.rects, body.count, body.dx, body.dy)
+         : shadow ? dst->CpuBltFrom(shadow, body.rects, body.count, body.dx, body.dy)
+                  : src->CpuBltTo(dst, body.rects, body.count, body.dx, body.dy);
++    if (barSource && g_VioGpuBltImportTrace)
++        EtwWriteString(g_VioGpuBltImportTrace, 4, 0, NULL, copied ? L"bar-blt packet copied" : L"bar-blt packet copy failed");
+     if (!copied)
+         DbgPrint(TRACE_LEVEL_ERROR, ("%s inline blt copy failed\n", __FUNCTION__));
+ 
+--- a/viogpu/viogpu3d/viogpu_command.cpp
++++ b/viogpu/viogpu3d/viogpu_command.cpp
+@@ -47,6 +47,8 @@
+     list_entry.Flink = NULL;
+ };
+ 
++extern REGHANDLE g_VioGpuBltImportTrace;
++
+ VioGpuCommand::~VioGpuCommand()
+ {
+     // Tripping this means a cmd was freed while a queue completion
+@@ -76,6 +78,8 @@
+     VioGpuBltShadow::Free(m_BltShadow);
+     if (m_BarBltSource)
+     {
++        if (g_VioGpuBltImportTrace)
++            EtwWriteString(g_VioGpuBltImportTrace, 4, 0, NULL, L"bar-blt packet source released");
+         m_BarBltSource->CompleteBarBltLease();
+         m_BarBltSource->Release();
+     }
+@@ -771,6 +775,8 @@
+         m_pAdapter->MFenceMapUnpin(m_MFencePhys);
+         m_MFenceKva = NULL;
+     }
++    if (m_BarBltSource && g_VioGpuBltImportTrace)
++        EtwWriteString(g_VioGpuBltImportTrace, 4, 0, NULL, L"bar-blt packet freed without running");
+     delete[] m_allocations;
+     m_allocations = NULL;
+     delete this;
+--- a/viogpu/viogpu3d/viogpu_device.cpp
++++ b/viogpu/viogpu3d/viogpu_device.cpp
+@@ -278,6 +278,8 @@
+                     return STATUS_DEVICE_BUSY;
+                 src->AddRef();
+                 cmd->m_BarBltSource = src;
++                if (g_VioGpuBltImportTrace)
++                    EtwWriteString(g_VioGpuBltImportTrace, 4, 0, NULL, L"bar-blt packet built");
+             }
+             if (g_VioGpuSyncTiming)
+                 cmd->m_BltTiming.BuildQpc = KeQueryPerformanceCounter(NULL).QuadPart;

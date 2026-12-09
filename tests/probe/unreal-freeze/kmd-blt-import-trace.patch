@@ -1,0 +1,71 @@
+--- a/viogpu/viogpu3d/driver.cpp
++++ b/viogpu/viogpu3d/driver.cpp
+@@ -49,6 +49,11 @@
+ // deregister the trace provider it registered against this driver object.
+ static DRIVER_OBJECT *g_pDriverObject = NULL;
+ 
++static const GUID g_VioGpuBltImportGuid =
++    {0xa7ed71db, 0x3f75, 0x4d45, {0x93, 0x4a, 0x70, 0x16, 0x09, 0x24, 0xdb, 0x8e}};
++REGHANDLE g_VioGpuBltImportTrace;
++
++
+ // Pool tags ('VgPr' / 'VgRp' in the pool tracker; tags display reversed).
+ #define VIOGPU3D_PROCESS_TAG ((ULONG)'rPgV')
+ #define VIOGPU3D_REGPATH_TAG ((ULONG)'pRgV')
+@@ -395,6 +400,10 @@
+         DbgPrint(TRACE_LEVEL_ERROR, ("DxgkInitialize failed with Status: 0x%X\n", Status));
+     }
+ 
++    if (NT_SUCCESS(Status) &&
++        !NT_SUCCESS(EtwRegister(&g_VioGpuBltImportGuid, NULL, NULL, &g_VioGpuBltImportTrace)))
++        g_VioGpuBltImportTrace = 0;
++
+     DbgPrint(TRACE_LEVEL_VERBOSE, ("<--- %s\n", __FUNCTION__));
+     return Status;
+ }
+@@ -413,6 +422,11 @@
+     PAGED_CODE();
+     DbgPrint(TRACE_LEVEL_INFORMATION, ("<--> %s\n", __FUNCTION__));
+     VgpuGuardStop(); /* vgpu: the boot-guard thread must not outlive the image */
++    if (g_VioGpuBltImportTrace)
++    {
++        EtwUnregister(g_VioGpuBltImportTrace);
++        g_VioGpuBltImportTrace = 0;
++    }
+     WPP_CLEANUP(g_pDriverObject);
+     g_pDriverObject = NULL;
+ }
+--- a/viogpu/viogpu3d/viogpu_device.cpp
++++ b/viogpu/viogpu3d/viogpu_device.cpp
+@@ -2,6 +2,9 @@
+ #include "viogpu_adapter.h"
+ #include "baseobj.h"
+ #include "virgl_hw.h"
++#include <ntstrsafe.h>
++
++extern REGHANDLE g_VioGpuBltImportTrace;
+ 
+ PAGED_CODE_SEG_BEGIN
+ 
+@@ -371,6 +374,21 @@
+             cmdBody[8] = (UINT)(allocation->m_BlobModifier >> 32);
+             cmdBody[9] = allocation->m_Blob.Info.strides[0];
+             cmdBody[10] = allocation->m_Blob.Info.offsets[0];
++            if (g_VioGpuBltImportTrace && EtwProviderEnabled(g_VioGpuBltImportTrace, 4, 0))
++            {
++                WCHAR event[384];
++                if (NT_SUCCESS(RtlStringCchPrintfW(event, ARRAYSIZE(event),
++                    L"blt-set-type side=%hs ctx=%u res=%u cmd=0x%08x dxgi=%u fmt=%u size=%ux%u "
++                    L"modifier=0x%016llx pitch=%u offset=%u bytes=%llu import=%u shared=%u "
++                    L"coherent=%u info=%u creatorPid=%lu peer=%u peerBlob=%u peerCoherent=%u peerPrimary=%u",
++                    side, m_Context.IsVirgl() ? m_Context.GetId() : m_Virgl.GetId(),
++                    cmdBody[1], cmdBody[0], allocation->m_SharedFormat, cmdBody[2], cmdBody[4], cmdBody[5],
++                    allocation->m_BlobModifier, cmdBody[9], cmdBody[10], allocation->GetSize(),
++                    allocation->m_IsImport, allocation->m_IsShared, allocation->IsCoherent(),
++                    allocation->m_Blob.InfoValid, allocation->m_BltProvenance.CreatePid,
++                    peer->GetId(), peer->IsBlob(), peer->IsCoherent(), peer->IsPrimary())))
++                    EtwWriteString(g_VioGpuBltImportTrace, 4, 0, NULL, event);
++            }
+ #ifndef NDEBUG
+             DbgPrintEx(DPFLTR_IHVVIDEO_ID, DPFLTR_ERROR_LEVEL,
+                        "vgpu: blt-set-type side=%s ctx=%u res=%u import=%u shared=%u fmt=%u size=%ux%u "

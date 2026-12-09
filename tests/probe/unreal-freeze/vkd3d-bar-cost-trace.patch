@@ -1,0 +1,30 @@
+--- a/libs/vkd3d/resource.c
++++ b/libs/vkd3d/resource.c
+@@ -4715,6 +4715,10 @@
+     }
+     if (!system_types)
+     {
++        static LONG reported;
++        if (!InterlockedExchange(&reported, 1))
++            INFO("BAR readback has no exportable cached system memory type (buffer mask %#x).\n",
++                    requirements.memoryTypeBits);
+         hr = E_NOTIMPL;
+         goto fail;
+     }
+@@ -4736,6 +4740,16 @@
+     {
+         hr = hresult_from_vk_result(vr);
+         goto fail;
++    }
++
++    static LONG reported_types;
++    uint32_t type_index = resource->mem.device_allocation.vk_memory_type;
++    if (!(InterlockedOr(&reported_types, (LONG)(1u << type_index)) & (1u << type_index)))
++    {
++        VkMemoryType memory_type = device->memory_properties.memoryTypes[type_index];
++        INFO("BAR readback memory type %u flags %#x heap %u heap flags %#x.\n",
++                type_index, memory_type.propertyFlags, memory_type.heapIndex,
++                device->memory_properties.memoryHeaps[memory_type.heapIndex].flags);
+     }
+ 
+     *out = (ID3D12Resource *)&resource->ID3D12Resource_iface;

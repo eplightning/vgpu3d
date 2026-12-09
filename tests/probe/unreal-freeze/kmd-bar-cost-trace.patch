@@ -1,0 +1,231 @@
+--- a/viogpu/viogpu3d/viogpu_adapter.cpp
++++ b/viogpu/viogpu3d/viogpu_adapter.cpp
+@@ -28,6 +28,7 @@
+  */
+ 
+ #include "helper.h"
++#include <ntstrsafe.h>
+ #include "driver.h"
+ #include "viogpu_adapter.h"
+ #include "baseobj.h"
+@@ -432,6 +433,8 @@
+     DbgPrint(TRACE_LEVEL_ERROR, ("---> %s Unsupported color format %d\n", __FUNCTION__, format));
+     return VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM;
+ }
++
++extern REGHANDLE g_VioGpuBltImportTrace;
+ 
+ PAGED_CODE_SEG_BEGIN
+ 
+@@ -3211,6 +3214,16 @@
+     }
+ }
+ 
++static void BltTraceHex(WCHAR *dst, UINT width, ULONGLONG value)
++{
++    static constexpr WCHAR digits[] = L"0123456789abcdef";
++    while (width)
++    {
++        dst[--width] = digits[value & 0xf];
++        value >>= 4;
++    }
++}
++
+ VOID VioGpuAdapter::DpcRoutine(VOID)
+ {
+     DbgPrint(TRACE_LEVEL_VERBOSE, ("---> %s\n", __FUNCTION__));
+@@ -3298,6 +3311,25 @@
+                               resp->ctx_id,
+                               pcmd->type));
+                 }
++                if (g_VioGpuBltImportTrace && EtwProviderEnabled(g_VioGpuBltImportTrace, 4, 0) &&
++                    pcmd && pcmd->type == VIRTIO_GPU_CMD_RESOURCE_UNMAP_BLOB)
++                {
++                    const auto *unmap = reinterpret_cast<PGPU_RES_UNMAP_BLOB>(pcmd);
++                    constexpr WCHAR prefix[] = L"Blt host unmap ack res=0x";
++                    constexpr UINT resource = ARRAYSIZE(prefix) - 1;
++                    constexpr UINT fence = resource + 8 + ARRAYSIZE(L" fence=0x") - 1;
++                    constexpr UINT qpc = fence + 16 + ARRAYSIZE(L" qpc=0x") - 1;
++                    constexpr UINT response = qpc + 16 + ARRAYSIZE(L" response=0x") - 1;
++                    WCHAR message[] = L"Blt host unmap ack res=0x00000000 fence=0x0000000000000000 "
++                                      L"qpc=0x0000000000000000 response=0x00000000";
++                    static_assert(response + 8 == ARRAYSIZE(message) - 1);
++                    // Locale-aware formatting can access pageable user state in this DPC.
++                    BltTraceHex(message + resource, 8, unmap->resource_id);
++                    BltTraceHex(message + fence, 16, pcmd->fence_id);
++                    BltTraceHex(message + qpc, 16, KeQueryPerformanceCounter(NULL).QuadPart);
++                    BltTraceHex(message + response, 8, resp->type);
++                    EtwWriteString(g_VioGpuBltImportTrace, 4, 0, NULL, message);
++                }
+                 if (pvbuf->complete_cb != NULL &&
+                     InterlockedExchange(&pvbuf->complete_fired, 1) == 0)
+                 {
+@@ -4391,10 +4423,22 @@
+         timing->CopyStartQpc = KeQueryPerformanceCounter(NULL).QuadPart;
+     }
+ 
++    const BOOLEAN trace = g_VioGpuBltImportTrace && EtwProviderEnabled(g_VioGpuBltImportTrace, 4, 0);
++    const LONGLONG start = trace ? KeQueryPerformanceCounter(NULL).QuadPart : 0;
+     const BOOLEAN copied = barSource
+         ? src->CpuBltBarTo(dst, body.rects, body.count, body.dx, body.dy)
+         : shadow ? dst->CpuBltFrom(shadow, body.rects, body.count, body.dx, body.dy)
+                  : src->CpuBltTo(dst, body.rects, body.count, body.dx, body.dy);
++    if (trace)
++    {
++        const LONGLONG elapsed = KeQueryPerformanceCounter(NULL).QuadPart - start;
++        WCHAR message[224];
++        if (NT_SUCCESS(RtlStringCchPrintfW(message, ARRAYSIZE(message),
++                L"Blt packet time bar=%u shadow=%u creator=%lu src=%u dst=%u src_bytes=%llu rects=%u ticks=%lld ok=%u",
++                barSource, shadow != NULL, src->BltCreatorPid(), src->GetId(), dst->GetId(),
++                src->GetSize(), body.count, elapsed, copied)))
++            EtwWriteString(g_VioGpuBltImportTrace, 4, 0, NULL, message);
++    }
+     if (barSource && g_VioGpuBltImportTrace)
+         EtwWriteString(g_VioGpuBltImportTrace, 4, 0, NULL, copied ? L"bar-blt packet copied" : L"bar-blt packet copy failed");
+     if (!copied)
+--- a/viogpu/common/viogpu_queue.cpp
++++ b/viogpu/common/viogpu_queue.cpp
+@@ -28,6 +28,9 @@
+  */
+ 
+ #include "viogpu_queue.h"
++#include <ntstrsafe.h>
++
++extern REGHANDLE g_VioGpuBltImportTrace;
+ #include "baseobj.h"
+ #if !DBG
+ #include "viogpu_queue.tmh"
+@@ -1132,6 +1135,23 @@
+         DbgPrint(TRACE_LEVEL_ERROR,
+                  ("---> %s host rejected map res_id=%u resp=0x%x\n", __FUNCTION__, res_id, resp->type));
+     }
++    if (resp->type == VIRTIO_GPU_RESP_OK_MAP_INFO &&
++        g_VioGpuBltImportTrace && EtwProviderEnabled(g_VioGpuBltImportTrace, 4, 0))
++    {
++        const auto *info = reinterpret_cast<PGPU_RESP_MAP_INFO>(resp);
++        constexpr UINT resource = ARRAYSIZE(L"Blt host map res=0x") - 1;
++        constexpr UINT cache = resource + 8 + ARRAYSIZE(L" map_info=0x") - 1;
++        WCHAR message[] = L"Blt host map res=0x00000000 map_info=0x00000000";
++        static_assert(cache + 8 == ARRAYSIZE(message) - 1);
++        static constexpr WCHAR digits[] = L"0123456789abcdef";
++        for (UINT n = 0; n < 8; ++n)
++        {
++            const UINT shift = (7 - n) * 4;
++            message[resource + n] = digits[(res_id >> shift) & 0xf];
++            message[cache + n] = digits[(info->map_info >> shift) & 0xf];
++        }
++        EtwWriteString(g_VioGpuBltImportTrace, 4, 0, NULL, message);
++    }
+     ReleaseBuffer(vbuf);
+ 
+     DbgPrint(TRACE_LEVEL_VERBOSE, ("<--- %s\n", __FUNCTION__));
+@@ -1161,6 +1181,15 @@
+ 
+     vbuf->complete_cb = complete_cb;
+     vbuf->complete_ctx = complete_ctx;
++
++    if (g_VioGpuBltImportTrace && EtwProviderEnabled(g_VioGpuBltImportTrace, 4, 0))
++    {
++        WCHAR message[128];
++        if (NT_SUCCESS(RtlStringCchPrintfW(message, ARRAYSIZE(message),
++                L"Blt host unmap issue res=%u fence=%llu qpc=%lld",
++                res_id, cmd->hdr.fence_id, KeQueryPerformanceCounter(NULL).QuadPart)))
++            EtwWriteString(g_VioGpuBltImportTrace, 4, 0, NULL, message);
++    }
+ 
+     QueueBuffer(vbuf);
+ 
+@@ -1207,6 +1236,15 @@
+     vbuf->complete_cb = VioGpuWaitCtxCompleteCB;
+     vbuf->complete_ctx = waitCtx;
+     vbuf->auto_release = false;
++
++    if (g_VioGpuBltImportTrace && EtwProviderEnabled(g_VioGpuBltImportTrace, 4, 0))
++    {
++        WCHAR message[128];
++        if (NT_SUCCESS(RtlStringCchPrintfW(message, ARRAYSIZE(message),
++                L"Blt host unmap issue_sync res=%u fence=%llu qpc=%lld",
++                res_id, cmd->hdr.fence_id, KeQueryPerformanceCounter(NULL).QuadPart)))
++            EtwWriteString(g_VioGpuBltImportTrace, 4, 0, NULL, message);
++    }
+ 
+     if (QueueBuffer(vbuf) == (UINT)-1)
+     {
+--- a/viogpu/viogpu3d/viogpu_allocation.cpp
++++ b/viogpu/viogpu3d/viogpu_allocation.cpp
+@@ -1,4 +1,7 @@
+ #include "baseobj.h"
++#include <ntstrsafe.h>
++
++extern REGHANDLE g_VioGpuBltImportTrace;
+ #include "bitops.h"
+ #include "viogpum.h"
+ #include "viogpu_allocation.h"
+@@ -1140,13 +1143,57 @@
+     const SIZE_T span = m_BarBltOffset + (SIZE_T)(activeHeight - 1) * m_BarBltPitch + activeWidth * 4;
+     PHYSICAL_ADDRESS bar;
+     bar.QuadPart = m_adapter->GetShmemPA() + m_Blob.MapOffset;
++    const BOOLEAN trace = g_VioGpuBltImportTrace && EtwProviderEnabled(g_VioGpuBltImportTrace, 4, 0);
++    const LONGLONG start = trace ? KeQueryPerformanceCounter(NULL).QuadPart : 0;
+     auto *pixels = static_cast<UCHAR *>(MmMapIoSpace(bar, span, MmCached));
+     if (!pixels)
+         return FALSE;
+ 
++    const LONGLONG mapped = trace ? KeQueryPerformanceCounter(NULL).QuadPart : 0;
+     CopyBltRows(pixels + m_BarBltOffset, (LONG)activeWidth, (LONG)activeHeight, m_BarBltPitch,
+                 dest, (LONG)dst->m_3dOptions.width, (LONG)dst->m_3dOptions.height, rects, count, dx, dy);
++    const LONGLONG copied = trace ? KeQueryPerformanceCounter(NULL).QuadPart : 0;
++    if (trace && (activeWidth < (UINT)m_BarBltWidth || activeHeight < m_BarBltHeight))
++    {
++        ULONG source[2] = {}, target[2] = {};
++        UINT written = 0;
++        for (UINT sample = 0; sample < ARRAYSIZE(source); ++sample)
++        {
++            const UINT x = activeWidth * (sample ? 3 : 1) / 4;
++            const UINT y = activeHeight * (sample ? 3 : 1) / 4;
++            const LONGLONG dstX = (LONGLONG)x - dx, dstY = (LONGLONG)y - dy;
++            RtlCopyMemory(&source[sample], pixels + m_BarBltOffset + (SIZE_T)y * m_BarBltPitch + x * 4, 4);
++            if (dstX < 0 || dstY < 0 || dstX >= dst->m_3dOptions.width || dstY >= dst->m_3dOptions.height)
++                continue;
++            for (UINT i = 0; i < count; ++i)
++            {
++                if (dstX >= rects[i].left && dstX < rects[i].right && dstY >= rects[i].top && dstY < rects[i].bottom)
++                {
++                    written |= 1u << sample;
++                    RtlCopyMemory(&target[sample], dest + ((SIZE_T)dstY * dst->m_3dOptions.width + (SIZE_T)dstX) * 4, 4);
++                    break;
++                }
++            }
++        }
++        WCHAR message[240];
++        if (NT_SUCCESS(RtlStringCchPrintfW(message, ARRAYSIZE(message),
++                L"Blt BAR resize res=%u size=%ux%u dst=%ux%u dx=%d dy=%d src_upper=%08x src_lower=%08x dst_upper=%08x dst_lower=%08x written=%u",
++                m_Id, activeWidth, activeHeight, dst->m_3dOptions.width, dst->m_3dOptions.height, dx, dy,
++                source[0], source[1], target[0], target[1], written)))
++            EtwWriteString(g_VioGpuBltImportTrace, 4, 0, NULL, message);
++    }
++    const LONGLONG unmapStart = trace ? KeQueryPerformanceCounter(NULL).QuadPart : 0;
+     MmUnmapIoSpace(pixels, span);
++    if (trace)
++    {
++        const LONGLONG end = KeQueryPerformanceCounter(NULL).QuadPart;
++        WCHAR message[192];
++        if (NT_SUCCESS(RtlStringCchPrintfW(message, ARRAYSIZE(message),
++                L"Blt BAR rows res=%u size=%ux%u span=%llu cache=MmCached map=%lld copy=%lld unmap=%lld",
++                m_Id, activeWidth, activeHeight, (ULONGLONG)span,
++                mapped - start, copied - mapped, end - unmapStart)))
++            EtwWriteString(g_VioGpuBltImportTrace, 4, 0, NULL, message);
++    }
+     return TRUE;
+ }
+ 
+--- a/viogpu/viogpu3d/viogpu_allocation.h
++++ b/viogpu/viogpu3d/viogpu_allocation.h
+@@ -194,6 +194,7 @@
+     NTSTATUS PublishBltShadow(const VIOGPU_BLT_SHADOW_REQ &request);
+     VioGpuBltShadow *TakeBltShadow();
+     BOOLEAN AcceptsCpuBlt() const;
++    ULONG BltCreatorPid() const { return m_BltProvenance.CreatePid; }
+     NTSTATUS RegisterBarBltSource(const VIOGPU_BLT_BAR_SOURCE_REQ &request);
+     BOOLEAN IsBarBltSource()
+     {
