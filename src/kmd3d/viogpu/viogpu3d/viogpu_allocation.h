@@ -200,7 +200,9 @@ class VioGpuAllocation final : public HandleBase<"VIOGALLO"_M, VioGpuAllocation>
         return ReadAcquire(&m_BarBltWidth) != 0 ||
                (m_AliasSource && ReadAcquire(&m_AliasSource->m_BarBltWidth) != 0);
     }
-    NTSTATUS SetBarBltLease(HANDLE event, ULONGLONG serial, UINT width, UINT height);
+    NTSTATUS SetBarBltLease(HANDLE event, ULONGLONG serial, UINT width, UINT height, ULONGLONG writeToken);
+    ULONGLONG BarWriteToken() const { return m_BarWriteToken; }
+    HANDLE BarWriteOwner() const { return m_BarWriteOwner; }
     BOOLEAN ClaimBarBltLease();
     void CompleteBarBltLease();
     BOOLEAN CpuBltBarTo(VioGpuAllocation *dst, const RECT *rects, UINT count, INT dx, INT dy,
@@ -380,6 +382,8 @@ class VioGpuAllocation final : public HandleBase<"VIOGALLO"_M, VioGpuAllocation>
     PKEVENT m_BarBltCompletion = NULL;
     ULONGLONG m_BarBltSerial = 0;
     ULONG m_BarBltOffset = 0;
+    ULONGLONG m_BarWriteToken = 0;
+    HANDLE m_BarWriteOwner = NULL;
     UINT m_BarLeaseWidth = 0;
     UINT m_BarLeaseHeight = 0;
     ULONG m_BarBltPitch = 0;

@@ -1039,7 +1039,8 @@ NTSTATUS VioGpuAllocation::RegisterBarBltSource(const VIOGPU_BLT_BAR_SOURCE_REQ 
     return STATUS_SUCCESS;
 }
 
-NTSTATUS VioGpuAllocation::SetBarBltLease(HANDLE handle, ULONGLONG serial, UINT width, UINT height)
+NTSTATUS VioGpuAllocation::SetBarBltLease(HANDLE handle, ULONGLONG serial, UINT width, UINT height,
+                                         ULONGLONG writeToken)
 {
     PAGED_CODE();
     if (!IsBarBltSource() || !serial)
@@ -1069,6 +1070,8 @@ NTSTATUS VioGpuAllocation::SetBarBltLease(HANDLE handle, ULONGLONG serial, UINT 
                 KeClearEvent(event);
                 m_BarBltCompletion = event;
                 m_BarBltSerial = serial;
+                m_BarWriteToken = writeToken;
+                m_BarWriteOwner = PsGetCurrentProcessId();
                 m_BarLeaseWidth = width;
                 m_BarLeaseHeight = height;
                 m_BarBltLeaseState = BarBltLeaseState::Armed;

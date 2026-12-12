@@ -171,6 +171,9 @@ class VioGpuCommand final : public HandleBase<"VIOGCOMM"_M, VioGpuCommand>
 
     VioGpuBltShadow *m_BltShadow = NULL;
     VioGpuAllocation *m_BarBltSource = NULL;
+    BOOLEAN m_BarWaitStarted = FALSE;
+    BOOLEAN m_BarWriteReady = FALSE;
+    static void BarWriteCb(void *command, void *ready, void *);
     VIOGPU_SYNC_BLT_SAMPLE_REQ m_BltTiming = {};
     VIOGPU_CDD_ROUTE_REQ m_CddPresent = {};
     VioGpuAllocation **m_allocations;
@@ -254,7 +257,7 @@ class VioGpuCommander
     NTSTATUS Start();
     void Stop();
 
-    enum class ParkedWait { Node, ContextGate, RingFence };
+    enum class ParkedWait { Node, ContextGate, RingFence, BarWrite };
     void ParkTerminalWait(VioGpuCommand *command, ParkedWait kind = ParkedWait::Node);
     void CommandFinished(VioGpuCommand *command);
 

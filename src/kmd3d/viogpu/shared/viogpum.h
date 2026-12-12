@@ -198,6 +198,7 @@ typedef struct _VIOGPU_ADAPTERINFO
 #define VIOGPU_BLT_SHADOW            0x504
 #define VIOGPU_BLT_BAR_SOURCE        0x505
 #define VIOGPU_BLT_BAR_LEASE         0x506
+#define VIOGPU_BLT_BAR_WRITE_MARKER  0x508
 #define VIOGPU_BLT_BAR_ABANDON_TEST  0x507
 
 #pragma pack(1)
@@ -658,6 +659,7 @@ typedef struct _VIOGPU_BLT_BAR_LEASE_REQ
     D3DKMT_HANDLE Allocation;
     UINT Width;
     UINT Height;
+    ULONGLONG WriteToken;
 } VIOGPU_BLT_BAR_LEASE_REQ;
 #pragma pack()
 

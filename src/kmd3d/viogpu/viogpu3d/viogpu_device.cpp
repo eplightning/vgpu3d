@@ -290,6 +290,8 @@ NTSTATUS VioGpuDevice::GenerateBltPresent(DXGKARG_PRESENT *pPresent, VioGpuDevic
         }
         if (barSource)
         {
+            if (src->BarWriteToken())
+                return STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;
             if (!src->ClaimBarBltLease())
                 return STATUS_DEVICE_BUSY;
             const BOOLEAN copied = src->CpuBltBarTo(dst, pPresent->pDstSubRects, pPresent->SubRectCnt, dx, dy);

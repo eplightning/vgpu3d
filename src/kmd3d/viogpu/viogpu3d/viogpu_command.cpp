@@ -269,6 +269,20 @@ void VioGpuCommand::Run()
         goto end;
     }
 
+    if (m_BarBltSource && !m_BarWaitStarted)
+    {
+        m_BarWaitStarted = TRUE;
+        const ULONGLONG token = m_BarBltSource->BarWriteToken();
+        if (token)
+        {
+            AddPending();
+            m_pCommander->ParkTerminalWait(this, VioGpuCommander::ParkedWait::BarWrite);
+            m_pAdapter->GateConsume(token, BarWriteCb, this, m_FenceId, m_BarBltSource->BarWriteOwner());
+            return;
+        }
+        m_BarWriteReady = TRUE;
+    }
+
     if (m_MFenceKva != NULL)
     {
         // Deferred monitored-fence signal (see SetMFenceWrite): register the
@@ -703,7 +717,7 @@ void VioGpuCommand::Run()
                     VioGpuAllocation *dst = m_allocationsLength > DXGK_PRESENT_DESTINATION_INDEX
                                                 ? m_allocations[DXGK_PRESENT_DESTINATION_INDEX]
                                                 : NULL;
-                    if (src == NULL || dst == NULL)
+                    if (src == NULL || dst == NULL || (m_BarBltSource && !m_BarWriteReady))
                     {
                         break;
                     }
@@ -886,6 +900,13 @@ void VioGpuCommand::QueueRingFenceCb(void *cmd, void *request, void *response)
         self->m_RingFenceStatus = STATUS_IO_DEVICE_ERROR;
     }
     QueueRunningCb(cmd, request, response);
+}
+
+void VioGpuCommand::BarWriteCb(void *command, void *ready, void *)
+{
+    auto *self = static_cast<VioGpuCommand *>(command);
+    self->m_BarWriteReady = ready != NULL;
+    QueueRunningCb(command, NULL, NULL);
 }
 
 void VioGpuCommand::QueueRunningCb(void *cmd, void *, void *)
@@ -1193,8 +1214,8 @@ PAGED_CODE_SEG_BEGIN
 void VioGpuCommander::ParkTerminalWait(VioGpuCommand *command, ParkedWait kind)
 {
     PAGED_CODE();
-    if (!g_VioGpuParkTerminalWaits || command->m_pCommand != command->m_pEnd ||
-        command->m_pendingCallbacks != 1)
+    if (command->m_pendingCallbacks != 1 ||
+        (kind != ParkedWait::BarWrite && (!g_VioGpuParkTerminalWaits || command->m_pCommand != command->m_pEnd)))
     {
         return;
     }

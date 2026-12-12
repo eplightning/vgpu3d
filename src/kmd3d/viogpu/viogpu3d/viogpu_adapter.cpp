@@ -1726,10 +1726,12 @@ NTSTATUS VioGpuAdapter::Escape(_In_ CONST DXGKARG_ESCAPE *pEscape)
                 if (!allocation)
                     return STATUS_INVALID_PARAMETER;
 
-                const BOOLEAN hasBounds = pVioGpuEscape->DataLength >= sizeof(request);
+                const BOOLEAN hasBounds = pVioGpuEscape->DataLength >= FIELD_OFFSET(VIOGPU_BLT_BAR_LEASE_REQ, WriteToken);
+                const ULONGLONG writeToken = pVioGpuEscape->DataLength >= sizeof(request) ? request.WriteToken : 0;
                 status = allocation->IsOpenOn(VioGpuDevice::FromHandle(pEscape->hDevice))
                     ? allocation->SetBarBltLease(VioGpuUmHandleValue(request.CompletionEvent), request.Serial,
-                                                hasBounds ? request.Width : 0, hasBounds ? request.Height : 0)
+                                                hasBounds ? request.Width : 0, hasBounds ? request.Height : 0,
+                                                writeToken)
                     : STATUS_ACCESS_DENIED;
                 allocation->Release();
                 break;
@@ -2057,6 +2059,7 @@ NTSTATUS VioGpuAdapter::Escape(_In_ CONST DXGKARG_ESCAPE *pEscape)
         case VIOGPU_VENUS_QUEUE_EVENT_PAIR:
         case VIOGPU_VENUS_QUEUE_STATUS:
         case VIOGPU_VENUS_QUEUE_MARKER:
+        case VIOGPU_BLT_BAR_WRITE_MARKER:
             {
                 if (!g_VioGpuRingFenceEnabled ||
                     !virtio_is_feature_enabled(m_u64GuestFeatures, VIRTIO_GPU_F_CONTEXT_INIT))
@@ -2077,7 +2080,8 @@ NTSTATUS VioGpuAdapter::Escape(_In_ CONST DXGKARG_ESCAPE *pEscape)
                         return STATUS_INVALID_PARAMETER;
                     return device->ConfigureQueueEvent(events.Event, events.GuardEventUM);
                 }
-                if (pVioGpuEscape->Type != VIOGPU_VENUS_QUEUE_MARKER)
+                if (pVioGpuEscape->Type != VIOGPU_VENUS_QUEUE_MARKER &&
+                    pVioGpuEscape->Type != VIOGPU_BLT_BAR_WRITE_MARKER)
                 {
                     if (pVioGpuEscape->DataLength < sizeof(VIOGPU_QUEUE_EVENT_REQ))
                         return STATUS_INVALID_BUFFER_SIZE;
@@ -2097,11 +2101,18 @@ NTSTATUS VioGpuAdapter::Escape(_In_ CONST DXGKARG_ESCAPE *pEscape)
 
                 if (pVioGpuEscape->DataLength < sizeof(VIOGPU_QUEUE_MARKER_REQ))
                     return STATUS_INVALID_BUFFER_SIZE;
-                const auto &request = pVioGpuEscape->QueueMarker;
+                auto &request = pVioGpuEscape->QueueMarker;
                 if (!request.RingIdx || request.RingIdx >= 64 ||
                     request.Sequence > MAXLONGLONG || !request.CommandSize ||
                     request.CommandSize > sizeof(request.Command))
                     return STATUS_INVALID_PARAMETER;
+                if (pVioGpuEscape->Type == VIOGPU_BLT_BAR_WRITE_MARKER)
+                {
+                    ULONGLONG token = 0;
+                    const NTSTATUS armed = GateArm(device, request.RingIdx, &token, &request);
+                    request.Sequence = token;
+                    return armed;
+                }
                 auto *state = device->ReferenceQueueEvent(request.RingIdx);
                 if (!state)
                     return STATUS_NOT_FOUND;
@@ -2465,7 +2476,8 @@ static void PresentFenceCb(void *ctx, void *, void *)
 // SynchronizeExecution routines below (a driver lock may not be held across
 // DxgkCbSynchronizeExecution -- see the fence-report comment block).
 
-NTSTATUS VioGpuAdapter::GateArm(VioGpuDevice *pDevice, ULONG ringIdx, ULONGLONG *outToken)
+NTSTATUS VioGpuAdapter::GateArm(VioGpuDevice *pDevice, ULONG ringIdx, ULONGLONG *outToken,
+                                const VIOGPU_QUEUE_MARKER_REQ *marker)
 {
     GATE_TOKEN_CTX *g = new (NonPagedPoolNx) GATE_TOKEN_CTX;
     if (g == NULL)
@@ -2473,6 +2485,18 @@ NTSTATUS VioGpuAdapter::GateArm(VioGpuDevice *pDevice, ULONG ringIdx, ULONGLONG 
         return STATUS_INSUFFICIENT_RESOURCES;
     }
     RtlZeroMemory(g, sizeof(*g));
+    BYTE *commands = NULL;
+    if (marker)
+    {
+        commands = new (NonPagedPoolNx) BYTE[marker->CommandSize];
+        if (!commands)
+        {
+            delete g;
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        RtlCopyMemory(commands, marker->Command, marker->CommandSize);
+        g->Owner = PsGetCurrentProcessId();
+    }
     g->pAdapter = this;
     g->Token = (ULONGLONG)InterlockedIncrement64(&m_GateTokenNext);
     InitializeListHead(&g->Consumers);
@@ -2488,7 +2512,8 @@ NTSTATUS VioGpuAdapter::GateArm(VioGpuDevice *pDevice, ULONG ringIdx, ULONGLONG 
     // used-ring response until the armed proxy fires at real GPU
     // completion, so GateFenceCb runs exactly when the queue's submitted
     // work has drained on the host GPU.
-    if (!ctrlQueue.SubmitCommand(NULL, 0, pDevice->m_Context.GetId(), TRUE, ringIdx, GateFenceCb, g))
+    if (!ctrlQueue.SubmitCommand(commands, marker ? marker->CommandSize : 0,
+                                 pDevice->m_Context.GetId(), TRUE, ringIdx, GateFenceCb, g))
     {
         // The submit never queued (vbuf pool exhausted), so GateFenceCb
         // will never fire and any VIOGPU_CMD_GATE on this token would park
@@ -2498,6 +2523,7 @@ NTSTATUS VioGpuAdapter::GateArm(VioGpuDevice *pDevice, ULONG ringIdx, ULONGLONG 
         KeAcquireSpinLock(&m_GateLock, &oldIrql);
         RemoveEntryList(&g->Entry);
         KeReleaseSpinLock(&m_GateLock, oldIrql);
+        delete[] commands;
         delete g;
         *outToken = 0;
         return STATUS_INSUFFICIENT_RESOURCES;
@@ -2505,7 +2531,7 @@ NTSTATUS VioGpuAdapter::GateArm(VioGpuDevice *pDevice, ULONG ringIdx, ULONGLONG 
     return STATUS_SUCCESS;
 }
 
-void VioGpuAdapter::GateFenceCb(void *ctx, void *, void *)
+void VioGpuAdapter::GateFenceCb(void *ctx, void *command, void *response)
 {
     GATE_TOKEN_CTX *g = (GATE_TOKEN_CTX *)ctx;
     VioGpuAdapter *pAdapter = g->pAdapter;
@@ -2516,6 +2542,8 @@ void VioGpuAdapter::GateFenceCb(void *ctx, void *, void *)
     KIRQL oldIrql;
     KeAcquireSpinLock(&pAdapter->m_GateLock, &oldIrql);
     g->Fired = TRUE;
+    const BOOLEAN success = !g->Owner || RingFenceSucceeded(command, response);
+    g->Succeeded = success;
     if (g->Expired)
     {
         // The deadline already completed this token's parked consumers.  A
@@ -2550,7 +2578,7 @@ void VioGpuAdapter::GateFenceCb(void *ctx, void *, void *)
         GATE_CONSUMER *c = CONTAINING_RECORD(RemoveHeadList(&consumers), GATE_CONSUMER, Entry);
         // Completing the packet reports its id through the contiguity
         // window, advancing the watermark past the gate naturally.
-        c->Cb(c->Ctx, NULL, NULL);
+        c->Cb(c->Ctx, success ? c->Ctx : NULL, NULL);
         delete c;
     }
     if (freeIt)
@@ -2742,8 +2770,10 @@ VOID VioGpuAdapter::GateExpiryDpcRoutine(_In_ struct _KDPC *Dpc,
     }
 }
 
-void VioGpuAdapter::GateConsume(ULONGLONG token, void (*cb)(void *, void *, void *), void *ctx, UINT fenceId)
+void VioGpuAdapter::GateConsume(ULONGLONG token, void (*cb)(void *, void *, void *), void *ctx, UINT fenceId,
+                                 HANDLE owner)
 {
+    BOOLEAN success = FALSE;
     GATE_CONSUMER *c = new (NonPagedPoolNx) GATE_CONSUMER;
     BOOLEAN immediate = (c == NULL);
     if (c != NULL)
@@ -2759,7 +2789,7 @@ void VioGpuAdapter::GateConsume(ULONGLONG token, void (*cb)(void *, void *, void
     for (LIST_ENTRY *e = m_GateList.Flink; e != &m_GateList; e = e->Flink)
     {
         GATE_TOKEN_CTX *cand = CONTAINING_RECORD(e, GATE_TOKEN_CTX, Entry);
-        if (cand->Token == token)
+        if (cand->Token == token && cand->Owner == owner)
         {
             g = cand;
             break;
@@ -2775,12 +2805,13 @@ void VioGpuAdapter::GateConsume(ULONGLONG token, void (*cb)(void *, void *, void
         // fired-unconsumed entry is ours to free now.
         if (g != NULL)
         {
+            success = g->Succeeded && !g->Expired;
             RemoveEntryList(&g->Entry);
             gToDelete = g;
         }
         immediate = TRUE;
     }
-    else if (c != NULL)
+    else if (c != NULL && (!owner || !g->Expired))
     {
         // Deadline starts when the first consumer parks (an armed token with
         // no parked packet blocks nothing).  A re-park after an expiry (the
@@ -2813,7 +2844,7 @@ void VioGpuAdapter::GateConsume(ULONGLONG token, void (*cb)(void *, void *, void
         {
             delete c;
         }
-        cb(ctx, NULL, NULL);
+        cb(ctx, success ? ctx : NULL, NULL);
         if (c == NULL)
         {
             DbgPrint(TRACE_LEVEL_ERROR,

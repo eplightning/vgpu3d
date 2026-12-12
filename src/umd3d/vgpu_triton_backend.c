@@ -2492,13 +2492,6 @@ vgpuBltSourceRelease(PTRITON_DEVICE pD, PTRITON_RESOURCE r)
       ID3D11Texture2D_Release(r->pVgpuStaging);
       r->pVgpuStaging = NULL;
    }
-   if (r->pVgpuStagingPrev) {
-      ID3D11Texture2D_Release(r->pVgpuStagingPrev);
-      r->pVgpuStagingPrev = NULL;
-   }
-   r->vgpuPrevValid = FALSE;
-   r->vgpuFastRun = 0;
-   r->vgpuLastBltQpc = 0;
    for (UINT i = 0; i < VGPU_BLT_SOURCE_RING; i++) {
       if (r->hVgpuCoherent[i] && pD && pD->KTCallbacks.pfnDeallocateCb) {
          D3DDDICB_DEALLOCATE da;
@@ -2643,23 +2636,6 @@ vgpu_blt_stats(UINT w, UINT h, const LARGE_INTEGER bt[5])
    }
 }
 
-/* Pipelined synchronous blt presents (see vgpuBltSource); on unless
- * HKLM\SOFTWARE\vgpu BltPipeline (REG_DWORD) = 0. */
-static bool
-vgpu_blt_pipeline(void)
-{
-   static int enabled = -1;
-   if (enabled < 0) {
-      DWORD v = 1, n = sizeof(v);
-      if (RegGetValueA(HKEY_LOCAL_MACHINE, "SOFTWARE\\vgpu", "BltPipeline", RRF_RT_REG_DWORD | RRF_SUBKEY_WOW6464KEY,
-                       NULL, &v, &n) != ERROR_SUCCESS)
-         v = 1;
-      enabled = v != 0;
-      TR_LOG("vgpu: blt presents %s", enabled ? "pipelined" : "not pipelined");
-   }
-   return enabled;
-}
-
 ULONGLONG
 vgpuMintAllocCookie(void)
 {
@@ -2725,6 +2701,8 @@ vgpu_blt_coherent_alloc(PTRITON_DEVICE pD, UINT width, UINT height)
    return ai.hAllocation;
 }
 
+typedef NTSTATUS (WINAPI *vgpu_mark_bar_write)(VkQueue, uint64_t *);
+
 struct vgpu_bar_blt {
    UINT width, height;
    VkDevice device;
@@ -2734,12 +2712,35 @@ struct vgpu_bar_blt {
    VkCommandPool pool;
    VkCommandBuffer command;
    VkFence fence;
+   ID3D11Resource *source;
+   PFN_vkGetFenceStatus fence_status;
+   PFN_vkWaitForFences fence_wait;
+   vgpu_mark_bar_write mark_write;
+   BOOL device_lost;
    HANDLE reusable;
    D3DKMT_HANDLE allocation;
    VIOGPU_CREATE_ALLOCATION_ALIAS alias;
    UINT64 serial;
    PFN_vkGetDeviceProcAddr get_proc;
 };
+
+static BOOL
+vgpu_bar_gpu_idle(struct vgpu_bar_blt *slot, BOOL teardown)
+{
+   if (!slot->source)
+      return teardown || !slot->device_lost;
+
+   const VkResult result = teardown
+      ? slot->fence_wait(slot->device, 1, &slot->fence, VK_TRUE, UINT64_MAX)
+      : slot->fence_status(slot->device, slot->fence);
+   if (result != VK_SUCCESS && result != VK_ERROR_DEVICE_LOST)
+      return FALSE;
+
+   ID3D11Resource_Release(slot->source);
+   slot->source = NULL;
+   slot->device_lost = result == VK_ERROR_DEVICE_LOST;
+   return teardown || !slot->device_lost;
+}
 
 static void
 vgpu_deallocate_d3d11_bar_alias(PTRITON_DEVICE dev, D3DKMT_HANDLE allocation)
@@ -2776,6 +2777,10 @@ vgpu_destroy_d3d11_bar_blt(PTRITON_DEVICE dev, struct vgpu_bar_blt *slot)
    if (!slot)
       return;
 
+   // DXVK does not track the image reference for our raw Vulkan submission.
+   if (!vgpu_bar_gpu_idle(slot, TRUE))
+      return;
+
    if (slot->allocation && vgpuPresentTraceEnabled())
       vgpuPresentTrace(L"Blt11 pool destroy allocation=0x%x serial=%llu", slot->allocation, slot->serial);
    vgpu_deallocate_d3d11_bar_alias(dev, slot->allocation);
@@ -2807,6 +2812,19 @@ static struct vgpu_bar_blt *
 vgpu_init_d3d11_bar_blt(PTRITON_DEVICE dev, vgpu_interop *interop, UINT width, UINT height)
 {
    const HMODULE vulkan = GetModuleHandleW(L"vulkan-1.dll");
+#ifdef _WIN64
+   const HMODULE icd = GetModuleHandleW(L"vulkan_virtio.dll");
+#else
+   const HMODULE icd = GetModuleHandleW(L"vulkan_virtio32.dll");
+#endif
+   vgpu_mark_bar_write mark_write = icd ? (void *)GetProcAddress(icd, "vgpuVenusMarkBarWrite") : NULL;
+#ifndef _WIN64
+   if (icd && !mark_write)
+      mark_write = (void *)GetProcAddress(icd, "vgpuVenusMarkBarWrite@8");
+#endif
+   if (!mark_write)
+      return NULL;
+
    PFN_vkGetInstanceProcAddr gipa = vulkan ? (void *)GetProcAddress(vulkan, "vkGetInstanceProcAddr") : NULL;
    if (!gipa || !dev->KTCallbacks.pfnDeallocateCb)
       return NULL;
@@ -2816,6 +2834,7 @@ vgpu_init_d3d11_bar_blt(PTRITON_DEVICE dev, vgpu_interop *interop, UINT width, U
       return NULL;
    slot->width = width;
    slot->height = height;
+   slot->mark_write = mark_write;
 
    VkInstance inst;
    VkPhysicalDevice physical;
@@ -2829,6 +2848,10 @@ vgpu_init_d3d11_bar_blt(PTRITON_DEVICE dev, vgpu_interop *interop, UINT width, U
       goto fail;
 
    const VkDevice d = slot->device;
+   slot->fence_status = (PFN_vkGetFenceStatus)slot->get_proc(d, "vkGetFenceStatus");
+   slot->fence_wait = (PFN_vkWaitForFences)slot->get_proc(d, "vkWaitForFences");
+   if (!slot->fence_status || !slot->fence_wait)
+      goto fail;
 #define BAR_LOAD(name) PFN_##name name = (PFN_##name)slot->get_proc(d, #name); if (!name) goto fail
    BAR_LOAD(vkCreateBuffer);
    BAR_LOAD(vkAllocateMemory);
@@ -2919,8 +2942,8 @@ fail:
 }
 
 static BOOL
-vgpu_copy_d3d11_bar_blt(struct vgpu_bar_blt *slot, vgpu_interop *interop, VkImage image, VkImageLayout layout,
-                       UINT width, UINT height)
+vgpu_copy_d3d11_bar_blt(struct vgpu_bar_blt *slot, vgpu_interop *interop, ID3D11Resource *source,
+                       VkImage image, VkImageLayout layout, UINT width, UINT height, uint64_t *token)
 {
    const VkDevice d = slot->device;
 #define BAR_LOAD(name) PFN_##name name = (PFN_##name)slot->get_proc(d, #name); if (!name) return FALSE
@@ -2931,7 +2954,6 @@ vgpu_copy_d3d11_bar_blt(struct vgpu_bar_blt *slot, vgpu_interop *interop, VkImag
    BAR_LOAD(vkCmdPipelineBarrier);
    BAR_LOAD(vkCmdCopyImageToBuffer);
    BAR_LOAD(vkQueueSubmit);
-   BAR_LOAD(vkWaitForFences);
 #undef BAR_LOAD
 
    const VkCommandBuffer cmd = slot->command;
@@ -2981,17 +3003,23 @@ vgpu_copy_d3d11_bar_blt(struct vgpu_bar_blt *slot, vgpu_interop *interop, VkImag
       QueryPerformanceCounter(&flushed);
    interop->lpVtbl->LockSubmissionQueue(interop);
    const VkResult queued = vkQueueSubmit(slot->queue, 1, &submit, slot->fence);
-   interop->lpVtbl->ReleaseSubmissionQueue(interop);
    if (trace)
       QueryPerformanceCounter(&submitted);
-   const BOOL completed = queued == VK_SUCCESS && vkWaitForFences(d, 1, &slot->fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS;
+   NTSTATUS marked = STATUS_UNSUCCESSFUL;
+   if (queued == VK_SUCCESS) {
+      ID3D11Resource_AddRef(source);
+      slot->source = source;
+      marked = slot->mark_write(slot->queue, token);
+   }
+   interop->lpVtbl->ReleaseSubmissionQueue(interop);
    if (trace) {
       QueryPerformanceCounter(&end);
-      vgpuPresentTrace(L"Blt11 GPU size=%ux%u dxvk_flush=%lld queue_submit=%lld fence_wait=%lld ok=%u",
+      vgpuPresentTrace(L"Blt11 GPU size=%ux%u dxvk_flush=%lld queue_submit=%lld marker=%lld token=%llu status=0x%08lx",
                        width, height, flushed.QuadPart - start.QuadPart, submitted.QuadPart - flushed.QuadPart,
-                       end.QuadPart - submitted.QuadPart, completed);
+                       end.QuadPart - submitted.QuadPart, (unsigned long long)*token, (unsigned long)marked);
    }
-   return completed;
+   return NT_SUCCESS(marked) && *token;
+
 }
 
 static D3DKMT_HANDLE
@@ -3015,7 +3043,8 @@ vgpu_d3d11_bar_blt(PTRITON_DEVICE dev, ID3D11Resource *source,
       const BOOL fits = candidate->width >= desc->Width && candidate->height >= desc->Height;
       if (!candidate->reusable)
          continue;
-      if (WaitForSingleObject(candidate->reusable, 0) != WAIT_OBJECT_0) {
+      if (WaitForSingleObject(candidate->reusable, 0) != WAIT_OBJECT_0 ||
+          !vgpu_bar_gpu_idle(candidate, FALSE)) {
          if (fits && (candidate->width > desc->Width || candidate->height > desc->Height))
             largerBusy = TRUE;
          continue;
@@ -3066,12 +3095,9 @@ vgpu_d3d11_bar_blt(PTRITON_DEVICE dev, ID3D11Resource *source,
       if (!vgpu_set_d3d11_bar_alias(dev, slot, &alias))
          goto done;
    }
-   if (!vgpu_copy_d3d11_bar_blt(slot, interop, image, layout, desc->Width, desc->Height)) {
-      // A failed GPU wait gives no completion guarantee for this slot.
-      CloseHandle(slot->reusable);
-      slot->reusable = NULL;
+   uint64_t writeToken = 0;
+   if (!vgpu_copy_d3d11_bar_blt(slot, interop, source, image, layout, desc->Width, desc->Height, &writeToken))
       goto done;
-   }
 
    VIOGPU_ESCAPE lease = {.Type = VIOGPU_BLT_BAR_LEASE, .DataLength = sizeof(lease.BltBarLease)};
    lease.BltBarLease.LookupCookie = slot->alias.Base.LookupCookie;
@@ -3080,6 +3106,7 @@ vgpu_d3d11_bar_blt(PTRITON_DEVICE dev, ID3D11Resource *source,
    lease.BltBarLease.CompletionEvent = VioGpuUmHandle(slot->reusable);
    lease.BltBarLease.Width = desc->Width;
    lease.BltBarLease.Height = desc->Height;
+   lease.BltBarLease.WriteToken = writeToken;
    const BOOL traceLease = vgpuPresentTraceEnabled();
    LARGE_INTEGER leaseStart, leaseEnd;
    if (traceLease)
@@ -3103,9 +3130,8 @@ done:
 }
 
 D3DKMT_HANDLE
-vgpuBltSource(PTRITON_DEVICE pD, PTRITON_RESOURCE src, BOOL *pAsync)
+vgpuBltSource(PTRITON_DEVICE pD, PTRITON_RESOURCE src)
 {
-   *pAsync = FALSE;
    /* the companion holds the resolved / single-subresource copy of the frame */
    ID3D11Resource *copy_src = src->pPresentCompanion ? src->pPresentCompanion : src->pResource;
    if (!copy_src || !pD->pDev1 || !pD->pCtx1 || !pD->KTCallbacks.pfnAllocateCb ||
@@ -3144,8 +3170,7 @@ vgpuBltSource(PTRITON_DEVICE pD, PTRITON_RESOURCE src, BOOL *pAsync)
       sd.BindFlags = 0;
       sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
       sd.MiscFlags = 0;
-      if (FAILED(ID3D11Device1_CreateTexture2D(pD->pDev1, &sd, NULL, &src->pVgpuStaging)) ||
-          FAILED(ID3D11Device1_CreateTexture2D(pD->pDev1, &sd, NULL, &src->pVgpuStagingPrev))) {
+      if (FAILED(ID3D11Device1_CreateTexture2D(pD->pDev1, &sd, NULL, &src->pVgpuStaging))) {
          vgpuBltSourceRelease(pD, src);
          return 0;
       }
@@ -3155,33 +3180,15 @@ vgpuBltSource(PTRITON_DEVICE pD, PTRITON_RESOURCE src, BOOL *pAsync)
 
    LARGE_INTEGER bt[5];
    QueryPerformanceCounter(&bt[0]);
-   /* Pipelining: after a run of presents less than 50 ms apart, ship the
-    * previous frame, whose copy was flushed a present ago and has finished,
-    * instead of waiting for this one; the frame is shown one present late.
-    * Isolated presents (UI updates) keep waiting, so only the last frame of
-    * an animation can be one frame behind until the window presents again. */
-   static LARGE_INTEGER qpf;
-   if (!qpf.QuadPart)
-      QueryPerformanceFrequency(&qpf);
-   const bool fast = src->vgpuLastBltQpc && bt[0].QuadPart - src->vgpuLastBltQpc < qpf.QuadPart / 20;
-   src->vgpuFastRun = fast ? min(src->vgpuFastRun + 1, 1000u) : 0;
-   src->vgpuLastBltQpc = bt[0].QuadPart;
-   const bool pipelined = vgpu_blt_pipeline() && src->vgpuPrevValid && src->vgpuFastRun >= 8;
-   ID3D11Texture2D *cur = src->pVgpuStaging, *prev = src->pVgpuStagingPrev;
-   ID3D11DeviceContext1_CopySubresourceRegion(pD->pCtx1, (ID3D11Resource *)cur, 0, 0, 0, 0, copy_src, 0, NULL);
-   ID3D11Texture2D *readback = pipelined ? prev : cur;
-   /* this frame's texture becomes the next present's previous frame */
-   src->pVgpuStagingPrev = cur;
-   src->pVgpuStaging = prev;
-   src->vgpuPrevValid = TRUE;
+   ID3D11Resource *readback = (ID3D11Resource *)src->pVgpuStaging;
+   ID3D11DeviceContext1_CopySubresourceRegion(pD->pCtx1, readback, 0, 0, 0, 0, copy_src, 0, NULL);
    D3D11_MAPPED_SUBRESOURCE m;
-   if (FAILED(ID3D11DeviceContext1_Map(pD->pCtx1, (ID3D11Resource *)readback, 0,
+   if (FAILED(ID3D11DeviceContext1_Map(pD->pCtx1, readback, 0,
                                        D3D11_MAP_READ, 0, &m)))
       return 0;
    QueryPerformanceCounter(&bt[1]);
 
-   /* next ring slot: the previous presents' slots may still be waiting in the KMD for DWM's
-    * next frame boundary */
+   /* An earlier present packet can still own its coherent source. */
    const D3DKMT_HANDLE coherent = src->hVgpuCoherent[src->vgpuCoherentNext];
    src->vgpuCoherentNext = (src->vgpuCoherentNext + 1) % VGPU_BLT_SOURCE_RING;
    D3DDDICB_LOCK lock;

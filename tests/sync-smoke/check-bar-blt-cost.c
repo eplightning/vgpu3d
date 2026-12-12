@@ -72,12 +72,13 @@ int main(int argc, char **argv)
 {
     const BOOL resize = argc == 4 && !strcmp(argv[3], "resize");
     const BOOL active = argc == 4 && !strcmp(argv[3], "active");
-    const BOOL valid_args = argc == 3 || resize || active;
+    const BOOL rgba = argc == 4 && !strcmp(argv[3], "rgba");
+    const BOOL valid_args = argc == 3 || resize || active || rgba;
     const BOOL on12 = valid_args && !strcmp(argv[1], "9on12");
     const BOOL use11 = valid_args && !strcmp(argv[1], "11");
     const BOOL uhd = valid_args && !strcmp(argv[2], "4k");
-    if ((!on12 && !use11) || (!uhd && strcmp(argv[2], "1080p"))) {
-        puts("Usage: Check-BarBltCost 11|9on12 1080p|4k [resize|active]");
+    if ((!on12 && !use11) || (rgba && !use11) || (!uhd && strcmp(argv[2], "1080p"))) {
+        puts("Usage: Check-BarBltCost 11|9on12 1080p|4k [resize|active|rgba]");
         return 2;
     }
 
@@ -114,8 +115,9 @@ int main(int argc, char **argv)
     int result = 1;
     BOOL timer = FALSE;
     if (use11) {
+        const DXGI_FORMAT format = rgba ? DXGI_FORMAT_R8G8B8A8_UNORM : DXGI_FORMAT_B8G8R8A8_UNORM;
         const DXGI_SWAP_CHAIN_DESC desc = {
-            .BufferDesc = {.Width = width, .Height = height, .Format = DXGI_FORMAT_B8G8R8A8_UNORM},
+            .BufferDesc = {.Width = width, .Height = height, .Format = format},
             .SampleDesc.Count = 1, .BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT, .BufferCount = 1,
             .OutputWindow = window, .Windowed = TRUE, .SwapEffect = DXGI_SWAP_EFFECT_DISCARD,
         };

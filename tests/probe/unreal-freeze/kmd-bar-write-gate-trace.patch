@@ -1,0 +1,20 @@
+--- a/viogpu/viogpu3d/viogpu_command.cpp
++++ b/viogpu/viogpu3d/viogpu_command.cpp
+@@ -279,6 +279,8 @@
+         const ULONGLONG token = m_BarBltSource->BarWriteToken();
+         if (token)
+         {
++            if (g_VioGpuBltImportTrace)
++                EtwWriteString(g_VioGpuBltImportTrace, 4, 0, NULL, L"bar-blt write gate entered");
+             AddPending();
+             m_pCommander->ParkTerminalWait(this, VioGpuCommander::ParkedWait::BarWrite);
+             m_pAdapter->GateConsume(token, BarWriteCb, this, m_FenceId, m_BarBltSource->BarWriteOwner());
+@@ -912,5 +914,8 @@
+ {
+     auto *self = static_cast<VioGpuCommand *>(command);
+     self->m_BarWriteReady = ready != NULL;
++    if (g_VioGpuBltImportTrace)
++        EtwWriteString(g_VioGpuBltImportTrace, 4, 0, NULL,
++                       self->m_BarWriteReady ? L"bar-blt write gate ready" : L"bar-blt write gate failed");
+     QueueRunningCb(command, NULL, NULL);
+ }

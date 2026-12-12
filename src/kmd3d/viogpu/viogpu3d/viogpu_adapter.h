@@ -802,14 +802,19 @@ class VioGpuAdapter final : public HandleBase<"VIOGADAP"_M, VioGpuAdapter>, IVio
         VioGpuAdapter *pAdapter;
         ULONGLONG Token;
         BOOLEAN Fired;
+        HANDLE Owner; // non-null for BAR write gates
+
+        BOOLEAN Succeeded;
         BOOLEAN Consumed;
         BOOLEAN Expired;      // deadline completed the parked consumers early
         ULONGLONG ParkTime;   // KeQueryInterruptTime at first consumer park; 0 = none
         ULONGLONG FiredAt;    // KeQueryInterruptTime of a fire nobody had consumed yet
         LIST_ENTRY Consumers; // GATE_CONSUMER
     };
-    NTSTATUS GateArm(class VioGpuDevice *pDevice, ULONG ringIdx, ULONGLONG *outToken);
-    void GateConsume(ULONGLONG token, void (*cb)(void *, void *, void *), void *ctx, UINT fenceId);
+    NTSTATUS GateArm(class VioGpuDevice *pDevice, ULONG ringIdx, ULONGLONG *outToken,
+                     const VIOGPU_QUEUE_MARKER_REQ *marker = NULL);
+    void GateConsume(ULONGLONG token, void (*cb)(void *, void *, void *), void *ctx, UINT fenceId,
+                     HANDLE owner = NULL);
     static void GateFenceCb(void *ctx, void *, void *);
 
     // Parked-gate deadline.  A gate token fires only if its host render

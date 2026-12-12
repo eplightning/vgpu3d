@@ -1,10 +1,11 @@
-param([switch]$ResizeOnly, [switch]$DefaultOnly)
+param([switch]$ResizeOnly, [switch]$DefaultOnly, [switch]$AsyncCheck, [switch]$CurrentFrame)
 $ErrorActionPreference = 'Stop'
 $isAdmin = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
     [Security.Principal.WindowsBuiltInRole]::Administrator)
 if ($isAdmin) { throw 'Run from the regular desktop. Only the recorder needs elevation.' }
 
-$expectedVersion = if ($DefaultOnly) { '1.0.26335.2517' } else { '1.0.26335.2516' }
+if ($AsyncCheck -or $CurrentFrame) { $DefaultOnly = $true }
+$expectedVersion = if ($CurrentFrame) { '1.0.26335.2519' } elseif ($AsyncCheck) { '1.0.26335.2518' } elseif ($DefaultOnly) { '1.0.26335.2517' } else { '1.0.26335.2516' }
 if ($DefaultOnly) {
     Remove-Item Env:VGPU_BLT_BAR,Env:VGPU_BLT_BAR_REUSE,Env:VGPU_BLT_BAR_FAIL_ALLOC,Env:VGPU_BLT_BAR_PROBE -ErrorAction SilentlyContinue
 }
@@ -20,7 +21,7 @@ if (!(Get-Adapter)) { throw "Expected a healthy VirtIO GPU adapter on $expectedV
 $ready = Join-Path $env:TEMP ('vgpu-bar-qual-' + [Guid]::NewGuid().ToString('N') + '.ready')
 $recorder = Join-Path $PSScriptRoot 'Capture-UnrealFreeze.ps1'
 $argsLine = '-NoProfile -ExecutionPolicy Bypass -File "{0}" -Seconds 125 -PresentRoute -RestartBarAdapter -ReadyFile "{1}" -ImageName Check-BarBltQual-x64' -f $recorder,$ready
-if ($DefaultOnly) {
+if ($DefaultOnly -and !$AsyncCheck) {
     $argsLine = $argsLine.Replace('-Seconds 125', '-Seconds 75').Replace(' -RestartBarAdapter', '')
 } elseif ($ResizeOnly) {
     $argsLine = $argsLine.Replace('-Seconds 125', '-Seconds 60').Replace(' -RestartBarAdapter', '')
@@ -83,6 +84,9 @@ try {
             foreach ($api in '11','9on12') {
                 foreach ($size in '1080p','4k') {
                     if (!(Run-Probe $arch "$arch-$api-$size-default" "$api $size" $false $false)) { $pass = $false }
+                    if ($CurrentFrame -and $api -eq '11') {
+                        if (!(Run-Probe $arch "$arch-$api-$size-coherent" "$api $size rgba" $false $false)) { $pass = $false }
+                    }
                 }
                 if (!(Run-Probe $arch "$arch-$api-resize-default" "$api 1080p resize" $false $false)) { $pass = $false }
             }
@@ -103,7 +107,9 @@ try {
                 if (!(Run-Probe $arch "$arch-$api-allocation-failure" "$api 1080p" $true $true)) { $pass = $false }
             }
         }
+    }
 
+    if (!$DefaultOnly -or $AsyncCheck) {
         foreach ($api in '11','9on12') {
             $name = "x64-$api-active"
             $active += @{ Name = $name; Proc = (Start-Probe 'x64' $name "$api 1080p active" $true $false) }
