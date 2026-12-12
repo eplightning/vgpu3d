@@ -62,7 +62,7 @@ capture_thread(void *arg)
     HBITMAP bmp = CreateDIBSection(screen, &bi, DIB_RGB_COLORS, &bits, NULL, 0);
     SelectObject(mem, bmp);
     Sleep(1500);
-    int saved = 0;
+    int saved = 0, covered = 0;
     while (!g_stop) {
         BitBlt(mem, 0, 0, w, h, screen, o.x, o.y, SRCCOPY);
         GdiFlush();
@@ -78,6 +78,8 @@ capture_thread(void *arg)
                     other++;
                 n++;
             }
+        POINT center = { o.x + w / 2, o.y + h / 2 };
+        covered += WindowFromPoint(center) != g_hwnd;
         g_captures++;
         g_other += other > n / 2;
         if (red > n / 33 && blue > n / 33) {
@@ -94,6 +96,7 @@ capture_thread(void *arg)
         }
         Sleep(10);
     }
+    printf("Window center covered in %d of %ld captures\n", covered, g_captures);
     DeleteObject(bmp);
     DeleteDC(mem);
     ReleaseDC(NULL, screen);

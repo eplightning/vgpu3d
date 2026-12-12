@@ -2562,14 +2562,17 @@ vgpuPresentTailStats(BOOL windowed, const LARGE_INTEGER *t1, const LARGE_INTEGER
    }
 }
 
-/* Per-process present statistics, logged every 600 windowed presents: count by
- * DXGI present flags, average FlushAndGate (GPU wait) time and the gap between
- * presents. */
+static LONG vgpu_blt_pool_fallbacks;
+
 void
-vgpuPresentStats(UINT flags, BOOL windowed, const LARGE_INTEGER *t0, const LARGE_INTEGER *t1)
+vgpuPresentStats(UINT flags, PTRITON_RESOURCE src, BOOL readback, BOOL relay,
+                 const LARGE_INTEGER *t0, const LARGE_INTEGER *t1)
 {
+   const BOOL windowed = !src->IsPresentable;
    if (windowed && vgpuPresentTraceEnabled())
-      vgpuPresentTrace(L"Blt11 prepare flags=0x%x ticks=%lld", flags, t1->QuadPart - t0->QuadPart);
+      vgpuPresentTrace(L"Blt11 prepare flags=0x%x ticks=%lld route=%ls size=%ux%u fmt=%u",
+                       flags, t1->QuadPart - t0->QuadPart, readback ? L"readback" : relay ? L"relay" : L"direct",
+                       src->Width, src->Height, src->Format);
    static LARGE_INTEGER freq, last;
    static double gate, gap;
    static UINT n, blt, flip, other;
@@ -2607,7 +2610,9 @@ vgpuPresentStats(UINT flags, BOOL windowed, const LARGE_INTEGER *t0, const LARGE
    else
       other++;
    if (++n == vgpu_stats_every()) {
-      TR_LOG("vgpu: present stats n=%u blt=%u flip=%u other=%u avg us: gate=%u gap=%u", n, blt, flip, other,
+      const LONG fallbacks = InterlockedExchange(&vgpu_blt_pool_fallbacks, 0);
+      TR_LOG("vgpu: present stats n=%u blt=%u flip=%u other=%u pool_fallback=%ld avg us: gate=%u gap=%u",
+             n, blt, flip, other, fallbacks,
              (UINT)(gate / n), (UINT)(gap / (n - 1)));
       gate = gap = 0;
       n = blt = flip = other = 0;
@@ -3078,6 +3083,7 @@ vgpu_d3d11_bar_blt(PTRITON_DEVICE dev, ID3D11Resource *source,
          index = i;
    }
    if (!slot && (largerBusy || index == ARRAYSIZE(dev->barBlts))) {
+      InterlockedIncrement(&vgpu_blt_pool_fallbacks);
       if (vgpuPresentTraceEnabled())
          vgpuPresentTrace(L"Blt11 pool fallback size=%ux%u reason=no-retired-slot", desc->Width, desc->Height);
       return 0;
@@ -3105,6 +3111,7 @@ vgpu_d3d11_bar_blt(PTRITON_DEVICE dev, ID3D11Resource *source,
       struct vgpu_bar_blt *old = dev->barBlts[index];
       slot = vgpu_init_d3d11_bar_blt(dev, interop, capacityWidth, capacityHeight, desc->Width, desc->Height);
       if (!slot) {
+         InterlockedIncrement(&vgpu_blt_pool_fallbacks);
          if (vgpuPresentTraceEnabled())
             vgpuPresentTrace(L"Blt11 pool fallback size=%ux%u reason=allocation", desc->Width, desc->Height);
          goto done;

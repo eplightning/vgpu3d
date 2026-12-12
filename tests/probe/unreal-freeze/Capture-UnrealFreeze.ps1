@@ -2,6 +2,7 @@ param(
     [ValidateRange(20, 1800)][int]$Seconds = 180,
     [switch]$Recover,
     [switch]$PresentRoute,
+    [switch]$FlipCheck,
     [string]$ReadyFile,
     [string]$ImageName,
     [switch]$RestartBarAdapter
@@ -69,12 +70,13 @@ public static extern uint GetWindowThreadProcessId(System.IntPtr window, out uin
 }
 
 $adapter = Get-CimInstance Win32_VideoController | Where-Object {
-    $_.PNPDeviceID -like 'PCI\VEN_1AF4&DEV_1050*' -and $_.DriverVersion -in '1.0.26335.2501','1.0.26335.2502','1.0.26335.2503','1.0.26335.2504','1.0.26335.2505','1.0.26335.2506','1.0.26335.2507','1.0.26335.2508','1.0.26335.2509','1.0.26335.2511','1.0.26335.2512','1.0.26335.2513','1.0.26335.2514','1.0.26335.2515','1.0.26335.2516','1.0.26335.2517','1.0.26335.2518','1.0.26335.2519','1.0.26335.2520','1.0.26335.2521','1.0.26335.2522','1.0.26335.2526' -and
+    $_.PNPDeviceID -like 'PCI\VEN_1AF4&DEV_1050*' -and $_.DriverVersion -in '1.0.26335.2501','1.0.26335.2502','1.0.26335.2503','1.0.26335.2504','1.0.26335.2505','1.0.26335.2506','1.0.26335.2507','1.0.26335.2508','1.0.26335.2509','1.0.26335.2511','1.0.26335.2512','1.0.26335.2513','1.0.26335.2514','1.0.26335.2515','1.0.26335.2516','1.0.26335.2517','1.0.26335.2518','1.0.26335.2519','1.0.26335.2520','1.0.26335.2521','1.0.26335.2522','1.0.26335.2526','1.0.26335.2527','1.0.26335.2528' -and
     $_.ConfigManagerErrorCode -eq 0
 } | Select-Object -First 1
-if (!$adapter) { throw 'Expected a healthy VirtIO GPU adapter on a .2501 through .2522 or .2526 diagnostic build.' }
+if (!$adapter) { throw 'Expected a healthy VirtIO GPU adapter on a .2501 through .2522, .2526 through .2528 diagnostic build.' }
 
-$folder = Join-Path $desktop ('vgpu-unreal-freeze-{0:yyyyMMdd-HHmmss-fff}' -f (Get-Date))
+$prefix = if ($FlipCheck) { 'vgpu-flip' } else { 'vgpu-unreal-freeze' }
+$folder = Join-Path $desktop ('{0}-{1:yyyyMMdd-HHmmss-fff}' -f $prefix,(Get-Date))
 New-Item -ItemType Directory -Path $folder | Out-Null
 $session = "VgpuUnrealImport-$PID"
 $startUtc = NowUtc
@@ -98,6 +100,7 @@ $presentRecorder = $null
 if (Test-Path -LiteralPath $presentMon) {
     $argsLine = '--qpc_time --v2_metrics --no_console_stats --timed {0} --terminate_after_timed --session_name "{1}" --output_file "{2}"' -f
         $Seconds,"$session-Presents",(Join-Path $folder 'presents.csv')
+    if ($FlipCheck) { $argsLine = $argsLine.Replace('--v2_metrics', '--v1_metrics') }
     try {
         $presentRecorder = Start-Process -FilePath $presentMon -ArgumentList $argsLine -PassThru -NoNewWindow `
             -RedirectStandardOutput (Join-Path $folder 'presentmon.stdout.txt') `
