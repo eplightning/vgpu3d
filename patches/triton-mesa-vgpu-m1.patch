@@ -3367,7 +3367,7 @@ diff --git a/src/virtio/neptune/triton/tritonPresent12.c b/src/virtio/neptune/tr
 +    if (canReadback && (nv12 || stagedBgrx || stagedRgb10 || stagedBar8)) {
 +        pOut->hSrcAllocation = 0;
 +        const ULONGLONG cookie = t12MintAllocCookie();
-+        HRESULT hr = stagedBar8 ? vgpuRecordLegacyBlt(l, src, cookie, &pOut->hSrcAllocation)
++        HRESULT hr = (stagedBar8 || stagedRgb10) ? vgpuRecordLegacyBlt(l, src, cookie, &pOut->hSrcAllocation)
 +                               : vgpuRecordBlt(l, src, cookie, &pOut->hSrcAllocation);
 +        if (FAILED(hr)) {
 +            TR_LOG("12.Blt: record failed hr=0x%08lx", (unsigned long)hr);

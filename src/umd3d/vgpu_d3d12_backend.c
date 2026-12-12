@@ -18,28 +18,10 @@
 #include "triton_log.h"
 #include "vgpu_blt.h"
 #include "vgpu_blt_pixels.h"
+#include "vgpu_rgb10.h"
 #include "vgpu_fence_relay.h"
 
-typedef struct vgpu_vk_interop vgpu_vk_interop;
-typedef struct {
-   HRESULT (STDMETHODCALLTYPE *QueryInterface)(vgpu_vk_interop *, REFIID, void **);
-   ULONG (STDMETHODCALLTYPE *AddRef)(vgpu_vk_interop *);
-   ULONG (STDMETHODCALLTYPE *Release)(vgpu_vk_interop *);
-   HRESULT (STDMETHODCALLTYPE *GetDXGIAdapter)(vgpu_vk_interop *, REFIID, void **);
-   HRESULT (STDMETHODCALLTYPE *GetInstanceExtensions)(vgpu_vk_interop *, UINT *, const char **);
-   HRESULT (STDMETHODCALLTYPE *GetDeviceExtensions)(vgpu_vk_interop *, UINT *, const char **);
-   HRESULT (STDMETHODCALLTYPE *GetDeviceFeatures)(vgpu_vk_interop *, const VkPhysicalDeviceFeatures2 **);
-   HRESULT (STDMETHODCALLTYPE *GetVulkanHandles)(vgpu_vk_interop *, VkInstance *, VkPhysicalDevice *, VkDevice *);
-   HRESULT (STDMETHODCALLTYPE *GetVulkanQueueInfo)(vgpu_vk_interop *, ID3D12CommandQueue *, VkQueue *, UINT32 *);
-   void (STDMETHODCALLTYPE *GetVulkanImageLayout)(vgpu_vk_interop *, ID3D12Resource *, D3D12_RESOURCE_STATES, VkImageLayout *);
-   HRESULT (STDMETHODCALLTYPE *GetVulkanResourceInfo)(vgpu_vk_interop *, ID3D12Resource *, UINT64 *, UINT64 *);
-   HRESULT (STDMETHODCALLTYPE *LockCommandQueue)(vgpu_vk_interop *, ID3D12CommandQueue *);
-   HRESULT (STDMETHODCALLTYPE *UnlockCommandQueue)(vgpu_vk_interop *, ID3D12CommandQueue *);
-} vgpu_vk_interop_vtbl;
-
-struct vgpu_vk_interop {
-   const vgpu_vk_interop_vtbl *lpVtbl;
-};
+#include "vgpu_rgb10_d3d12.h"
 
 static const GUID vgpu_IID_ID3D12DXVKInteropDevice = {
    0x39da4e09, 0xbd1c, 0x4198, {0x9f, 0xae, 0x86, 0xbb, 0xe3, 0xbe, 0x41, 0xfd},
@@ -611,6 +593,7 @@ npt_D3D12SerializeVersionedRootSignature(const D3D12_VERSIONED_ROOT_SIGNATURE_DE
 }
 
 struct vgpu_bar_readback {
+   struct vgpu_rgb10 rgb10;
    ID3D12Resource *buffer;
    D3DKMT_HANDLE allocation;
    HANDLE retired;
@@ -688,6 +671,7 @@ vgpu_destroy_bar_readback(PTRITON12_DEVICE dev, struct vgpu_bar_readback *slot)
    if (slot->allocation && vgpuPresentTraceEnabled())
       vgpuPresentTrace(L"Blt12 pool destroy allocation=0x%x serial=%llu", slot->allocation, slot->serial);
    triton12DeallocateKM(dev, &slot->allocation);
+   vgpu_rgb10_destroy(&slot->rgb10);
    if (slot->buffer)
       ID3D12Resource_Release(slot->buffer);
    if (slot->retired)
@@ -901,8 +885,9 @@ vgpu_bar_readback_matches(const struct vgpu_bar_readback *slot, const struct vgp
 }
 
 static BOOL
-vgpu_acquire_bar_readback(PTRITON12_DEVICE dev, struct vgpu_blt_frame *frame, UINT width, UINT height)
+vgpu_acquire_bar_readback(PTRITON12_LIST list, ID3D12Resource *source, struct vgpu_blt_frame *frame, UINT width, UINT height)
 {
+   PTRITON12_DEVICE dev = list->pDev;
    struct vgpu_bar_readback *slot = NULL, *evicted = NULL;
    UINT index = ARRAYSIZE(dev->barReadbacks);
    BOOL fresh = FALSE;
@@ -980,6 +965,21 @@ vgpu_acquire_bar_readback(PTRITON12_DEVICE dev, struct vgpu_blt_frame *frame, UI
       slot->alias = alias;
    }
 
+   struct vgpu_rgb10_batch batch = {0};
+   if (frame->srcFormat == DXGI_FORMAT_R10G10B10A2_UNORM &&
+       !vgpu_begin_rgb10(dev->pDev, (ID3D12GraphicsCommandList *)list->pList, source, slot->buffer,
+                          &slot->rgb10, &slot->layout, &batch)) {
+      frame->bar = FALSE;
+      frame->readback = NULL;
+      frame->allocation = 0;
+      EnterCriticalSection(&dev->QueueLock);
+      slot->inUse = FALSE;
+      LeaveCriticalSection(&dev->QueueLock);
+      if (vgpuPresentTraceEnabled())
+         vgpuPresentTrace(L"Blt12 RGB10 fallback reason=interop");
+      return FALSE;
+   }
+
    VIOGPU_ESCAPE lease = { .Type = VIOGPU_BLT_BAR_LEASE, .DataLength = sizeof(lease.BltBarLease) };
    lease.BltBarLease.Allocation = slot->allocation;
    lease.BltBarLease.LookupCookie = slot->alias.Base.LookupCookie;
@@ -988,6 +988,16 @@ vgpu_acquire_bar_readback(PTRITON12_DEVICE dev, struct vgpu_blt_frame *frame, UI
    lease.BltBarLease.Width = width;
    lease.BltBarLease.Height = height;
    const HRESULT hr = tritonKmEscape(&dev->Km, &lease);
+   if (batch.interop) {
+      if (SUCCEEDED(hr)) {
+         vgpu_rgb10_record(&slot->rgb10, batch.cmd, batch.image, batch.layout, batch.buffer,
+                           batch.offset, slot->layout.Footprint.RowPitch, width, height);
+         if (vgpuPresentTraceEnabled())
+            vgpuPresentTrace(L"Blt12 RGB10 GPU size=%ux%u", width, height);
+      }
+      batch.interop->lpVtbl->EndVkCommandBufferInterop(batch.interop, (ID3D12CommandList *)list->pList);
+      batch.interop->lpVtbl->Release(batch.interop);
+   }
    if (FAILED(hr)) {
       frame->bar = FALSE;
       frame->readback = NULL;
@@ -1067,8 +1077,11 @@ vgpu_record_blt(PTRITON12_LIST list, PTRITON12_RESOURCE src, ULONGLONG cookie, D
    buf.Width = size;
    buf.Height = buf.DepthOrArraySize = buf.MipLevels = buf.SampleDesc.Count = 1;
    buf.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-   if (tryBar)
-      vgpu_acquire_bar_readback(dev, frame, (UINT)tex.Width, tex.Height);
+   const BOOL rgb10 = tex.Format == DXGI_FORMAT_R10G10B10A2_UNORM;
+   if (tryBar && (tex.Format == DXGI_FORMAT_B8G8R8A8_UNORM || tex.Format == DXGI_FORMAT_B8G8R8X8_UNORM ||
+                  (rgb10 && vgpu_rgb10_enabled() && tex.Layout == D3D12_TEXTURE_LAYOUT_UNKNOWN &&
+                   tex.Width <= 4096 && tex.Height <= 4096)))
+      vgpu_acquire_bar_readback(list, src->pResource, frame, (UINT)tex.Width, tex.Height);
    if (!frame->bar)
       frame->readback = vgpu_take_readback(dev, size, &frame->capacity);
    if (!frame->readback) {
@@ -1090,7 +1103,8 @@ vgpu_record_blt(PTRITON12_LIST list, PTRITON12_RESOURCE src, ULONGLONG cookie, D
    from.pResource = src->pResource;
    to.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
    to.pResource = frame->readback;
-   for (UINT plane = 0; plane < planes; ++plane) {
+   const UINT copyPlanes = frame->bar && rgb10 ? 0 : planes;
+   for (UINT plane = 0; plane < copyPlanes; ++plane) {
       from.SubresourceIndex = plane;
       to.PlacedFootprint = frame->footprints[plane];
       ID3D12GraphicsCommandList_CopyTextureRegion(list->pList, &to, 0, 0, 0, &from, NULL);

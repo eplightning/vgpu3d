@@ -33,6 +33,7 @@
 #include "vgpu_fence_relay.h"
 #define VK_USE_PLATFORM_WIN32_KHR
 #include <vulkan/vulkan.h>
+#include "vgpu_rgb10.h"
 
 static HMODULE g_self;
 static INIT_ONCE present_trace_once = INIT_ONCE_STATIC_INIT;
@@ -2704,6 +2705,7 @@ vgpu_blt_coherent_alloc(PTRITON_DEVICE pD, UINT width, UINT height)
 typedef NTSTATUS (WINAPI *vgpu_mark_bar_write)(VkQueue, uint64_t *);
 
 struct vgpu_bar_blt {
+   struct vgpu_rgb10 rgb10;
    UINT width, height;
    VkDevice device;
    VkQueue queue;
@@ -2792,6 +2794,7 @@ vgpu_destroy_d3d11_bar_blt(PTRITON_DEVICE dev, struct vgpu_bar_blt *slot)
       if (slot->handle) ((PFN_##name)slot->get_proc(d, #name))(d, slot->handle, NULL)
       BAR_DESTROY(vkDestroyFence, fence);
       BAR_DESTROY(vkDestroyCommandPool, pool);
+      vgpu_rgb10_destroy(&slot->rgb10);
       BAR_DESTROY(vkDestroyBuffer, buffer);
       BAR_DESTROY(vkFreeMemory, memory);
 #undef BAR_DESTROY
@@ -2943,7 +2946,7 @@ fail:
 
 static BOOL
 vgpu_copy_d3d11_bar_blt(struct vgpu_bar_blt *slot, vgpu_interop *interop, ID3D11Resource *source,
-                       VkImage image, VkImageLayout layout, UINT width, UINT height, uint64_t *token)
+                       VkImage image, VkImageLayout layout, UINT width, UINT height, BOOL rgb10, uint64_t *token)
 {
    const VkDevice d = slot->device;
 #define BAR_LOAD(name) PFN_##name name = (PFN_##name)slot->get_proc(d, #name); if (!name) return FALSE
@@ -2965,31 +2968,35 @@ vgpu_copy_d3d11_bar_blt(struct vgpu_bar_blt *slot, vgpu_interop *interop, ID3D11
        vkBeginCommandBuffer(cmd, &begin) != VK_SUCCESS)
       return FALSE;
 
-   VkImageMemoryBarrier transition = {
-      .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-      .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
-      .oldLayout = layout, .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-      .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-      .image = image, .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
-   };
-   vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
-                        0, NULL, 0, NULL, 1, &transition);
-   const VkBufferImageCopy copy = {
-      .bufferRowLength = slot->width,
-      .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {width, height, 1},
-   };
-   vkCmdCopyImageToBuffer(cmd, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, slot->buffer, 1, &copy);
-   const VkMemoryBarrier host = {
-      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-      .dstAccessMask = VK_ACCESS_HOST_READ_BIT,
-   };
-   transition.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-   transition.newLayout = layout;
-   transition.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-   transition.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
-   vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                        VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, 0,
-                        1, &host, 0, NULL, 1, &transition);
+   if (rgb10) {
+      vgpu_rgb10_record(&slot->rgb10, cmd, image, layout, slot->buffer, 0, slot->width * 4, width, height);
+   } else {
+      VkImageMemoryBarrier transition = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+         .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+         .oldLayout = layout, .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .image = image, .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+      };
+      vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+                           0, NULL, 0, NULL, 1, &transition);
+      const VkBufferImageCopy copy = {
+         .bufferRowLength = slot->width,
+         .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {width, height, 1},
+      };
+      vkCmdCopyImageToBuffer(cmd, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, slot->buffer, 1, &copy);
+      const VkMemoryBarrier host = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+         .dstAccessMask = VK_ACCESS_HOST_READ_BIT,
+      };
+      transition.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+      transition.newLayout = layout;
+      transition.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+      transition.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+      vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                           VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, 0,
+                           1, &host, 0, NULL, 1, &transition);
+   }
    if (vkEndCommandBuffer(cmd) != VK_SUCCESS)
       return FALSE;
 
@@ -3026,8 +3033,9 @@ static D3DKMT_HANDLE
 vgpu_d3d11_bar_blt(PTRITON_DEVICE dev, ID3D11Resource *source,
                    const D3D11_TEXTURE2D_DESC *desc)
 {
+   const BOOL rgb10 = desc->Format == DXGI_FORMAT_R10G10B10A2_UNORM && vgpu_rgb10_enabled();
    if (desc->SampleDesc.Count != 1 || desc->ArraySize != 1 || desc->MipLevels != 1 ||
-       (desc->Format != DXGI_FORMAT_B8G8R8A8_UNORM && desc->Format != DXGI_FORMAT_B8G8R8X8_UNORM) ||
+       (!rgb10 && desc->Format != DXGI_FORMAT_B8G8R8A8_UNORM && desc->Format != DXGI_FORMAT_B8G8R8X8_UNORM) ||
        desc->Width > 4096 || desc->Height > 4096)
       return 0;
 
@@ -3074,7 +3082,8 @@ vgpu_d3d11_bar_blt(PTRITON_DEVICE dev, ID3D11Resource *source,
    VkImageLayout layout;
    VkImageCreateInfo image_info = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
    if (FAILED(surface->lpVtbl->GetVulkanImageInfo(surface, &image, &layout, &image_info)) ||
-       image_info.format != VK_FORMAT_B8G8R8A8_UNORM ||
+       image_info.format != (rgb10 ? VK_FORMAT_A2B10G10R10_UNORM_PACK32 : VK_FORMAT_B8G8R8A8_UNORM) ||
+       (rgb10 && (image_info.tiling != VK_IMAGE_TILING_OPTIMAL || layout == VK_IMAGE_LAYOUT_UNDEFINED)) ||
        !(image_info.usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT))
       goto done;
 
@@ -3095,8 +3104,16 @@ vgpu_d3d11_bar_blt(PTRITON_DEVICE dev, ID3D11Resource *source,
       if (!vgpu_set_d3d11_bar_alias(dev, slot, &alias))
          goto done;
    }
+   if (rgb10 && !slot->rgb10.image) {
+      VkInstance instance;
+      VkPhysicalDevice physical;
+      VkDevice device;
+      interop->lpVtbl->GetVulkanHandles(interop, &instance, &physical, &device);
+      if (!vgpu_rgb10_init(&slot->rgb10, instance, physical, device, slot->width, slot->height))
+         goto done;
+   }
    uint64_t writeToken = 0;
-   if (!vgpu_copy_d3d11_bar_blt(slot, interop, source, image, layout, desc->Width, desc->Height, &writeToken))
+   if (!vgpu_copy_d3d11_bar_blt(slot, interop, source, image, layout, desc->Width, desc->Height, rgb10, &writeToken))
       goto done;
 
    VIOGPU_ESCAPE lease = {.Type = VIOGPU_BLT_BAR_LEASE, .DataLength = sizeof(lease.BltBarLease)};
@@ -3119,6 +3136,8 @@ vgpu_d3d11_bar_blt(PTRITON_DEVICE dev, ID3D11Resource *source,
    }
    if (SUCCEEDED(leaseHr)) {
       result = slot->allocation;
+      if (rgb10 && vgpuPresentTraceEnabled())
+         vgpuPresentTrace(L"Blt11 RGB10 GPU size=%ux%u", desc->Width, desc->Height);
       if (vgpuPresentTraceEnabled())
          vgpuPresentTrace(L"BAR D3D11 frame allocation=0x%x size=%ux%u capacity=%ux%u serial=%llu",
                           result, desc->Width, desc->Height, slot->width, slot->height, slot->serial);

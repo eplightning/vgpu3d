@@ -69,10 +69,10 @@ public static extern uint GetWindowThreadProcessId(System.IntPtr window, out uin
 }
 
 $adapter = Get-CimInstance Win32_VideoController | Where-Object {
-    $_.PNPDeviceID -like 'PCI\VEN_1AF4&DEV_1050*' -and $_.DriverVersion -in '1.0.26335.2501','1.0.26335.2502','1.0.26335.2503','1.0.26335.2504','1.0.26335.2505','1.0.26335.2506','1.0.26335.2507','1.0.26335.2508','1.0.26335.2509','1.0.26335.2511','1.0.26335.2512','1.0.26335.2513','1.0.26335.2514','1.0.26335.2515','1.0.26335.2516','1.0.26335.2517','1.0.26335.2518','1.0.26335.2519' -and
+    $_.PNPDeviceID -like 'PCI\VEN_1AF4&DEV_1050*' -and $_.DriverVersion -in '1.0.26335.2501','1.0.26335.2502','1.0.26335.2503','1.0.26335.2504','1.0.26335.2505','1.0.26335.2506','1.0.26335.2507','1.0.26335.2508','1.0.26335.2509','1.0.26335.2511','1.0.26335.2512','1.0.26335.2513','1.0.26335.2514','1.0.26335.2515','1.0.26335.2516','1.0.26335.2517','1.0.26335.2518','1.0.26335.2519','1.0.26335.2520','1.0.26335.2521','1.0.26335.2522' -and
     $_.ConfigManagerErrorCode -eq 0
 } | Select-Object -First 1
-if (!$adapter) { throw 'Expected a healthy VirtIO GPU adapter on a .2501 through .2519 diagnostic build.' }
+if (!$adapter) { throw 'Expected a healthy VirtIO GPU adapter on a .2501 through .2522 diagnostic build.' }
 
 $folder = Join-Path $desktop ('vgpu-unreal-freeze-{0:yyyyMMdd-HHmmss-fff}' -f (Get-Date))
 New-Item -ItemType Directory -Path $folder | Out-Null
