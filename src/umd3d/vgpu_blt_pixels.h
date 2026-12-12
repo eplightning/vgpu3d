@@ -24,4 +24,16 @@ static inline void vgpu_r10g10b10a2_to_bgra8(uint8_t *dst, const uint8_t *src, u
    }
 }
 
+
+static inline void
+vgpu_rgba_to_bgra(uint8_t *dst, const uint8_t *src, unsigned width)
+{
+   const uint32_t *in = (const uint32_t *)src;
+   uint32_t *out = (uint32_t *)dst;
+   for (unsigned x = 0; x < width; ++x) {
+      const uint32_t p = in[x];
+      out[x] = (p & 0xff00ff00u) | ((p & 0xffu) << 16) | ((p >> 16) & 0xffu);
+   }
+}
+
 #endif

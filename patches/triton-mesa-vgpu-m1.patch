@@ -3326,7 +3326,7 @@ diff --git a/src/virtio/neptune/triton/tritonPresent12.c b/src/virtio/neptune/tr
          HRESULT hr = E_INVALIDARG;
          BOOL resolvable = desc.SampleDesc.Count <= 1;
          if (!resolvable) {
-@@ -523,24 +601,68 @@
+@@ -523,24 +601,72 @@
      static LONG s_presentN;
      LONG n = InterlockedIncrement(&s_presentN);
  
@@ -3363,6 +3363,10 @@ diff --git a/src/virtio/neptune/triton/tritonPresent12.c b/src/virtio/neptune/tr
 +    const BOOL stagedBar8 = canReadback &&
 +        (stagedBgrx || (!pArgs->OptimizeForComposition &&
 +                        (src->Desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM ||
++                         src->Desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB ||
++                         src->Desc.Format == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB ||
++                         src->Desc.Format == DXGI_FORMAT_R8G8B8A8_UNORM ||
++                         src->Desc.Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB ||
 +                         src->Desc.Format == DXGI_FORMAT_B8G8R8X8_UNORM)));
 +    if (canReadback && (nv12 || stagedBgrx || stagedRgb10 || stagedBar8)) {
 +        pOut->hSrcAllocation = 0;
@@ -3407,7 +3411,7 @@ diff --git a/src/virtio/neptune/triton/tritonPresent12.c b/src/virtio/neptune/tr
              t12PresentCompanionCopy(q, src);
              /* A blt present's copy went to the host queue directly, past
               * the gate ExecuteCommandLists would have submitted behind it;
-@@ -597,15 +719,15 @@
+@@ -597,15 +723,15 @@
       * carries a multi-ms floor, which polling the value on 1 ms slices
       * undercuts.  The wait is bounded so a lost completion degrades to a
       * late frame rather than a hung present. */
@@ -3426,7 +3430,7 @@ diff --git a/src/virtio/neptune/triton/tritonPresent12.c b/src/virtio/neptune/tr
          BOOL already = TRUE, gated = FALSE, timedOut = FALSE;
          if (SUCCEEDED(shr) && done < v) {
              already = FALSE;
-@@ -618,7 +740,8 @@
+@@ -618,7 +744,8 @@
              WaitForSingleObject(q->hPresentArmEvent, 0);
              ehr = ID3D12Fence_SetEventOnCompletion(q->pDrainFence, v,
                                                     q->hPresentArmEvent);
@@ -3436,7 +3440,7 @@ diff --git a/src/virtio/neptune/triton/tritonPresent12.c b/src/virtio/neptune/tr
              /* Packet gate: ask the KMD to park the flip present's own DMA
               * packet on the token the arm just stamped, so the frame-ready
               * signal dxgkrnl/DWM key on stays GPU-true while this thread
-@@ -632,6 +755,8 @@
+@@ -632,6 +759,8 @@
                  esc.DataLength = 0;
                  gated = SUCCEEDED(tritonKmEscape(&q->pDev->Km, &esc));
              }
@@ -3445,7 +3449,7 @@ diff --git a/src/virtio/neptune/triton/tritonPresent12.c b/src/virtio/neptune/tr
              const ULONGLONG deadline = GetTickCount64() + 1000;
              while (!gated && SUCCEEDED(ehr) &&
                     ID3D12Fence_GetCompletedValue(q->pDrainFence) < v) {
-@@ -657,9 +782,12 @@
+@@ -657,9 +786,12 @@
                      WaitForSingleObject(q->hPresentArmEvent, 1);
                  }
              }
@@ -3460,7 +3464,7 @@ diff --git a/src/virtio/neptune/triton/tritonPresent12.c b/src/virtio/neptune/tr
          if (n <= 8 || (n & 255) == 0 || timedOut)
              TR_LOG("12.PresentArm #%ld: tid=%lu v=%llu signal=0x%08lx "
                     "arm=0x%08lx already=%d gated=%d%s", (long)n,
-@@ -675,12 +803,43 @@
+@@ -675,12 +807,43 @@
                      (int)gated);
      }
  

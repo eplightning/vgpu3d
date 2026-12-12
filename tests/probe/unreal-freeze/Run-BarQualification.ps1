@@ -1,12 +1,12 @@
-param([switch]$ResizeOnly, [switch]$DefaultOnly, [switch]$AsyncCheck, [switch]$CurrentFrame, [switch]$Rgb10, [switch]$Rgb10Default)
+param([switch]$ResizeOnly, [switch]$DefaultOnly, [switch]$AsyncCheck, [switch]$CurrentFrame, [switch]$Rgb10, [switch]$Rgb10Default, [switch]$Growth)
 $ErrorActionPreference = 'Stop'
 $isAdmin = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
     [Security.Principal.WindowsBuiltInRole]::Administrator)
 if ($isAdmin) { throw 'Run from the regular desktop. Only the recorder needs elevation.' }
 
 if ($Rgb10Default) { $Rgb10 = $true }
-if ($AsyncCheck -or $CurrentFrame -or $Rgb10) { $DefaultOnly = $true }
-$expectedVersion = if ($Rgb10Default) { '1.0.26335.2522' } elseif ($Rgb10) { '1.0.26335.2520' } elseif ($CurrentFrame) { '1.0.26335.2519' } elseif ($AsyncCheck) { '1.0.26335.2518' } elseif ($DefaultOnly) { '1.0.26335.2517' } else { '1.0.26335.2516' }
+if ($AsyncCheck -or $CurrentFrame -or $Rgb10 -or $Growth) { $DefaultOnly = $true }
+$expectedVersion = if ($Growth) { '1.0.26335.2526' } elseif ($Rgb10Default) { '1.0.26335.2522' } elseif ($Rgb10) { '1.0.26335.2520' } elseif ($CurrentFrame) { '1.0.26335.2519' } elseif ($AsyncCheck) { '1.0.26335.2518' } elseif ($DefaultOnly) { '1.0.26335.2517' } else { '1.0.26335.2516' }
 if ($DefaultOnly) {
     Remove-Item Env:VGPU_BLT_BAR,Env:VGPU_BLT_BAR_REUSE,Env:VGPU_BLT_BAR_FAIL_ALLOC,Env:VGPU_BLT_BAR_PROBE -ErrorAction SilentlyContinue
 }
@@ -22,7 +22,9 @@ if (!(Get-Adapter)) { throw "Expected a healthy VirtIO GPU adapter on $expectedV
 $ready = Join-Path $env:TEMP ('vgpu-bar-qual-' + [Guid]::NewGuid().ToString('N') + '.ready')
 $recorder = Join-Path $PSScriptRoot 'Capture-UnrealFreeze.ps1'
 $argsLine = '-NoProfile -ExecutionPolicy Bypass -File "{0}" -Seconds 125 -PresentRoute -RestartBarAdapter -ReadyFile "{1}" -ImageName Check-BarBltQual-x64' -f $recorder,$ready
-if ($Rgb10) {
+if ($Growth) {
+    $argsLine = $argsLine.Replace(' -RestartBarAdapter', '')
+} elseif ($Rgb10) {
     $argsLine = $argsLine.Replace(' -RestartBarAdapter', '')
     if ($Rgb10Default) { $argsLine = $argsLine.Replace('-Seconds 125', '-Seconds 55') }
 } elseif ($DefaultOnly -and !$AsyncCheck) {
@@ -31,6 +33,7 @@ if ($Rgb10) {
     $argsLine = $argsLine.Replace('-Seconds 125', '-Seconds 60').Replace(' -RestartBarAdapter', '')
 }
 $worker = Start-Process (Join-Path $PSHOME 'powershell.exe') -Verb RunAs -WindowStyle Hidden -ArgumentList $argsLine -PassThru
+$savedStaging = $env:VGPU_BLT_FORCE_STAGING
 $savedRgb10 = $env:VGPU_BLT_RGB10
 $active = @()
 $pass = $true
@@ -65,6 +68,12 @@ function Complete-Probe([Diagnostics.Process]$Process, [string]$Name, [int]$Expe
         Report "$Name timed out"
         return $false
     }
+    if ($Growth -and $Name -like '*-11-bgrx-srgb' -and $Process.ExitCode -eq 77) {
+        $routes.Remove([string]$Process.Id)
+        Get-Content -LiteralPath (Join-Path $folder "$Name.stdout.txt") | ForEach-Object { Report $_ }
+        Report "$Name skipped (no display support)"
+        return $true
+    }
     Report "$Name ExitCode=$($Process.ExitCode) expected=$Expected"
     Get-Content -LiteralPath (Join-Path $folder "$Name.stdout.txt") | ForEach-Object { Report $_ }
     if ($Rgb10 -and $Name -like '*-9on12-*-rgb10-*' -and $Process.ExitCode -eq 77) {
@@ -88,7 +97,54 @@ try {
     $log = Join-Path $folder 'bar-qualification.txt'
     Report "DriverVersion=$expectedVersion Results=$folder"
 
-    if ($Rgb10Default) {
+    if ($Growth) {
+        Remove-Item Env:VGPU_BLT_RGB10 -ErrorAction SilentlyContinue
+        $routes = @{}
+        foreach ($arch in 'x64','x86') {
+            $modes = if ($arch -eq 'x64') { 'bar','staging','staging','bar' } else { 'staging','bar','bar','staging' }
+            $run = 0
+            foreach ($mode in $modes) {
+                $run++
+                $env:VGPU_BLT_FORCE_STAGING = if ($mode -eq 'staging') { '1' } else { '0' }
+                $name = "$arch-11-1080p-$run-$mode"
+                $proc = Start-Probe $arch $name '11 1080p' $false $false
+                try {
+                    $routes[[string]$proc.Id] = $mode
+                    if (!(Complete-Probe $proc $name 0 10000)) { $pass = $false }
+                } finally { $proc.Dispose() }
+            }
+            Remove-Item Env:VGPU_BLT_FORCE_STAGING -ErrorAction SilentlyContinue
+            foreach ($fmt in 'rgba','rgba-srgb','bgra-srgb','bgrx-srgb','rgb10') {
+                $name = "$arch-11-$fmt"
+                $proc = Start-Probe $arch $name "11 1080p $fmt" $false $false
+                try {
+                    $routes[[string]$proc.Id] = 'bar'
+                    if (!(Complete-Probe $proc $name 0 10000)) { $pass = $false }
+                } finally { $proc.Dispose() }
+            }
+            foreach ($api in '11','9on12') {
+                if (!(Run-Probe $arch "$arch-$api-growth" "$api 1080p resize" $false $false)) { $pass = $false }
+            }
+            foreach ($fmt in 'rgba','rgba-srgb','rgb10') {
+                $name = "$arch-interop-$fmt"
+                $options = @{
+                    FilePath = Join-Path $PSScriptRoot "Check-BltInterop-$arch.exe"
+                    WorkingDirectory = $folder
+                    NoNewWindow = $true
+                    PassThru = $true
+                    RedirectStandardOutput = Join-Path $folder "$name.stdout.txt"
+                    RedirectStandardError = Join-Path $folder "$name.stderr.txt"
+                }
+                if ($fmt -ne 'rgb10') { $options.ArgumentList = $fmt }
+                $proc = Start-Process @options
+                try {
+                    $null = $proc.Handle
+                    Report "$name PID=$($proc.Id)"
+                    if (!(Complete-Probe $proc $name 0 10000)) { $pass = $false }
+                } finally { $proc.Dispose() }
+            }
+        }
+    } elseif ($Rgb10Default) {
         foreach ($arch in 'x64','x86') {
             Remove-Item Env:VGPU_BLT_RGB10 -ErrorAction SilentlyContinue
             foreach ($size in '1080p','4k') {
@@ -137,7 +193,7 @@ try {
             if ([string](Get-Content (Join-Path $folder 'flip.stdout.txt') -Raw) -notmatch 'Visible colors: red=[1-9][0-9]* blue=[1-9][0-9]*') { $pass = $false }
         } finally { $flip.Dispose() }
         Report 'Pixel checks only. Verify the GPU route separately in blt-import.xml.'
-    } elseif ($DefaultOnly) {
+    } elseif ($DefaultOnly -and !$Growth) {
         foreach ($arch in 'x64','x86') {
             foreach ($api in '11','9on12') {
                 foreach ($size in '1080p','4k') {
@@ -156,7 +212,7 @@ try {
                 if (!(Run-Probe $arch "$arch-$api-resize-bar" "$api 1080p resize" $true $false)) { $pass = $false }
             }
         }
-    } else {
+    } elseif (!$Growth) {
         foreach ($arch in 'x64','x86') {
             if (!(Run-Probe $arch "$arch-11-staging" '11 1080p' $false $false)) { $pass = $false }
             if (!(Run-Probe $arch "$arch-11-bar" '11 1080p' $true $false)) { $pass = $false }
@@ -218,7 +274,8 @@ try {
         $case.Proc.Dispose()
     }
     Remove-Item -LiteralPath $ready -ErrorAction SilentlyContinue
-    if ($Rgb10) { $env:VGPU_BLT_RGB10 = $savedRgb10 }
+    if ($Growth) { $env:VGPU_BLT_FORCE_STAGING = $savedStaging }
+    if ($Rgb10 -or $Growth) { $env:VGPU_BLT_RGB10 = $savedRgb10 }
     if ($log) { Report "ProbeExitChecksPassed=$pass" }
     $null = $worker.WaitForExit(135000)
     $worker.Dispose()
@@ -237,7 +294,27 @@ try {
             if (!$count12) { Report 'D3D12 legacy GPU conversion still unverified.' }
         } else { Report 'Missing route capture.'; $pass = $false }
     }
-    if ($log -and $Rgb10) { Report "OverallPass=$pass" }
+    if ($Growth -and $folder) {
+        $xml = Join-Path $folder 'blt-import.xml'
+        if (Test-Path -LiteralPath $xml) {
+            $counts = @{}
+            $owner = ''
+            foreach ($line in [IO.File]::ReadLines($xml)) {
+                if ($line -match '<Execution ProcessID="(\d+)"') { $owner = $Matches[1] }
+                if (!$routes.ContainsKey($owner)) { continue }
+                if ($line.Contains('BAR D3D11 frame allocation=')) { $counts["$owner-bar"]++ }
+                if ($line.Contains('Blt11 staging size=')) { $counts["$owner-staging"]++ }
+            }
+            foreach ($owner in $routes.Keys) {
+                $mode = $routes[$owner]
+                $barFrames = [int]$counts["$owner-bar"]
+                $stagedFrames = [int]$counts["$owner-staging"]
+                Report "PID=$owner expected=$mode BAR=$barFrames staging=$stagedFrames"
+                if ($counts["$owner-$mode"] -lt 180) { $pass = $false }
+            }
+        } else { Report 'Missing route capture.'; $pass = $false }
+    }
+    if ($log -and ($Rgb10 -or $Growth)) { Report "OverallPass=$pass" }
     if ($folder) { Write-Host "Copy this complete folder to /shared: $folder" }
 }
 if (!$pass) { exit 1 }

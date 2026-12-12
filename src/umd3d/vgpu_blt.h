@@ -7,6 +7,25 @@ BOOL vgpuPrepareBarBltAlias(HANDLE share, UINT width, UINT height, UINT pitch, U
                              VIOGPU_CREATE_ALLOCATION_ALIAS *alias);
 void vgpuResizeBarBltAlias(VIOGPU_CREATE_ALLOCATION_ALIAS *alias, UINT width, UINT height);
 
+static inline UINT
+vgpuBarExtent(UINT requested, UINT previous)
+{
+   return previous && requested > previous ? (requested + 255u) & ~255u : requested;
+}
+
+static inline BOOL
+vgpuBltRgba(DXGI_FORMAT format)
+{
+   return format == DXGI_FORMAT_R8G8B8A8_UNORM || format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+}
+
+static inline BOOL
+vgpuBltBgra(DXGI_FORMAT format)
+{
+   return format == DXGI_FORMAT_B8G8R8A8_UNORM || format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB ||
+          format == DXGI_FORMAT_B8G8R8X8_UNORM || format == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB;
+}
+
 static inline void
 vgpuInitBltAllocation(VIOGPU_CREATE_ALLOCATION_EXCHANGE *ax, UINT width, UINT height)
 {

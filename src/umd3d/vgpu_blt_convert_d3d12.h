@@ -27,7 +27,7 @@ struct vgpu_vk_interop {
    const vgpu_vk_interop_vtbl *lpVtbl;
 };
 
-struct vgpu_rgb10_batch {
+struct vgpu_blt_convert_batch {
    vgpu_vk_interop *interop;
    VkCommandBuffer cmd;
    VkImage image;
@@ -37,9 +37,9 @@ struct vgpu_rgb10_batch {
 };
 
 static BOOL
-vgpu_begin_rgb10(ID3D12Device *dev, ID3D12GraphicsCommandList *list, ID3D12Resource *source,
-                 ID3D12Resource *dest, struct vgpu_rgb10 *scratch, const D3D12_PLACED_SUBRESOURCE_FOOTPRINT *fp,
-                 struct vgpu_rgb10_batch *batch)
+vgpu_begin_blt_conversion(ID3D12Device *dev, ID3D12GraphicsCommandList *list, ID3D12Resource *source,
+                 ID3D12Resource *dest, struct vgpu_blt_convert *scratch, const D3D12_PLACED_SUBRESOURCE_FOOTPRINT *fp,
+                 struct vgpu_blt_convert_batch *batch)
 {
    static const GUID iid = {0x902d8115, 0x59eb, 0x4406, {0x95, 0x18, 0xfe, 0x00, 0xf9, 0x91, 0xee, 0x65}};
    vgpu_vk_interop *interop;
@@ -54,11 +54,13 @@ vgpu_begin_rgb10(ID3D12Device *dev, ID3D12GraphicsCommandList *list, ID3D12Resou
    VkFormat format;
    UINT64 image, buffer, ignored, offset;
    if (FAILED(vk->GetVulkanResourceInfo1(interop, source, &image, &ignored, &format)) ||
-       !image || format != VK_FORMAT_A2B10G10R10_UNORM_PACK32 ||
+       !image || (fp->Footprint.Format == DXGI_FORMAT_R10G10B10A2_UNORM ?
+                  format != VK_FORMAT_A2B10G10R10_UNORM_PACK32 :
+                  (format != VK_FORMAT_R8G8B8A8_UNORM && format != VK_FORMAT_R8G8B8A8_SRGB)) ||
        FAILED(vk->GetVulkanResourceInfo(interop, dest, &buffer, &offset)) || !buffer ||
        FAILED(vk->GetVulkanHandles(interop, &instance, &physical, &device)) ||
-       !vgpu_rgb10_init(scratch, instance, physical, device,
-                        fp->Footprint.Width, fp->Footprint.Height)) {
+       !vgpu_blt_convert_init(scratch, instance, physical, device,
+                        fp->Footprint.Width, fp->Footprint.Height, format)) {
       vk->Release(interop);
       return FALSE;
    }

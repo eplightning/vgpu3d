@@ -7,8 +7,8 @@
 #include <stdio.h>
 #include <stdint.h>
 #include <vulkan/vulkan_core.h>
-#include "../../src/umd3d/vgpu_rgb10.h"
-#include "../../src/umd3d/vgpu_rgb10_d3d12.h"
+#include "../../src/umd3d/vgpu_blt_convert.h"
+#include "../../src/umd3d/vgpu_blt_convert_d3d12.h"
 #include "../../src/umd3d/vgpu_blt_pixels.h"
 
 #ifdef _WIN64
@@ -98,8 +98,31 @@ static int verify_pixels(const BYTE *data)
     return invalid || reversals;
 }
 
-int main(void)
+static int verify_rgba(const BYTE *data)
 {
+    unsigned invalid = 0;
+    for (UINT y = 0; y < rows; ++y) {
+        for (UINT x = 0; x < width; ++x) {
+            UINT input = input_pixel(x, y);
+            const BYTE *out = data + offset + y * pitch + x * 4;
+            if (out[0] != (BYTE)(input >> 16) || out[1] != (BYTE)(input >> 8) ||
+                out[2] != (BYTE)input || out[3] != (BYTE)(input >> 24))
+                ++invalid;
+        }
+    }
+    printf("%s D3D12 RGBA swizzle: 4096 pixels, mismatches=%u\n", invalid ? "FAIL" : "PASS", invalid);
+    return invalid != 0;
+}
+
+int main(int argc, char **argv)
+{
+    DXGI_FORMAT format = DXGI_FORMAT_R10G10B10A2_UNORM;
+    if (argc == 2 && !strcmp(argv[1], "rgba"))
+        format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    else if (argc == 2 && !strcmp(argv[1], "rgba-srgb"))
+        format = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+    else if (argc != 1)
+        return 2;
     setbuf(stdout, NULL);
     ID3D12Device *outer, *device;
     CHECK(D3D12CreateDevice(NULL, D3D_FEATURE_LEVEL_11_0, &IID_ID3D12Device, (void **)&outer));
@@ -144,7 +167,7 @@ int main(void)
     CHECK(buffer(device, size, FALSE, &readback));
     D3D12_HEAP_PROPERTIES heap = {.Type = D3D12_HEAP_TYPE_DEFAULT, .CreationNodeMask = 1, .VisibleNodeMask = 1};
     D3D12_RESOURCE_DESC td = {.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D, .Width = width, .Height = rows,
-        .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc.Count = 1, .Format = DXGI_FORMAT_R10G10B10A2_UNORM,
+        .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc.Count = 1, .Format = format,
         .Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET};
     CHECK(ID3D12Device_CreateCommittedResource(device, &heap, 0, &td, D3D12_RESOURCE_STATE_COPY_DEST,
                                               NULL, &IID_ID3D12Resource, (void **)&texture));
@@ -166,13 +189,13 @@ int main(void)
                        .StateAfter = D3D12_RESOURCE_STATE_PRESENT}};
     ID3D12GraphicsCommandList_ResourceBarrier(list, 1, &transition);
 
-    struct vgpu_rgb10 scratch = {0};
-    struct vgpu_rgb10_batch batch = {0};
-    if (!vgpu_begin_rgb10(device, list, texture, readback, &scratch, &from.PlacedFootprint, &batch)) {
-        puts("FAIL vgpu_begin_rgb10");
+    struct vgpu_blt_convert scratch = {0};
+    struct vgpu_blt_convert_batch batch = {0};
+    if (!vgpu_begin_blt_conversion(device, list, texture, readback, &scratch, &from.PlacedFootprint, &batch)) {
+        puts("FAIL vgpu_begin_blt_conversion");
         return 1;
     }
-    vgpu_rgb10_record(&scratch, batch.cmd, batch.image, batch.layout, batch.buffer, batch.offset, pitch, width, rows);
+    vgpu_blt_convert_record(&scratch, batch.cmd, batch.image, batch.layout, batch.buffer, batch.offset, pitch, width, rows);
     CHECK(batch.interop->lpVtbl->EndVkCommandBufferInterop(batch.interop, (ID3D12CommandList *)list));
     batch.interop->lpVtbl->Release(batch.interop);
     CHECK(ID3D12GraphicsCommandList_Close(list));
@@ -185,9 +208,9 @@ int main(void)
         return 1;
     }
     CHECK(ID3D12Resource_Map(readback, 0, NULL, (void **)&data));
-    const int result = verify_pixels(data);
+    const int result = format == DXGI_FORMAT_R10G10B10A2_UNORM ? verify_pixels(data) : verify_rgba(data);
     ID3D12Resource_Unmap(readback, 0, &empty);
-    vgpu_rgb10_destroy(&scratch);
+    vgpu_blt_convert_destroy(&scratch);
     CloseHandle(event);
     ID3D12Fence_Release(fence);
     ID3D12GraphicsCommandList_Release(list);

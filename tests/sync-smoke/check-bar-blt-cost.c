@@ -74,17 +74,23 @@ int main(int argc, char **argv)
     const BOOL resize = argc == 4 && (!strcmp(argv[3], "resize") || !strcmp(argv[3], "rgb10-resize"));
     const BOOL active = argc == 4 && !strcmp(argv[3], "active");
     const BOOL rgba = argc == 4 && !strcmp(argv[3], "rgba");
-    const BOOL valid_args = argc == 3 || resize || active || rgba || rgb10;
+    const BOOL rgba_srgb = argc == 4 && !strcmp(argv[3], "rgba-srgb");
+    const BOOL bgra_srgb = argc == 4 && !strcmp(argv[3], "bgra-srgb");
+    const BOOL bgrx_srgb = argc == 4 && !strcmp(argv[3], "bgrx-srgb");
+    const BOOL srgb = rgba_srgb || bgra_srgb || bgrx_srgb;
+    const BOOL valid_args = argc == 3 || resize || active || rgba || rgb10 || srgb;
     const BOOL on12 = valid_args && !strcmp(argv[1], "9on12");
     const BOOL use11 = valid_args && !strcmp(argv[1], "11");
     const BOOL uhd = valid_args && !strcmp(argv[2], "4k");
-    if ((!on12 && !use11) || (rgba && !use11) || (!uhd && strcmp(argv[2], "1080p"))) {
-        puts("Usage: Check-BarBltCost 11|9on12 1080p|4k [resize|active|rgba|rgb10|rgb10-resize]");
+    if ((!on12 && !use11) || ((rgba || srgb) && !use11) || (!uhd && strcmp(argv[2], "1080p"))) {
+        puts("Usage: Check-BarBltCost 11|9on12 1080p|4k [resize|active|rgba|rgba-srgb|bgra-srgb|bgrx-srgb|rgb10|rgb10-resize]");
         return 2;
     }
 
     enum { hz = 60, warmup = 30, frames = 180 };
-    static const UINT resize_sizes[][2] = {{1920,1080},{1280,720},{2560,1440},{1920,1080}};
+    static const UINT resize_sizes[][2] = {
+        {1920,1080}, {1937,1093}, {1971,1125}, {2048,1280}, {2071,1291}, {1280,720}
+    };
     enum { resize_frames = 60 };
     UINT width = active ? 960 : uhd ? 3840 : 1920;
     UINT height = active ? 540 : uhd ? 2160 : 1080;
@@ -117,6 +123,9 @@ int main(int argc, char **argv)
     BOOL timer = FALSE;
     if (use11) {
         const DXGI_FORMAT format = rgb10 ? DXGI_FORMAT_R10G10B10A2_UNORM :
+                                   rgba_srgb ? DXGI_FORMAT_R8G8B8A8_UNORM_SRGB :
+                                   bgra_srgb ? DXGI_FORMAT_B8G8R8A8_UNORM_SRGB :
+                                   bgrx_srgb ? DXGI_FORMAT_B8G8R8X8_UNORM_SRGB :
                                    rgba ? DXGI_FORMAT_R8G8B8A8_UNORM : DXGI_FORMAT_B8G8R8A8_UNORM;
         const DXGI_SWAP_CHAIN_DESC desc = {
             .BufferDesc = {.Width = width, .Height = height, .Format = format},
@@ -125,10 +134,33 @@ int main(int argc, char **argv)
         };
         hr = D3D11CreateDeviceAndSwapChain(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
              NULL, 0, D3D11_SDK_VERSION, &desc, &swapchain, &device11, NULL, &context);
+        if (FAILED(hr))
+            printf("D3D11CreateDeviceAndSwapChain fmt=%u hr=0x%08lx\n", format, (unsigned long)hr);
+        if (bgrx_srgb && (hr == E_INVALIDARG || hr == DXGI_ERROR_UNSUPPORTED || hr == DXGI_ERROR_INVALID_CALL)) {
+            ID3D11Device *probe = NULL;
+            UINT support = 0;
+            HRESULT caps = D3D11CreateDevice(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                                              NULL, 0, D3D11_SDK_VERSION, &probe, NULL, NULL);
+            if (SUCCEEDED(caps)) {
+                caps = ID3D11Device_CheckFormatSupport(probe, format, &support);
+                ID3D11Device_Release(probe);
+            }
+            printf("CheckFormatSupport hr=0x%08lx flags=0x%x\n", (unsigned long)caps, support);
+            if (SUCCEEDED(caps) && !(support & D3D11_FORMAT_SUPPORT_DISPLAY)) {
+                puts("SKIP: BGRX sRGB lacks display support");
+                result = 77;
+                goto done;
+            }
+        }
         if (SUCCEEDED(hr))
             hr = IDXGISwapChain_GetBuffer(swapchain, 0, &IID_ID3D11Texture2D, (void **)&texture);
-        if (SUCCEEDED(hr))
+        if (SUCCEEDED(hr)) {
             hr = ID3D11Device_CreateRenderTargetView(device11, (ID3D11Resource *)texture, NULL, &target);
+            if (FAILED(hr))
+                printf("CreateRenderTargetView fmt=%u hr=0x%08lx\n", format, (unsigned long)hr);
+        } else if (swapchain) {
+            printf("GetBuffer fmt=%u hr=0x%08lx\n", format, (unsigned long)hr);
+        }
     } else {
         typedef IDirect3D9 *(WINAPI *create_on12_fn)(UINT, d3d9on12_args *, UINT);
         const HMODULE module = LoadLibraryW(L"d3d9.dll");
@@ -209,7 +241,7 @@ int main(int argc, char **argv)
             cpu_begin = cpu_time();
         }
         const BOOL red = (i / 30) % 2 == 0;
-        const BOOL mid = rgb10 && !resize && (i / 30) % 3 == 2;
+        const BOOL mid = (rgb10 || rgba || srgb) && !resize && (i / 30) % 3 == 2;
         if (use11) {
             const float clear[4] = {mid ? 0.25f : red ? 1.0f : 0.0f, mid ? 0.5f : 0.0f,
                                     mid ? 0.75f : red ? 0.0f : 1.0f, 1.0f};
@@ -240,8 +272,10 @@ int main(int argc, char **argv)
             const COLORREF upper = visible_pixel(width / 4, height / 4);
             const COLORREF lower = resize ? visible_pixel(width * 3 / 4, height * 3 / 4) : upper;
             if (upper != CLR_INVALID && lower != CLR_INVALID) {
-                if (mid && abs((int)GetRValue(upper) - 64) <= 2 && abs((int)GetGValue(upper) - 128) <= 2 &&
-                    abs((int)GetBValue(upper) - 191) <= 2)
+                if (mid && i == 75)
+                    printf("Midtone sample=%06lx\n", (unsigned long)upper);
+                if (mid && abs((int)GetRValue(upper) - (srgb ? 137 : 64)) <= 2 && abs((int)GetGValue(upper) - (srgb ? 188 : 128)) <= 2 &&
+                    abs((int)GetBValue(upper) - (srgb ? 225 : 191)) <= 2)
                     saw_mid = TRUE;
                 saw_red |= GetRValue(upper) >= 240 && GetBValue(upper) <= 15 &&
                            GetRValue(lower) >= 240 && GetBValue(lower) <= 15;
@@ -272,9 +306,9 @@ int main(int argc, char **argv)
     printf("Frames=%u FPS=%.2f ProcessCpuMs=%.2f PresentMeanMs=%.3f PresentP95Ms=%.3f "
            "VisibleRed=%u VisibleBlue=%u\n", frames, frames / elapsed, cpu_ms, total / frames,
            durations[frames * 95 / 100 - 1], saw_red, saw_blue);
-    if (rgb10)
+    if (rgb10 || srgb || rgba)
         printf("MidtonePass=%u\n", saw_mid);
-    result = !saw_red || !saw_blue || (rgb10 && !saw_mid);
+    result = !saw_red || !saw_blue || ((rgb10 || srgb || rgba) && !saw_mid);
 
 done:
     if (active && lost_device(hr))

@@ -33,7 +33,7 @@
 #include "vgpu_fence_relay.h"
 #define VK_USE_PLATFORM_WIN32_KHR
 #include <vulkan/vulkan.h>
-#include "vgpu_rgb10.h"
+#include "vgpu_blt_convert.h"
 
 static HMODULE g_self;
 static INIT_ONCE present_trace_once = INIT_ONCE_STATIC_INIT;
@@ -2540,6 +2540,8 @@ vgpu_stats_every(void)
 void
 vgpuPresentTailStats(BOOL windowed, const LARGE_INTEGER *t1, const LARGE_INTEGER *t2, const LARGE_INTEGER *t3)
 {
+   if (windowed && vgpuPresentTraceEnabled())
+      vgpuPresentTrace(L"Blt11 tail setup=%lld callback=%lld", t2->QuadPart - t1->QuadPart, t3->QuadPart - t2->QuadPart);
    static LARGE_INTEGER freq;
    static double fb[2], cb[2], cbmax[2];
    static UINT n[2];
@@ -2566,6 +2568,8 @@ vgpuPresentTailStats(BOOL windowed, const LARGE_INTEGER *t1, const LARGE_INTEGER
 void
 vgpuPresentStats(UINT flags, BOOL windowed, const LARGE_INTEGER *t0, const LARGE_INTEGER *t1)
 {
+   if (windowed && vgpuPresentTraceEnabled())
+      vgpuPresentTrace(L"Blt11 prepare flags=0x%x ticks=%lld", flags, t1->QuadPart - t0->QuadPart);
    static LARGE_INTEGER freq, last;
    static double gate, gap;
    static UINT n, blt, flip, other;
@@ -2705,7 +2709,7 @@ vgpu_blt_coherent_alloc(PTRITON_DEVICE pD, UINT width, UINT height)
 typedef NTSTATUS (WINAPI *vgpu_mark_bar_write)(VkQueue, uint64_t *);
 
 struct vgpu_bar_blt {
-   struct vgpu_rgb10 rgb10;
+   struct vgpu_blt_convert conversion;
    UINT width, height;
    VkDevice device;
    VkQueue queue;
@@ -2794,7 +2798,7 @@ vgpu_destroy_d3d11_bar_blt(PTRITON_DEVICE dev, struct vgpu_bar_blt *slot)
       if (slot->handle) ((PFN_##name)slot->get_proc(d, #name))(d, slot->handle, NULL)
       BAR_DESTROY(vkDestroyFence, fence);
       BAR_DESTROY(vkDestroyCommandPool, pool);
-      vgpu_rgb10_destroy(&slot->rgb10);
+      vgpu_blt_convert_destroy(&slot->conversion);
       BAR_DESTROY(vkDestroyBuffer, buffer);
       BAR_DESTROY(vkFreeMemory, memory);
 #undef BAR_DESTROY
@@ -2812,7 +2816,8 @@ vgpuDestroyD3D11BarBlts(PTRITON_DEVICE dev)
 }
 
 static struct vgpu_bar_blt *
-vgpu_init_d3d11_bar_blt(PTRITON_DEVICE dev, vgpu_interop *interop, UINT width, UINT height)
+vgpu_init_d3d11_bar_blt(PTRITON_DEVICE dev, vgpu_interop *interop, UINT width, UINT height,
+                       UINT activeWidth, UINT activeHeight)
 {
    const HMODULE vulkan = GetModuleHandleW(L"vulkan-1.dll");
 #ifdef _WIN64
@@ -2920,6 +2925,8 @@ vgpu_init_d3d11_bar_blt(PTRITON_DEVICE dev, vgpu_interop *interop, UINT width, U
        !vgpuPrepareBarBltAlias(shared, width, height, width * 4, 0, &alias))
       goto fail;
 
+   if (width != activeWidth || height != activeHeight)
+      vgpuResizeBarBltAlias(&alias, activeWidth, activeHeight);
    if (!vgpu_set_d3d11_bar_alias(dev, slot, &alias))
       goto fail;
 
@@ -2946,7 +2953,7 @@ fail:
 
 static BOOL
 vgpu_copy_d3d11_bar_blt(struct vgpu_bar_blt *slot, vgpu_interop *interop, ID3D11Resource *source,
-                       VkImage image, VkImageLayout layout, UINT width, UINT height, BOOL rgb10, uint64_t *token)
+                       VkImage image, VkImageLayout layout, UINT width, UINT height, BOOL convert, uint64_t *token)
 {
    const VkDevice d = slot->device;
 #define BAR_LOAD(name) PFN_##name name = (PFN_##name)slot->get_proc(d, #name); if (!name) return FALSE
@@ -2968,8 +2975,8 @@ vgpu_copy_d3d11_bar_blt(struct vgpu_bar_blt *slot, vgpu_interop *interop, ID3D11
        vkBeginCommandBuffer(cmd, &begin) != VK_SUCCESS)
       return FALSE;
 
-   if (rgb10) {
-      vgpu_rgb10_record(&slot->rgb10, cmd, image, layout, slot->buffer, 0, slot->width * 4, width, height);
+   if (convert) {
+      vgpu_blt_convert_record(&slot->conversion, cmd, image, layout, slot->buffer, 0, slot->width * 4, width, height);
    } else {
       VkImageMemoryBarrier transition = {
          .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
@@ -3034,26 +3041,31 @@ vgpu_d3d11_bar_blt(PTRITON_DEVICE dev, ID3D11Resource *source,
                    const D3D11_TEXTURE2D_DESC *desc)
 {
    const BOOL rgb10 = desc->Format == DXGI_FORMAT_R10G10B10A2_UNORM && vgpu_rgb10_enabled();
+   const BOOL convert = rgb10 || vgpuBltRgba(desc->Format);
    if (desc->SampleDesc.Count != 1 || desc->ArraySize != 1 || desc->MipLevels != 1 ||
-       (!rgb10 && desc->Format != DXGI_FORMAT_B8G8R8A8_UNORM && desc->Format != DXGI_FORMAT_B8G8R8X8_UNORM) ||
+       (!convert && !vgpuBltBgra(desc->Format)) ||
        desc->Width > 4096 || desc->Height > 4096)
       return 0;
 
    struct vgpu_bar_blt *slot = NULL;
    UINT index = ARRAYSIZE(dev->barBlts);
    BOOL largerBusy = FALSE;
+   UINT capacityWidth = desc->Width, capacityHeight = desc->Height;
    for (UINT i = 0; i < ARRAYSIZE(dev->barBlts); ++i) {
       struct vgpu_bar_blt *candidate = dev->barBlts[i];
       if (!candidate) {
          index = i;
          continue;
       }
+      capacityWidth = vgpuBarExtent(capacityWidth, candidate->width);
+      capacityHeight = vgpuBarExtent(capacityHeight, candidate->height);
       const BOOL fits = candidate->width >= desc->Width && candidate->height >= desc->Height;
       if (!candidate->reusable)
          continue;
       if (WaitForSingleObject(candidate->reusable, 0) != WAIT_OBJECT_0 ||
           !vgpu_bar_gpu_idle(candidate, FALSE)) {
-         if (fits && (candidate->width > desc->Width || candidate->height > desc->Height))
+         if (fits && (candidate->alias.Base.Base.OptionsShared.width > desc->Width ||
+                      candidate->alias.Base.Base.OptionsShared.height > desc->Height))
             largerBusy = TRUE;
          continue;
       }
@@ -3082,14 +3094,16 @@ vgpu_d3d11_bar_blt(PTRITON_DEVICE dev, ID3D11Resource *source,
    VkImageLayout layout;
    VkImageCreateInfo image_info = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
    if (FAILED(surface->lpVtbl->GetVulkanImageInfo(surface, &image, &layout, &image_info)) ||
-       image_info.format != (rgb10 ? VK_FORMAT_A2B10G10R10_UNORM_PACK32 : VK_FORMAT_B8G8R8A8_UNORM) ||
-       (rgb10 && (image_info.tiling != VK_IMAGE_TILING_OPTIMAL || layout == VK_IMAGE_LAYOUT_UNDEFINED)) ||
+       (rgb10 ? image_info.format != VK_FORMAT_A2B10G10R10_UNORM_PACK32 :
+        convert ? (image_info.format != VK_FORMAT_R8G8B8A8_UNORM && image_info.format != VK_FORMAT_R8G8B8A8_SRGB) :
+                  (image_info.format != VK_FORMAT_B8G8R8A8_UNORM && image_info.format != VK_FORMAT_B8G8R8A8_SRGB)) ||
+       (convert && (image_info.tiling != VK_IMAGE_TILING_OPTIMAL || layout == VK_IMAGE_LAYOUT_UNDEFINED)) ||
        !(image_info.usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT))
       goto done;
 
    if (!slot) {
       struct vgpu_bar_blt *old = dev->barBlts[index];
-      slot = vgpu_init_d3d11_bar_blt(dev, interop, desc->Width, desc->Height);
+      slot = vgpu_init_d3d11_bar_blt(dev, interop, capacityWidth, capacityHeight, desc->Width, desc->Height);
       if (!slot) {
          if (vgpuPresentTraceEnabled())
             vgpuPresentTrace(L"Blt11 pool fallback size=%ux%u reason=allocation", desc->Width, desc->Height);
@@ -3104,16 +3118,16 @@ vgpu_d3d11_bar_blt(PTRITON_DEVICE dev, ID3D11Resource *source,
       if (!vgpu_set_d3d11_bar_alias(dev, slot, &alias))
          goto done;
    }
-   if (rgb10 && !slot->rgb10.image) {
+   if (convert && (!slot->conversion.image || slot->conversion.sourceFormat != image_info.format)) {
       VkInstance instance;
       VkPhysicalDevice physical;
       VkDevice device;
       interop->lpVtbl->GetVulkanHandles(interop, &instance, &physical, &device);
-      if (!vgpu_rgb10_init(&slot->rgb10, instance, physical, device, slot->width, slot->height))
+      if (!vgpu_blt_convert_init(&slot->conversion, instance, physical, device, slot->width, slot->height, image_info.format))
          goto done;
    }
    uint64_t writeToken = 0;
-   if (!vgpu_copy_d3d11_bar_blt(slot, interop, source, image, layout, desc->Width, desc->Height, rgb10, &writeToken))
+   if (!vgpu_copy_d3d11_bar_blt(slot, interop, source, image, layout, desc->Width, desc->Height, convert, &writeToken))
       goto done;
 
    VIOGPU_ESCAPE lease = {.Type = VIOGPU_BLT_BAR_LEASE, .DataLength = sizeof(lease.BltBarLease)};
@@ -3139,8 +3153,8 @@ vgpu_d3d11_bar_blt(PTRITON_DEVICE dev, ID3D11Resource *source,
       if (rgb10 && vgpuPresentTraceEnabled())
          vgpuPresentTrace(L"Blt11 RGB10 GPU size=%ux%u", desc->Width, desc->Height);
       if (vgpuPresentTraceEnabled())
-         vgpuPresentTrace(L"BAR D3D11 frame allocation=0x%x size=%ux%u capacity=%ux%u serial=%llu",
-                          result, desc->Width, desc->Height, slot->width, slot->height, slot->serial);
+         vgpuPresentTrace(L"BAR D3D11 frame allocation=0x%x size=%ux%u capacity=%ux%u serial=%llu fmt=%u vk=%u",
+                          result, desc->Width, desc->Height, slot->width, slot->height, slot->serial, desc->Format, image_info.format);
    }
 done:
    if (surface) surface->lpVtbl->Release(surface);
@@ -3159,7 +3173,17 @@ vgpuBltSource(PTRITON_DEVICE pD, PTRITON_RESOURCE src)
 
    D3D11_TEXTURE2D_DESC d;
    ID3D11Texture2D_GetDesc((ID3D11Texture2D *)copy_src, &d);
-   const D3DKMT_HANDLE liveBar = vgpu_d3d11_bar_blt(pD, copy_src, &d);
+   const BOOL timing = vgpuPresentTraceEnabled();
+   LARGE_INTEGER start, end;
+   WCHAR mode[2];
+   const BOOL staging = timing && GetEnvironmentVariableW(L"VGPU_BLT_FORCE_STAGING", mode, 2) == 1 && mode[0] == L'1';
+   if (timing)
+      QueryPerformanceCounter(&start);
+   const D3DKMT_HANDLE liveBar = staging ? 0 : vgpu_d3d11_bar_blt(pD, copy_src, &d);
+   if (timing && liveBar) {
+      QueryPerformanceCounter(&end);
+      vgpuPresentTrace(L"Blt11 BAR total=%lld", end.QuadPart - start.QuadPart);
+   }
    if (liveBar)
       return liveBar;
 
@@ -3235,12 +3259,7 @@ vgpuBltSource(PTRITON_DEVICE pD, PTRITON_RESOURCE src)
          } else if (!swizzle) {
             memcpy(t, s, row);
          } else {
-            const uint32_t *s32 = (const uint32_t *)s;
-            uint32_t *t32 = (uint32_t *)t;
-            for (UINT x = 0; x < d.Width; x++) {
-               const uint32_t p = s32[x]; /* RGBA in memory -> BGRA */
-               t32[x] = (p & 0xff00ff00u) | ((p & 0xffu) << 16) | ((p >> 16) & 0xffu);
-            }
+            vgpu_rgba_to_bgra(t, s, d.Width);
          }
       }
       {
