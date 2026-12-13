@@ -73,6 +73,15 @@ virtio_gpu_formats ColorFormat(UINT format);
 
 class VioGpuAdapter final : public HandleBase<"VIOGADAP"_M, VioGpuAdapter>, IVioGpuPCI
 {
+    // Destroy the bitmap after the members that can release scanout allocations.
+    struct SHMEM_BITMAP
+    {
+        RTL_BITMAP Map = {};
+        ULONG UsedPages = 0;
+        ULONG SearchBase = 0;
+        ~SHMEM_BITMAP();
+    } m_Shmem;
+
   public:
     VioGpuCommander commander;
     VioGpuVidPN vidpn;
@@ -406,15 +415,6 @@ class VioGpuAdapter final : public HandleBase<"VIOGADAP"_M, VioGpuAdapter>, IVio
     LIST_ENTRY m_KmtMapList;
     LIST_ENTRY m_CookieMapList;
 
-    // Shmem suballocator, lazy-initialized on first ShmemAlloc.
-    RTL_BITMAP m_ShmemBitmap;
-    PULONG m_ShmemBitmapBuffer = NULL;
-    ULONG m_ShmemPageCount = 0;
-    ULONG m_ShmemUsedPages = 0;
-    // Where every ShmemAlloc search starts.  Deliberately a FIXED base,
-    // not a rolling bump pointer -- see ShmemAlloc.
-    ULONG m_ShmemSearchBase = 0;
-
     PHYSICAL_ADDRESS GetFrameBufferPA(void)
     {
         return m_PciResources.GetPciBar(0)->GetPA();
@@ -653,7 +653,8 @@ class VioGpuAdapter final : public HandleBase<"VIOGADAP"_M, VioGpuAdapter>, IVio
         return marked;
     }
 
-    ULONGLONG TakeThreadToken(HANDLE tid, BOOLEAN *pPacketGate = NULL)
+    // Present is pageable. Keep the entire spin-locked lookup in resident code.
+    __declspec(noinline) ULONGLONG TakeThreadToken(HANDLE tid, BOOLEAN *pPacketGate = NULL)
     {
         ULONG home = VioGpuThreadTokenHash(tid);
         ULONGLONG token = 0;

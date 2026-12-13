@@ -212,7 +212,8 @@ PAGED_CODE_SEG_END
 // PnP can disconnect the interrupt before RemoveDevice. Reap the used ring
 // ourselves, including responses ahead of the drain command. DequeueBuffer
 // serializes with any final DPC and resubmits commands parked for space.
-static BOOLEAN PollRemovalResponse(CtrlQueue *queue)
+// AskDisplayInfo is pageable. Keep the raised-IRQL span in this resident helper.
+static __declspec(noinline) BOOLEAN PollRemovalResponse(CtrlQueue *queue)
 {
     KIRQL irql;
     KeRaiseIrql(DISPATCH_LEVEL, &irql);
@@ -1709,6 +1710,10 @@ void VioGpuBuf::Close(void)
         PLIST_ENTRY entry = RemoveHeadList(&drained);
         PGPU_VBUFFER pvbuf = CONTAINING_RECORD(entry, GPU_VBUFFER, list_entry);
 
+        // A completed synchronous response belongs to its caller and must
+        // have been returned before pool destruction. Pending requests can
+        // still be cancelled here, including those abandoned on timeout.
+        ASSERT(!pvbuf->wait_ctx || !pvbuf->complete_fired);
         VioGpuCompleteBuffer(pvbuf, TRUE);
 
         if (pvbuf->resp_buf && pvbuf->resp_size > MAX_INLINE_RESP_SIZE)

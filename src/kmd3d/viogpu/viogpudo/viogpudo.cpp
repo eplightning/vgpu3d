@@ -3089,11 +3089,11 @@ BOOLEAN VioGpuAdapter::GetEdids(void)
     // scanout that answers rather than letting a later one overwrite it.
     for (UINT32 i = 0; i < m_u32NumScanouts && !m_bEDID; i++)
     {
-        if (m_CtrlQueue.AskEdidInfo(&vbuf, i) && m_CtrlQueue.GetEdidInfo(vbuf, i, m_EDIDs, &m_EdidSize))
+        if (m_CtrlQueue.AskEdidInfo(&vbuf, i))
         {
-            m_bEDID = TRUE;
+            m_bEDID = m_CtrlQueue.GetEdidInfo(vbuf, i, m_EDIDs, &m_EdidSize);
+            m_CtrlQueue.ReleaseBuffer(vbuf);
         }
-        m_CtrlQueue.ReleaseBuffer(vbuf);
     }
 
     DbgPrint(TRACE_LEVEL_VERBOSE, ("<--- %s\n", __FUNCTION__));

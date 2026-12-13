@@ -228,7 +228,8 @@ class VioGpuQueue
     // Kick under the queue lock: a kick notifies the host of everything
     // added to the queue before it, so this flushes any buffer a caller
     // queued with kick=FALSE (see QueueBuffer's batching).
-    void FlushKick()
+    // Inlining into a pageable submitter would return from Lock at DISPATCH_LEVEL in PAGE.
+    __declspec(noinline) void FlushKick()
     {
         KIRQL SavedIrql;
         Lock(&SavedIrql);

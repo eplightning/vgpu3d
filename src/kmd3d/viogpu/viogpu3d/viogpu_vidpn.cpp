@@ -75,14 +75,6 @@ VioGpuVidPN::~VioGpuVidPN()
     PAGED_CODE();
     DbgPrint(TRACE_LEVEL_VERBOSE, ("<--- %s\n", __FUNCTION__));
 
-    DestroyFrameBufferObj(TRUE);
-
-    if (m_sourceRes)
-    {
-        m_sourceRes->Release();
-        m_sourceRes = NULL;
-    }
-
     delete[] m_ModeInfo;
     delete[] m_ModeNumbers;
 
@@ -92,6 +84,13 @@ VioGpuVidPN::~VioGpuVidPN()
 
     m_ModeInfo = NULL;
     m_ModeNumbers = NULL;
+
+    DbgPrint(TRACE_LEVEL_VERBOSE, ("---> %s\n", __FUNCTION__));
+}
+
+void VioGpuVidPN::Shutdown()
+{
+    PAGED_CODE();
 
     // The PnP-stop path has already stopped the thread and dropped the
     // reference; dereferencing it a second time underflows the thread
@@ -114,11 +113,8 @@ VioGpuVidPN::~VioGpuVidPN()
         m_vsyncTimer = NULL;
     }
 
-    // Non-paged: instructions executed while m_sourceLock is held must not
-    // fault, and this destructor is PAGE code.
-    FlipQueueClear();
-
-    DbgPrint(TRACE_LEVEL_VERBOSE, ("---> %s\n", __FUNCTION__));
+    DestroyFrameBufferObj(TRUE);
+    ReleaseScanoutReferences();
 }
 
 NTSTATUS VioGpuVidPN::Start(ULONG *pNumberOfViews, ULONG *pNumberOfChildren)
@@ -2374,8 +2370,8 @@ BOOLEAN VioGpuVidPN::GetEdids(void)
         if (m_pAdapter->ctrlQueue.AskEdidInfo(&vbuf, i))
         {
             m_pAdapter->ctrlQueue.GetEdidInfo(vbuf, i, m_EDIDs[i], &m_EdidSize[i]);
+            m_pAdapter->ctrlQueue.ReleaseBuffer(vbuf);
         }
-        m_pAdapter->ctrlQueue.ReleaseBuffer(vbuf);
     }
 
     DbgPrint(TRACE_LEVEL_VERBOSE, ("<--- %s\n", __FUNCTION__));
@@ -3073,13 +3069,35 @@ void VioGpuVidPN::FlipQueueClearLocked()
     }
 }
 
-// Lock-taking wrapper for PAGE-code callers: the acquire/clear/release
-// triple has to execute out of non-paged code.
-void VioGpuVidPN::FlipQueueClear()
+void VioGpuVidPN::ReleaseScanoutReferences()
 {
+    // A final release can submit RESOURCE_UNREF. Drop every reference at
+    // PASSIVE_LEVEL here, rather than queueing work past the adapter drain.
+    VioGpuAllocation *refs[VIOGPU_FLIP_QUEUE_DEPTH + 1];
+    ULONG count = 0;
     KIRQL oldIrql = AcquireSourceLock();
-    FlipQueueClearLocked();
+    if (m_sourceRes)
+    {
+        refs[count++] = m_sourceRes;
+        m_sourceRes = NULL;
+    }
+    while (m_flipQCount != 0)
+    {
+        PENDING_FLIP *p = &m_flipQueue[m_flipQHead];
+        if (p->Res)
+        {
+            refs[count++] = p->Res;
+            p->Res = NULL;
+        }
+        m_flipQHead = (m_flipQHead + 1) % VIOGPU_FLIP_QUEUE_DEPTH;
+        m_flipQCount--;
+    }
     ReleaseSourceLock(oldIrql);
+
+    for (ULONG i = 0; i < count; ++i)
+    {
+        refs[i]->Release();
+    }
 }
 
 NTSTATUS VioGpuVidPN::SetVidPnSourceAddress(const DXGKARG_SETVIDPNSOURCEADDRESS *pSetVidPnSourceAddress)

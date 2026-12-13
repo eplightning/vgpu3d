@@ -752,6 +752,8 @@ end:
     delete this;
 }
 
+PAGED_CODE_SEG_END
+
 void VioGpuCommand::Discard()
 {
     PAGED_CODE();
@@ -789,6 +791,8 @@ void VioGpuCommand::FreeUnrun()
     m_allocations = NULL;
     delete this;
 }
+
+PAGED_CODE_SEG_BEGIN
 
 template <typename T> NTSTATUS VioGpuCommand::AttachAllocations(T *allocations, UINT allocationListLength)
 {

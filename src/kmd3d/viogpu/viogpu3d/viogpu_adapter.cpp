@@ -511,6 +511,8 @@ VioGpuAdapter::VioGpuAdapter(_In_ DEVICE_OBJECT *pPhysicalDeviceObject)
     KeSetTimerEx(&m_GateExpiryTimer, gateDue, VIOGPU_GATE_EXPIRY_PERIOD_MS, &m_GateExpiryDpc);
 }
 
+PAGED_CODE_SEG_END
+
 VioGpuAdapter::~VioGpuAdapter(void)
 {
     PAGED_CODE();
@@ -521,6 +523,9 @@ VioGpuAdapter::~VioGpuAdapter(void)
     // DPC already in flight has finished touching the adapter.
     KeCancelTimer(&m_GateExpiryTimer);
     KeFlushQueuedDpcs();
+    // The VidPN member outlives the control queue and its buffer pool.
+    // Release scanout resources while the queue can still drain their commands.
+    vidpn.Shutdown();
     VioGpuAdapterClose(TRUE);
     HWClose();
     ExDeleteNPagedLookasideList(&m_PresentFenceLookaside);
@@ -568,6 +573,8 @@ VioGpuAdapter::~VioGpuAdapter(void)
     MFenceMapRelease();
     m_Id = 0;
 }
+
+PAGED_CODE_SEG_BEGIN
 
 BOOLEAN VioGpuAdapter::CheckHardware()
 {
@@ -1441,7 +1448,9 @@ NTSTATUS VioGpuAdapter::QueryAdapterInfo(_In_ CONST DXGKARG_QUERYADAPTERINFO *pQ
     }
 }
 
-// Defined in the non-paged section below; runs at DISPATCH from the completion DPC.
+PAGED_CODE_SEG_END
+
+// Escape takes spin locks inline, so its locked spans must remain resident.
 static void PresentFenceCb(void *ctx, void *unused1, void *unused2);
 static void RingFenceCb(void *event, void *command, void *response);
 struct QueueMarker
@@ -1714,7 +1723,7 @@ NTSTATUS VioGpuAdapter::Escape(_In_ CONST DXGKARG_ESCAPE *pEscape)
                 KIRQL irql;
                 KeAcquireSpinLock(&m_PendingCreateLock, &irql);
                 pVioGpuEscape->ShmemInfo.TotalBytes = m_VioDev.shmem.available ? m_VioDev.shmem.length : 0;
-                pVioGpuEscape->ShmemInfo.UsedBytes = (ULONGLONG)m_ShmemUsedPages << PAGE_SHIFT;
+                pVioGpuEscape->ShmemInfo.UsedBytes = (ULONGLONG)m_Shmem.UsedPages << PAGE_SHIFT;
                 KeReleaseSpinLock(&m_PendingCreateLock, irql);
                 break;
             }
@@ -2314,6 +2323,8 @@ NTSTATUS VioGpuAdapter::Escape(_In_ CONST DXGKARG_ESCAPE *pEscape)
 
     return status;
 }
+
+PAGED_CODE_SEG_BEGIN
 
 NTSTATUS VioGpuAdapter::QueryInterface(_In_ CONST PQUERY_INTERFACE pQueryInterface)
 {
@@ -3796,6 +3807,8 @@ NTSTATUS VioGpuAdapter::VioGpuAdapterInit()
     return status;
 }
 
+PAGED_CODE_SEG_END
+
 void VioGpuAdapter::VioGpuAdapterClose(BOOLEAN removing)
 {
     PAGED_CODE();
@@ -3837,6 +3850,8 @@ void VioGpuAdapter::VioGpuAdapterClose(BOOLEAN removing)
                 return TRUE;
             },
             this, 0, &syncRet);
+        // The drain can wake us while its completion DPC is still walking the queues.
+        KeFlushQueuedDpcs();
         virtio_device_reset(&m_VioDev);
         virtio_delete_queues(&m_VioDev);
         ctrlQueue.Close();
@@ -3849,6 +3864,8 @@ void VioGpuAdapter::VioGpuAdapterClose(BOOLEAN removing)
     }
     DbgPrint(TRACE_LEVEL_FATAL, ("<--- %s\n", __FUNCTION__));
 }
+
+PAGED_CODE_SEG_BEGIN
 
 BOOLEAN VioGpuAdapter::AckFeature(UINT64 Feature)
 {
@@ -3995,30 +4012,29 @@ NTSTATUS VioGpuAdapter::HWInit(PCM_RESOURCE_LIST pResList)
         {
             PGPU_VBUFFER vbuf = NULL;
 
-            ctrlQueue.AskCapsetInfo(&vbuf, i);
-            PGPU_RESP_CAPSET_INFO resp = (PGPU_RESP_CAPSET_INFO)vbuf->resp_buf;
-
-            if (!resp)
+            if (!ctrlQueue.AskCapsetInfo(&vbuf, i))
             {
                 DbgPrint(TRACE_LEVEL_FATAL, ("%s Failed to get info for capset %d", __FUNCTION__, i));
                 continue;
             }
 
-            ULONG capset_id = resp->capset_id;
-            if (capset_id > 63 || capset_id <= 0)
+            const GPU_RESP_CAPSET_INFO info = *(PGPU_RESP_CAPSET_INFO)vbuf->resp_buf;
+            ctrlQueue.ReleaseBuffer(vbuf);
+            const ULONG capset_id = info.capset_id;
+            if (info.hdr.type != VIRTIO_GPU_RESP_OK_CAPSET_INFO || capset_id > 63 || !capset_id)
             {
                 continue; // Invalid capset id, capsets ids are in range from 1 to 63 per specification
             }
             m_capsetInfos[capset_id].id = capset_id;
-            m_capsetInfos[capset_id].max_size = resp->capset_max_size;
-            m_capsetInfos[capset_id].max_version = resp->capset_max_version;
+            m_capsetInfos[capset_id].max_size = info.capset_max_size;
+            m_capsetInfos[capset_id].max_version = info.capset_max_version;
             m_supportedCapsetIDs |= 1ull << capset_id;
             DbgPrint(TRACE_LEVEL_FATAL,
                      ("CAPSET INFO %d    id: %d; version: %d; size: %d\n",
                       i,
                       capset_id,
-                      resp->capset_max_size,
-                      resp->capset_max_version));
+                      info.capset_max_size,
+                      info.capset_max_version));
         }
 
     } while (0);
@@ -4493,6 +4509,10 @@ void VioGpuAdapter::PublishBltProvenance(VIOGPU_BLT_PROVENANCE_REQ &sample, ULON
     ExReleaseFastMutex(&m_BltProvenanceLock);
 }
 
+// The completion DPC and ISR must stay resident, as must the map helpers
+// that run under spin locks below the configuration worker.
+PAGED_CODE_SEG_END
+
 void VioGpuAdapter::ReadBltTiming(VIOGPU_SYNC_BLT_SAMPLE_REQ &sample)
 {
     KIRQL oldIrql;
@@ -4593,6 +4613,8 @@ BOOLEAN VioGpuAdapter::InterruptRoutine(_In_ ULONG MessageNumber)
     return serviced;
 }
 
+PAGED_CODE_SEG_BEGIN
+
 void VioGpuAdapter::ThreadWork(_In_ PVOID Context)
 {
     VioGpuAdapter *pdev = reinterpret_cast<VioGpuAdapter *>(Context);
@@ -4653,6 +4675,8 @@ void VioGpuAdapter::ConfigChanged(void)
         }
     }
 }
+
+PAGED_CODE_SEG_END
 
 VOID VioGpuAdapter::PendingCreatePush(VioGpuAllocation *allocation)
 {
@@ -4841,6 +4865,14 @@ VioGpuAllocation *VioGpuAdapter::CookieMapLookup(ULONGLONG cookie)
     return found;
 }
 
+VioGpuAdapter::SHMEM_BITMAP::~SHMEM_BITMAP()
+{
+    if (Map.Buffer)
+    {
+        ExFreePoolWithTag(Map.Buffer, VIOGPUTAG);
+    }
+}
+
 ULONGLONG VioGpuAdapter::ShmemAlloc(SIZE_T size)
 {
     ULONG pages = (ULONG)((size + PAGE_SIZE - 1) >> PAGE_SHIFT);
@@ -4850,7 +4882,7 @@ ULONGLONG VioGpuAdapter::ShmemAlloc(SIZE_T size)
     }
     KIRQL irql;
     KeAcquireSpinLock(&m_PendingCreateLock, &irql);
-    if (m_ShmemBitmapBuffer == NULL)
+    if (m_Shmem.Map.Buffer == NULL)
     {
         if (!m_VioDev.shmem.available)
         {
@@ -4859,18 +4891,17 @@ ULONGLONG VioGpuAdapter::ShmemAlloc(SIZE_T size)
         }
         ULONG pageCount = (ULONG)(m_VioDev.shmem.length >> PAGE_SHIFT);
         ULONG bytes = ((pageCount + 31) / 32) * sizeof(ULONG);
-        m_ShmemBitmapBuffer = (PULONG)ExAllocatePoolZero(NonPagedPoolNx, bytes, VIOGPUTAG);
-        if (m_ShmemBitmapBuffer == NULL)
+        PULONG buffer = (PULONG)ExAllocatePoolZero(NonPagedPoolNx, bytes, VIOGPUTAG);
+        if (buffer == NULL)
         {
             KeReleaseSpinLock(&m_PendingCreateLock, irql);
             return (ULONGLONG)-1;
         }
-        m_ShmemPageCount = pageCount;
-        RtlInitializeBitMap(&m_ShmemBitmap, m_ShmemBitmapBuffer, pageCount);
+        RtlInitializeBitMap(&m_Shmem.Map, buffer, pageCount);
         // Keep the low window clear of KMD grants: VidMm placements and host
         // bookkeeping both start at 0, so handing out offsets from halfway up
         // the window keeps the two allocators apart.
-        m_ShmemSearchBase = pageCount / 2;
+        m_Shmem.SearchBase = pageCount / 2;
     }
     // First fit from a FIXED base, never from a rolling bump pointer.  The
     // bitmap recycles freed space either way, but a hint that only advances
@@ -4881,14 +4912,14 @@ ULONGLONG VioGpuAdapter::ShmemAlloc(SIZE_T size)
     // ranges ever mapped -- enough to degrade heap create/destroy ~12x after a
     // few hundred of them, for the rest of the boot.  First fit keeps a
     // churning workload inside one small window; the search stays under 1 us.
-    ULONG index = RtlFindClearBitsAndSet(&m_ShmemBitmap, pages, m_ShmemSearchBase);
+    ULONG index = RtlFindClearBitsAndSet(&m_Shmem.Map, pages, m_Shmem.SearchBase);
     if (index == 0xFFFFFFFF)
     {
-        index = RtlFindClearBitsAndSet(&m_ShmemBitmap, pages, 0);
+        index = RtlFindClearBitsAndSet(&m_Shmem.Map, pages, 0);
     }
     if (index != 0xFFFFFFFF)
     {
-        m_ShmemUsedPages += pages;
+        m_Shmem.UsedPages += pages;
     }
     KeReleaseSpinLock(&m_PendingCreateLock, irql);
     if (index == 0xFFFFFFFF)
@@ -4909,10 +4940,10 @@ VOID VioGpuAdapter::ShmemFree(ULONGLONG offset, SIZE_T size)
     ULONG index = (ULONG)(offset >> PAGE_SHIFT);
     KIRQL irql;
     KeAcquireSpinLock(&m_PendingCreateLock, &irql);
-    if (m_ShmemBitmapBuffer != NULL && index + pages <= m_ShmemPageCount)
+    if (m_Shmem.Map.Buffer != NULL && index + pages <= m_Shmem.Map.SizeOfBitMap)
     {
-        RtlClearBits(&m_ShmemBitmap, index, pages);
-        m_ShmemUsedPages -= min(pages, m_ShmemUsedPages);
+        RtlClearBits(&m_Shmem.Map, index, pages);
+        m_Shmem.UsedPages -= min(pages, m_Shmem.UsedPages);
     }
     KeReleaseSpinLock(&m_PendingCreateLock, irql);
 }

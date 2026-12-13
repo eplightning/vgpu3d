@@ -109,6 +109,8 @@ VioGpuDevice::~VioGpuDevice()
     ObDereferenceObject(m_Process);
 }
 
+PAGED_CODE_SEG_END
+
 NTSTATUS VioGpuDevice::ConfigureQueueEvent(const VIOGPU_QUEUE_EVENT_REQ &request, VIOGPU_UM_HANDLE guardHandle)
 {
     PAGED_CODE();
@@ -179,6 +181,8 @@ VioGpuQueueEvent *VioGpuDevice::ReferenceQueueEvent(ULONG ringIdx)
     KeReleaseSpinLock(&m_QueueEventLock, oldIrql);
     return state;
 }
+
+PAGED_CODE_SEG_BEGIN
 
 NTSTATUS VioGpuDevice::GenerateBltPresent(DXGKARG_PRESENT *pPresent, VioGpuDeviceAllocation *srcDev,
                                            VioGpuDeviceAllocation *dstDev, VioGpuCommand *cmd)

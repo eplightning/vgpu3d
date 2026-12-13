@@ -46,6 +46,7 @@ class VioGpuVidPN
     NTSTATUS AcquirePostDisplayOwnership();
     void ReleasePostDisplayOwnership(D3DDDI_VIDEO_PRESENT_TARGET_ID TargetId, DXGK_DISPLAY_INFORMATION *pDisplayInfo);
     void Powerdown();
+    void Shutdown();
 
     NTSTATUS IsVidPnSourceModeFieldsValid(CONST D3DKMDT_VIDPN_SOURCE_MODE *pSourceMode) const;
     NTSTATUS IsVidPnPathFieldsValid(CONST D3DKMDT_VIDPN_PRESENT_PATH *pPath) const;
@@ -276,12 +277,10 @@ class VioGpuVidPN
 
     // Drop every queued entry (deferred release -- callers may hold the lock
     // at DIRQL).  Used when a no-dependency latch (boot/GDI primary)
-    // supersedes the queued flips and at teardown.
+    // supersedes the queued flips.
     void FlipQueueClearLocked();
 
-    // Non-paged acquire/clear/release wrapper for PAGE-code callers (the
-    // destructor): code holding m_sourceLock must not fault.
-    void FlipQueueClear();
+    void ReleaseScanoutReferences();
 
     // What is ACTUALLY on screen, as opposed to what has been latched.
     // dxgkrnl retires a queued flip -- and frees the primary it displaced --
