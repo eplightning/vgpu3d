@@ -31,11 +31,16 @@
 #include "vgpu_blt.h"
 #include "vgpu_blt_pixels.h"
 #include "vgpu_fence_relay.h"
+#include "vgpu_modules.h"
 #define VK_USE_PLATFORM_WIN32_KHR
 #include <vulkan/vulkan.h>
 #include "vgpu_blt_convert.h"
 
 static HMODULE g_self;
+/* These private libraries are retained by the UMD's device factories.
+ * The Vulkan ICD, in contrast, belongs to the individual Vulkan device. */
+static HMODULE g_dxvk_d3d11;
+static HMODULE g_vkd3d_core;
 static INIT_ONCE present_trace_once = INIT_ONCE_STATIC_INIT;
 static REGHANDLE present_trace_provider;
 static const GUID present_trace_guid =
@@ -189,6 +194,29 @@ typedef HRESULT(WINAPI *PFN_D3D11_CREATE_DEVICE_DXVK)(
 #define VGPU_DXVK_D3D11 L"dxvk32_d3d11.dll"
 #endif
 
+static HMODULE
+vgpu_sibling(const WCHAR *name, BOOL load)
+{
+   WCHAR path[MAX_PATH];
+   DWORD n = GetModuleFileNameW(g_self, path, MAX_PATH);
+   if (!n || n >= ARRAYSIZE(path))
+      return NULL;
+   while (n && path[n - 1] != L'\\')
+      n--;
+   if (!n)
+      return NULL;
+   path[n] = 0;
+   if (n + wcslen(name) >= ARRAYSIZE(path))
+      return NULL;
+   wcscat(path, name);
+   if (!load)
+      return GetModuleHandleW(path);
+   HMODULE mod = LoadLibraryExW(path, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
+   if (!mod)
+      TR_LOG("vgpu: loading %ls failed (%lu)", name, GetLastError());
+   return mod;
+}
+
 static PFN_D3D11_CREATE_DEVICE_DXVK
 vgpu_dxvk_create_device(void)
 {
@@ -199,29 +227,20 @@ vgpu_dxvk_create_device(void)
    if (!InitOnceBeginInitialize(&once, 0, &pending, NULL))
       return NULL;
    if (pending) {
-      /* dxvk_d3d11.dll and its import dxvk_dxgi.dll sit next to this UMD in
-       * the DriverStore; LOAD_WITH_ALTERED_SEARCH_PATH resolves the import
-       * from that directory, never from System32. */
-      WCHAR path[MAX_PATH];
-      DWORD n = GetModuleFileNameW(g_self, path, MAX_PATH);
-      while (n && path[n - 1] != L'\\')
-         n--;
-      path[n] = 0;
-      if (n + 32 < MAX_PATH) {
-         wcscat(path, VGPU_DXVK_D3D11);
-         HMODULE dxvk = LoadLibraryExW(path, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
-         if (dxvk)
-            pfn = (PFN_D3D11_CREATE_DEVICE_DXVK)(void *)GetProcAddress(dxvk, "D3D11CreateDevice");
-         else
-            TR_LOG("vgpu: loading %ls failed (%lu)", VGPU_DXVK_D3D11, GetLastError());
-      }
-      InitOnceComplete(&once, 0, NULL);
+      HMODULE dxvk = vgpu_sibling(VGPU_DXVK_D3D11, TRUE);
+      if (dxvk)
+         pfn = (PFN_D3D11_CREATE_DEVICE_DXVK)(void *)GetProcAddress(dxvk, "D3D11CreateDevice");
+      if (pfn)
+         g_dxvk_d3d11 = dxvk;
+      InitOnceComplete(&once, pfn ? 0 : INIT_ONCE_INIT_FAILED, NULL);
    }
    return pfn;
 }
 
+static HRESULT vgpu_select_adapter(LUID luid, IDXGIAdapter **out);
+
 HRESULT
-npt_d3d11_create_device_internal(IDXGIAdapter *pAdapter,
+npt_d3d11_create_device_internal(LUID luid,
                                  D3D_DRIVER_TYPE DriverType,
                                  HMODULE Software,
                                  UINT Flags,
@@ -232,7 +251,6 @@ npt_d3d11_create_device_internal(IDXGIAdapter *pAdapter,
                                  D3D_FEATURE_LEVEL *pFeatureLevel,
                                  ID3D11DeviceContext **ppImmediateContext)
 {
-   (void)pAdapter;
    (void)DriverType;
    (void)Software;
 
@@ -240,12 +258,14 @@ npt_d3d11_create_device_internal(IDXGIAdapter *pAdapter,
    if (!create)
       return E_FAIL;
 
-   /* DXVK picks its own (only) Vulkan adapter: the Venus device of this GPU.
-    * The runtime-side debug layer belongs to the app's d3d11.dll, not here. */
+   IDXGIAdapter *adapter = NULL;
+   HRESULT hr = vgpu_select_adapter(luid, &adapter);
+   if (FAILED(hr))
+      return hr;
    Flags &= ~D3D11_CREATE_DEVICE_DEBUG;
-   HRESULT hr = create(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, Flags, pFeatureLevels,
-                       FeatureLevels, SDKVersion, ppDevice, pFeatureLevel,
-                       ppImmediateContext);
+   hr = create(adapter, D3D_DRIVER_TYPE_UNKNOWN, NULL, Flags, pFeatureLevels,
+               FeatureLevels, SDKVersion, ppDevice, pFeatureLevel, ppImmediateContext);
+   IDXGIAdapter_Release(adapter);
    if (FAILED(hr))
       TR_LOG("vgpu: DXVK D3D11CreateDevice failed 0x%08lx", hr);
    return hr;
@@ -284,30 +304,60 @@ static const GUID vgpu_IID_ID3D12DeviceFactory = { 0x61f307d3, 0xd34e, 0x4e7c, {
 
 typedef HRESULT(WINAPI *PFN_D3D12_GET_INTERFACE_VGPU)(REFCLSID, REFIID, void **);
 typedef HRESULT(WINAPI *PFN_CREATE_DXGI_FACTORY1_VGPU)(REFIID, void **);
+typedef HRESULT(WINAPI *PFN_CREATE_LUID_FACTORY_VGPU)(const LUID *, REFIID, void **);
 
-static HMODULE
-vgpu_load_sibling(const WCHAR *name)
+static HRESULT
+vgpu_select_adapter(LUID luid, IDXGIAdapter **out)
 {
-   WCHAR path[MAX_PATH];
-   DWORD n = GetModuleFileNameW(g_self, path, MAX_PATH);
-   while (n && path[n - 1] != L'\\')
-      n--;
-   path[n] = 0;
-   if (n + wcslen(name) + 1 >= MAX_PATH)
-      return NULL;
-   wcscat(path, name);
-   HMODULE mod = LoadLibraryExW(path, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
-   if (!mod)
-      TR_LOG("vgpu: loading %ls failed (%lu)", name, GetLastError());
-   return mod;
+   static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
+   static PFN_CREATE_DXGI_FACTORY1_VGPU create_factory;
+   static PFN_CREATE_LUID_FACTORY_VGPU create_for_luid;
+   BOOL pending;
+   *out = NULL;
+   if (!InitOnceBeginInitialize(&once, 0, &pending, NULL))
+      return E_FAIL;
+   if (pending) {
+      HMODULE dxgi = vgpu_sibling(VGPU_DXVK_DXGI, TRUE);
+      if (dxgi) {
+         create_factory = (void *)GetProcAddress(dxgi, "CreateDXGIFactory1");
+         create_for_luid = (void *)GetProcAddress(dxgi, "vgpuCreateDXGIFactoryForLuid");
+      }
+      InitOnceComplete(&once, create_factory ? 0 : INIT_ONCE_INIT_FAILED, NULL);
+   }
+   if (!create_factory)
+      return E_NOINTERFACE;
+
+   IDXGIFactory1 *factory = NULL;
+   HRESULT hr = create_for_luid && (luid.LowPart || luid.HighPart)
+      ? create_for_luid(&luid, &IID_IDXGIFactory1, (void **)&factory)
+      : create_factory(&IID_IDXGIFactory1, (void **)&factory);
+   if (FAILED(hr))
+      return hr;
+   for (UINT i = 0; ; ++i) {
+      IDXGIAdapter *adapter = NULL;
+      hr = IDXGIFactory1_EnumAdapters(factory, i, &adapter);
+      if (FAILED(hr))
+         break;
+      DXGI_ADAPTER_DESC desc;
+      if ((!luid.LowPart && !luid.HighPart) ||
+          (SUCCEEDED(IDXGIAdapter_GetDesc(adapter, &desc)) &&
+           desc.AdapterLuid.LowPart == luid.LowPart && desc.AdapterLuid.HighPart == luid.HighPart)) {
+         *out = adapter;
+         break;
+      }
+      IDXGIAdapter_Release(adapter);
+   }
+   IDXGIFactory1_Release(factory);
+   if (!*out)
+      TR_LOG("vgpu: DXVK adapter %08lx:%08lx unavailable hr=0x%08lx", luid.HighPart, luid.LowPart, hr);
+   return hr;
 }
 
 HRESULT
-npt_d3d12_create_device_internal(IUnknown *pAdapter, D3D_FEATURE_LEVEL MinimumFeatureLevel,
+npt_d3d12_create_device_internal(LUID luid, D3D_FEATURE_LEVEL MinimumFeatureLevel,
                                  REFIID riid, void **ppDevice)
 {
    static PFN_D3D12_GET_INTERFACE_VGPU get_interface;
-   static PFN_CREATE_DXGI_FACTORY1_VGPU create_factory;
    static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
    BOOL pending;
 
@@ -317,33 +367,25 @@ npt_d3d12_create_device_internal(IUnknown *pAdapter, D3D_FEATURE_LEVEL MinimumFe
    if (!InitOnceBeginInitialize(&once, 0, &pending, NULL))
       return E_FAIL;
    if (pending) {
-      HMODULE core = vgpu_load_sibling(VGPU_VKD3D_CORE);
+      HMODULE core = vgpu_sibling(VGPU_VKD3D_CORE, TRUE);
       if (core)
          get_interface = (PFN_D3D12_GET_INTERFACE_VGPU)(void *)GetProcAddress(core, "D3D12GetInterface");
-      HMODULE dxgi = vgpu_load_sibling(VGPU_DXVK_DXGI);
-      if (dxgi)
-         create_factory = (PFN_CREATE_DXGI_FACTORY1_VGPU)(void *)GetProcAddress(dxgi, "CreateDXGIFactory1");
-      InitOnceComplete(&once, 0, NULL);
+      if (get_interface)
+         g_vkd3d_core = core;
+      InitOnceComplete(&once, get_interface ? 0 : INIT_ONCE_INIT_FAILED, NULL);
    }
    if (!get_interface)
       return E_FAIL;
 
-   /* Hand vkd3d-proton DXVK's adapter for the Venus device: without one it
-    * would enumerate through the system DXGI, from inside the runtime's own
-    * device creation. */
    IDXGIAdapter *adapter = NULL;
-   if (!pAdapter && create_factory) {
-      IDXGIFactory1 *factory = NULL;
-      if (SUCCEEDED(create_factory(&IID_IDXGIFactory1, (void **)&factory))) {
-         IDXGIFactory1_EnumAdapters(factory, 0, &adapter);
-         IDXGIFactory1_Release(factory);
-      }
-   }
+   HRESULT hr = vgpu_select_adapter(luid, &adapter);
+   if (FAILED(hr))
+      return hr;
 
    vgpu_d3d12_device_factory *factory = NULL;
-   HRESULT hr = get_interface(&vgpu_CLSID_D3D12DeviceFactory, &vgpu_IID_ID3D12DeviceFactory, (void **)&factory);
+   hr = get_interface(&vgpu_CLSID_D3D12DeviceFactory, &vgpu_IID_ID3D12DeviceFactory, (void **)&factory);
    if (SUCCEEDED(hr)) {
-      hr = factory->lpVtbl->CreateDevice(factory, pAdapter ? pAdapter : (IUnknown *)adapter,
+      hr = factory->lpVtbl->CreateDevice(factory, (IUnknown *)adapter,
                                          MinimumFeatureLevel, riid, ppDevice);
       factory->lpVtbl->Release(factory);
    }
@@ -516,14 +558,31 @@ vgpu_queue_icd(VkInstance instance, VkDevice device)
    return icd;
 }
 
-static HMODULE
-vgpu_venus_module(void)
+HMODULE
+vgpuVkd3dModule(void)
 {
+   return g_vkd3d_core;
+}
+
+HMODULE
+vgpuDeviceModule(VkInstance instance, VkDevice device)
+{
+   /* During a live switch both DriverStore generations may be loaded.
+    * The layout override is thread-local within the ICD creating the image.
+    * A layer can own vkQueueSubmit, so fall back to the package path. */
+   HMODULE owner = vgpu_queue_icd(instance, device);
 #ifdef _WIN64
-   return GetModuleHandleW(L"vulkan_virtio.dll");
+   const WCHAR *name = L"vulkan_virtio.dll";
 #else
-   return GetModuleHandleW(L"vulkan_virtio32.dll");
+   const WCHAR *name = L"vulkan_virtio32.dll";
 #endif
+   BOOL direct = owner && vgpu_shared_order_export(owner, "vgpuVenusFlip14", "vgpuVenusFlip14@24");
+   HMODULE module = direct ? owner : vgpu_sibling(name, FALSE);
+   if (vgpuPresentTraceEnabled())
+      vgpuPresentTrace(L"Venus module found=%d direct=%d sibling=%d basenameMatch=%d",
+                       module != NULL, direct, module && module == vgpu_sibling(name, FALSE),
+                       module && module == GetModuleHandleW(name));
+   return module;
 }
 
 /* A Vulkan layer may own vkQueueSubmit and wrap the queue handle. In that
@@ -562,38 +621,36 @@ vgpu_layered_driver(VkInstance instance, VkPhysicalDevice physical)
 typedef BOOL (WINAPI *vgpu_flip_layout_fn)(UINT, UINT, UINT64, UINT64);
 
 static vgpu_flip_layout_fn
-vgpu_flip_entry(void)
+vgpu_flip_entry(HMODULE icd)
 {
-   HMODULE icd = vgpu_venus_module();
    return icd ? (void *)vgpu_shared_order_export(icd, "vgpuVenusFlip14", "vgpuVenusFlip14@24") : NULL;
 }
 
 static vgpu_flip_layout_fn
-vgpu_typeless_entry(void)
+vgpu_typeless_entry(HMODULE icd)
 {
-   HMODULE icd = vgpu_venus_module();
    return icd ? (void *)vgpu_shared_order_export(icd, "vgpuVenusFlip14Typeless",
                                                  "vgpuVenusFlip14Typeless@24") : NULL;
 }
 
 BOOL
-vgpuTypelessLayout(UINT width, UINT height)
+vgpuTypelessLayout(HMODULE icd, UINT width, UINT height)
 {
-   vgpu_flip_layout_fn entry = vgpu_typeless_entry();
+   vgpu_flip_layout_fn entry = vgpu_typeless_entry(icd);
    return entry && entry(width, height, 0, 0);
 }
 
 BOOL
-vgpuSharedLayout12(UINT width, UINT height)
+vgpuSharedLayout12(HMODULE icd, UINT width, UINT height)
 {
-   vgpu_flip_layout_fn entry = vgpu_flip_entry();
+   vgpu_flip_layout_fn entry = vgpu_flip_entry(icd);
    return entry && entry(width, height, 0, 0);
 }
 
 BOOL
-vgpuFlipLayout(UINT width, UINT height, UINT64 pitch, UINT64 offset)
+vgpuFlipLayout(HMODULE icd, UINT width, UINT height, UINT64 pitch, UINT64 offset)
 {
-   vgpu_flip_layout_fn entry = vgpu_flip_entry();
+   vgpu_flip_layout_fn entry = vgpu_flip_entry(icd);
    BOOL used = entry && entry(width, height, pitch, offset);
    if (!width && vgpuPresentTraceEnabled())
       vgpuPresentTrace(L"Flip11 create nv14=%d", used);
@@ -616,7 +673,8 @@ vgpuNeedsPrivateFlipTargets(PTRITON_DEVICE pD)
    interop->lpVtbl->GetSubmissionQueue(interop, &queue, &family);
    interop->lpVtbl->Release(interop);
 
-   HMODULE icd = vgpu_venus_module();
+   HMODULE icd = vgpuDeviceModule(instance, device);
+   pD->Km.VenusModule = icd;
    uint32_t (WINAPI *info)(VkQueue, BOOL *) = icd ?
       (void *)vgpu_shared_order_export(icd, "vgpuVenusQueryRenderer", "vgpuVenusQueryRenderer@8") : NULL;
    BOOL upload = FALSE;
@@ -901,13 +959,14 @@ struct vgpu_explicit_fence_relay {
    HRESULT status;
    BOOL stopping;
    BOOL event_registered;
+   BOOL signaler_removed;
 };
 
 static void
 vgpu_explicit_relay_publish(struct vgpu_explicit_fence_relay *relay, BOOL terminal)
 {
    PTRITON_DEVICE pD = relay->device;
-   if (relay->published >= relay->submitted)
+   if (relay->signaler_removed || relay->published >= relay->submitted)
       return;
 
    const HRESULT removed = ID3D11Device1_GetDeviceRemovedReason(pD->pDev1);
@@ -928,6 +987,9 @@ vgpu_explicit_relay_publish(struct vgpu_explicit_fence_relay *relay, BOOL termin
          fputs("Triton explicit fence: inner completion published from private device\n", stderr);
       relay->published = value;
    } else {
+      /* Once WDDM removes the private device its fence handle cannot
+       * be signalled again. Keep the failed serial unpublished. */
+      relay->signaler_removed = hr == HRESULT_FROM_NT(STATUS_DEVICE_REMOVED);
       if (SUCCEEDED(relay->status))
          relay->status = hr;
       fprintf(stderr, "Triton explicit fence: publish inner completion failed hr=0x%08lx\n", hr);
@@ -954,7 +1016,7 @@ vgpu_explicit_relay_complete(PTP_CALLBACK_INSTANCE instance, PVOID data,
       if (result == WAIT_TIMEOUT && vgpuPresentTraceEnabled())
          vgpuPresentTrace(L"Relay recheck submitted=%llu published=%llu", relay->submitted, relay->published);
       vgpu_explicit_relay_publish(relay, FALSE);
-      if (relay->published < relay->submitted)
+      if (!relay->signaler_removed && relay->published < relay->submitted)
          vgpu_explicit_relay_arm(relay);
    }
    ReleaseSRWLockExclusive(&relay->lock);
@@ -1028,7 +1090,7 @@ vgpu_explicit_relay_init(PTRITON_DEVICE pD)
    relay->device = pD;
    InitializeSRWLock(&relay->lock);
 
-   HMODULE dxvk = GetModuleHandleW(VGPU_DXVK_D3D11);
+   HMODULE dxvk = g_dxvk_d3d11;
    if (dxvk) {
       relay->flush = (void *)vgpu_shared_order_export(dxvk, "vgpuDxvkFlushSubmission", "vgpuDxvkFlushSubmission@4");
       relay->completed = (void *)vgpu_shared_order_export(dxvk, "vgpuDxvkCompletedSubmission", "vgpuDxvkCompletedSubmission@4");
@@ -1139,8 +1201,8 @@ vgpu_explicit_fence_import(PTRITON_DEVICE pD, ID3D11Fence *fence, HANDLE shared)
    interop->lpVtbl->GetSubmissionQueue(interop, &queue, &family);
    interop->lpVtbl->Release(interop);
 
-   HMODULE icd = vgpu_venus_module();
-   HMODULE dxvk = GetModuleHandleW(VGPU_DXVK_D3D11);
+   HMODULE icd = pD->Km.VenusModule;
+   HMODULE dxvk = g_dxvk_d3d11;
    if (!queue || !icd || !dxvk)
       return E_NOINTERFACE;
    VkSemaphore (WINAPI *get_semaphore)(ID3D11Fence *) =
@@ -1468,7 +1530,7 @@ vgpuExplicitFenceFlush(PTRITON_DEVICE pD)
    relay->submitted = value;
    if (FAILED(relay->status))
       vgpu_explicit_relay_publish(relay, FALSE);
-   if (was_idle && relay->published < relay->submitted) {
+   if (was_idle && !relay->signaler_removed && relay->published < relay->submitted) {
       /* Late registration can miss a submission that had already completed. */
       const UINT64 completed = relay->completed(pD->pCtx1);
       if (pD->explicitFenceTrace)
@@ -1547,45 +1609,66 @@ vgpu_plane_layout(IUnknown *tex, uint64_t *pitch, uint64_t *offset)
    return ok;
 }
 
-/* A private D3DKMT device on our adapter, used to resolve a global share
- * handle to the KMD's res_id (RES_INFO). */
-static struct {
-   INIT_ONCE once;
+/* Runtime callback handles cannot be passed to D3DKMT. Keep a lazily
+ * opened helper per Triton device. Temporary aliases must be destroyed
+ * through the exact helper that created them, even during replacement. */
+struct vgpu_share_device {
+   LONG refs;
    D3DKMT_HANDLE adapter, device;
    bool shared_bar_views;
+   PFND3DKMT_DESTROYDEVICE destroyDevice;
+   PFND3DKMT_CLOSEADAPTER closeAdapter;
    PFND3DKMT_QUERYRESOURCEINFO queryResourceInfo;
    PFND3DKMT_OPENRESOURCE openResource;
    PFND3DKMT_CREATEALLOCATION createAllocation;
    PFND3DKMT_DESTROYALLOCATION destroyAllocation;
    PFND3DKMT_ESCAPE escape;
-} vgpu_kmt = { INIT_ONCE_STATIC_INIT };
+};
 
-static BOOL CALLBACK
-vgpu_kmt_init(PINIT_ONCE once, PVOID param, PVOID *ctx)
+static void
+vgpu_share_put(struct vgpu_share_device *kmt)
 {
-   (void)once;
-   (void)param;
-   (void)ctx;
+   if (!kmt || InterlockedDecrement(&kmt->refs))
+      return;
+   D3DKMT_DESTROYDEVICE destroy = { .hDevice = kmt->device };
+   D3DKMT_CLOSEADAPTER close = { .hAdapter = kmt->adapter };
+   NTSTATUS status = kmt->destroyDevice(&destroy);
+   if (!NT_SUCCESS(status))
+      TR_LOG("vgpu: destroy share device failed 0x%08lx", status);
+   status = kmt->closeAdapter(&close);
+   if (!NT_SUCCESS(status))
+      TR_LOG("vgpu: close share adapter failed 0x%08lx", status);
+   HeapFree(GetProcessHeap(), 0, kmt);
+}
+
+static struct vgpu_share_device *
+vgpu_share_create(LUID luid)
+{
+   struct vgpu_share_device api = { .refs = 1 };
    HMODULE gdi = GetModuleHandleA("gdi32.dll");
    if (!gdi)
       gdi = LoadLibraryA("gdi32.dll");
+   if (!gdi)
+      return NULL;
    PFND3DKMT_ENUMADAPTERS2 enumAdapters2 = (void *)GetProcAddress(gdi, "D3DKMTEnumAdapters2");
    PFND3DKMT_QUERYADAPTERINFO queryAdapterInfo = (void *)GetProcAddress(gdi, "D3DKMTQueryAdapterInfo");
    PFND3DKMT_CREATEDEVICE createDevice = (void *)GetProcAddress(gdi, "D3DKMTCreateDevice");
-   PFND3DKMT_CLOSEADAPTER closeAdapter = (void *)GetProcAddress(gdi, "D3DKMTCloseAdapter");
-   vgpu_kmt.queryResourceInfo = (void *)GetProcAddress(gdi, "D3DKMTQueryResourceInfo");
-   vgpu_kmt.openResource = (void *)GetProcAddress(gdi, "D3DKMTOpenResource");
-   vgpu_kmt.createAllocation = (void *)GetProcAddress(gdi, "D3DKMTCreateAllocation");
-   vgpu_kmt.destroyAllocation = (void *)GetProcAddress(gdi, "D3DKMTDestroyAllocation");
-   vgpu_kmt.escape = (void *)GetProcAddress(gdi, "D3DKMTEscape");
-   if (!enumAdapters2 || !queryAdapterInfo || !createDevice || !vgpu_kmt.queryResourceInfo ||
-       !vgpu_kmt.openResource || !vgpu_kmt.destroyAllocation || !vgpu_kmt.escape)
-      return TRUE;
+   api.destroyDevice = (void *)GetProcAddress(gdi, "D3DKMTDestroyDevice");
+   api.closeAdapter = (void *)GetProcAddress(gdi, "D3DKMTCloseAdapter");
+   api.queryResourceInfo = (void *)GetProcAddress(gdi, "D3DKMTQueryResourceInfo");
+   api.openResource = (void *)GetProcAddress(gdi, "D3DKMTOpenResource");
+   api.createAllocation = (void *)GetProcAddress(gdi, "D3DKMTCreateAllocation");
+   api.destroyAllocation = (void *)GetProcAddress(gdi, "D3DKMTDestroyAllocation");
+   api.escape = (void *)GetProcAddress(gdi, "D3DKMTEscape");
+   if (!api.destroyDevice || !api.closeAdapter || !enumAdapters2 || !queryAdapterInfo || !createDevice || !api.queryResourceInfo ||
+       !api.openResource || !api.destroyAllocation || !api.escape)
+      return NULL;
 
    D3DKMT_ADAPTERINFO infos[16];
    D3DKMT_ENUMADAPTERS2 e = { .NumAdapters = 16, .pAdapters = infos };
    if (!NT_SUCCESS(enumAdapters2(&e)))
-      return TRUE;
+      return NULL;
+   struct vgpu_share_device *result = NULL;
    for (ULONG i = 0; i < e.NumAdapters; i++) {
       VIOGPU_ADAPTERINFO ai = { 0 };
       D3DKMT_QUERYADAPTERINFO q = {
@@ -1594,39 +1677,93 @@ vgpu_kmt_init(PINIT_ONCE once, PVOID param, PVOID *ctx)
          .pPrivateDriverData = &ai,
          .PrivateDriverDataSize = sizeof(ai),
       };
-      if (!vgpu_kmt.adapter && NT_SUCCESS(queryAdapterInfo(&q)) && ai.IamVioGPU == VIOGPU_IAM) {
+      if (!result && ((!luid.LowPart && !luid.HighPart) ||
+                      (infos[i].AdapterLuid.LowPart == luid.LowPart && infos[i].AdapterLuid.HighPart == luid.HighPart)) &&
+          NT_SUCCESS(queryAdapterInfo(&q)) && ai.IamVioGPU == VIOGPU_IAM) {
          D3DKMT_CREATEDEVICE cd = { .hAdapter = infos[i].hAdapter };
-         if (NT_SUCCESS(createDevice(&cd))) {
-            vgpu_kmt.adapter = infos[i].hAdapter;
-            vgpu_kmt.device = cd.hDevice;
-            vgpu_kmt.shared_bar_views = ai.Flags.SharedBarViews;
+         result = HeapAlloc(GetProcessHeap(), 0, sizeof(*result));
+         if (result && NT_SUCCESS(createDevice(&cd))) {
+            api.adapter = infos[i].hAdapter;
+            api.device = cd.hDevice;
+            api.shared_bar_views = ai.Flags.SharedBarViews;
+            *result = api;
             continue;
          }
+         if (result)
+            HeapFree(GetProcessHeap(), 0, result);
+         result = NULL;
       }
       D3DKMT_CLOSEADAPTER c = { .hAdapter = infos[i].hAdapter };
-      if (closeAdapter)
-         closeAdapter(&c);
+      NTSTATUS status = api.closeAdapter(&c);
+      if (!NT_SUCCESS(status))
+         TR_LOG("vgpu: close enumerated adapter failed 0x%08lx", status);
    }
-   if (!vgpu_kmt.device)
-      TR_LOG("vgpu: no viogpu D3DKMT adapter for share-handle lookups");
-   return TRUE;
+   return result;
+}
+
+static struct vgpu_share_device *
+vgpu_share_get(TRITON_KM *km)
+{
+   AcquireSRWLockShared(&km->ShareLock);
+   struct vgpu_share_device *kmt = km->ShareDevice;
+   if (kmt)
+      InterlockedIncrement(&kmt->refs);
+   ReleaseSRWLockShared(&km->ShareLock);
+   if (kmt)
+      return kmt;
+
+   struct vgpu_share_device *fresh = vgpu_share_create(km->AdapterLuid);
+   if (!fresh)
+      return NULL;
+   AcquireSRWLockExclusive(&km->ShareLock);
+   if (!km->ShareDevice)
+      km->ShareDevice = fresh;
+   kmt = km->ShareDevice;
+   InterlockedIncrement(&kmt->refs);
+   ReleaseSRWLockExclusive(&km->ShareLock);
+   if (fresh != kmt)
+      vgpu_share_put(fresh);
+   return kmt;
+}
+
+static void
+vgpu_share_detach(TRITON_KM *km, struct vgpu_share_device *expected)
+{
+   AcquireSRWLockExclusive(&km->ShareLock);
+   struct vgpu_share_device *old = km->ShareDevice;
+   if (!expected || old == expected)
+      km->ShareDevice = NULL;
+   else
+      old = NULL;
+   ReleaseSRWLockExclusive(&km->ShareLock);
+   vgpu_share_put(old);
+}
+
+void
+vgpuReleaseShareDevice(TRITON_KM *km)
+{
+   vgpu_share_detach(km, NULL);
+}
+
+static bool
+vgpu_share_stale(NTSTATUS status)
+{
+   return status == STATUS_DEVICE_REMOVED || status == STATUS_DEVICE_NOT_CONNECTED ||
+          status == STATUS_DEVICE_DOES_NOT_EXIST || status == STATUS_INVALID_HANDLE ||
+          status == STATUS_INVALID_PARAMETER || status == STATUS_GRAPHICS_INVALID_DISPLAY_ADAPTER;
 }
 
 /* global share handle -> KMD res_id and size, via a transient open */
-static bool
-vgpu_kmt_res_info(D3DKMT_HANDLE global, uint32_t *res_id, uint64_t *size,
+static NTSTATUS
+vgpu_kmt_query(struct vgpu_share_device *kmt, D3DKMT_HANDLE global, uint32_t *res_id, uint64_t *size,
                   uint64_t *cookie, const VIOGPU_BLT_BAR_SOURCE_REQ *bar)
 {
-   InitOnceExecuteOnce(&vgpu_kmt.once, vgpu_kmt_init, NULL, NULL);
-   if (!vgpu_kmt.device)
-      return false;
-
-   D3DKMT_QUERYRESOURCEINFO q = { .hDevice = vgpu_kmt.device, .hGlobalShare = global };
-   NTSTATUS st = vgpu_kmt.queryResourceInfo(&q);
+   D3DKMT_QUERYRESOURCEINFO q = { .hDevice = kmt->device, .hGlobalShare = global };
+   NTSTATUS st = kmt->queryResourceInfo(&q);
    if (!NT_SUCCESS(st) || q.NumAllocations < 1 || q.NumAllocations > 4) {
       TR_LOG("vgpu: D3DKMTQueryResourceInfo(0x%x) failed 0x%lx n=%u", global, st,
              q.NumAllocations);
-      return false;
+      return NT_SUCCESS(st) ? STATUS_UNSUCCESSFUL : st;
    }
 
    uint8_t drvdata[4][512];
@@ -1640,10 +1777,10 @@ vgpu_kmt_res_info(D3DKMT_HANDLE global, uint32_t *res_id, uint64_t *size,
    if (q.PrivateRuntimeDataSize > sizeof(rt) || q.ResourcePrivateDriverDataSize > sizeof(res) ||
        q.TotalPrivateDriverDataSize > sizeof(drvdata)) {
       TR_LOG("vgpu: share handle 0x%x private data too large", global);
-      return false;
+      return STATUS_UNSUCCESSFUL;
    }
    D3DKMT_OPENRESOURCE o = {
-      .hDevice = vgpu_kmt.device,
+      .hDevice = kmt->device,
       .hGlobalShare = global,
       .NumAllocations = q.NumAllocations,
       .pOpenAllocationInfo = oai,
@@ -1654,15 +1791,15 @@ vgpu_kmt_res_info(D3DKMT_HANDLE global, uint32_t *res_id, uint64_t *size,
       .pTotalPrivateDriverDataBuffer = drvdata,
       .TotalPrivateDriverDataBufferSize = q.TotalPrivateDriverDataSize,
    };
-   st = vgpu_kmt.openResource(&o);
+   st = kmt->openResource(&o);
    if (!NT_SUCCESS(st)) {
       TR_LOG("vgpu: D3DKMTOpenResource(0x%x) failed 0x%lx", global, st);
-      return false;
+      return st;
    }
 
    VIOGPU_ESCAPE esc;
    memset(&esc, 0, sizeof(esc));
-   esc.Type = vgpu_kmt.shared_bar_views ? VIOGPU_RES_QUERY_INFO : VIOGPU_RES_INFO;
+   esc.Type = kmt->shared_bar_views ? VIOGPU_RES_QUERY_INFO : VIOGPU_RES_INFO;
    esc.DataLength = sizeof(esc.ResourceInfo);
    esc.ResourceInfo.ResHandle = oai[0].hAllocation;
    /* the creator's (Venus) lookup cookie from the create-time private data:
@@ -1671,12 +1808,12 @@ vgpu_kmt_res_info(D3DKMT_HANDLE global, uint32_t *res_id, uint64_t *size,
       esc.ResourceInfo.LookupCookie =
          ((const VIOGPU_CREATE_ALLOCATION_EXCHANGE_EX *)oai[0].pPrivateDriverData)->LookupCookie;
    D3DKMT_ESCAPE e = {
-      .hAdapter = vgpu_kmt.adapter,
-      .hDevice = vgpu_kmt.device,
+      .hAdapter = kmt->adapter,
+      .hDevice = kmt->device,
       .pPrivateDriverData = &esc,
       .PrivateDriverDataSize = sizeof(esc),
    };
-   st = vgpu_kmt.escape(&e);
+   st = kmt->escape(&e);
    bool ok = NT_SUCCESS(st) && esc.ResourceInfo.IsCreated && esc.ResourceInfo.Id;
    if (ok) {
       *res_id = esc.ResourceInfo.Id;
@@ -1689,7 +1826,7 @@ vgpu_kmt_res_info(D3DKMT_HANDLE global, uint32_t *res_id, uint64_t *size,
 
    if (ok && bar) {
       esc.Type = VIOGPU_RES_ACQUIRE_VIEW;
-      st = vgpu_kmt.escape(&e);
+      st = kmt->escape(&e);
       ok = false;
       if (NT_SUCCESS(st)) {
          esc.Type = VIOGPU_BLT_BAR_SOURCE;
@@ -1697,7 +1834,7 @@ vgpu_kmt_res_info(D3DKMT_HANDLE global, uint32_t *res_id, uint64_t *size,
          esc.BltBarSource = *bar;
          esc.BltBarSource.Allocation = oai[0].hAllocation;
          esc.BltBarSource.LookupCookie = *cookie;
-         st = vgpu_kmt.escape(&e);
+         st = kmt->escape(&e);
          ok = NT_SUCCESS(st);
 
          esc.Type = VIOGPU_RES_RELEASE_VIEW;
@@ -1705,29 +1842,54 @@ vgpu_kmt_res_info(D3DKMT_HANDLE global, uint32_t *res_id, uint64_t *size,
          esc.ResRelease = (VIOGPU_RES_RELEASE_REQ){
             .ResHandle = oai[0].hAllocation, .LookupCookie = *cookie,
          };
-         NTSTATUS released = vgpu_kmt.escape(&e);
-         if (!NT_SUCCESS(released))
+         NTSTATUS released = kmt->escape(&e);
+         if (!NT_SUCCESS(released)) {
+            st = released;
             ok = false;
+         }
       }
       if (!ok)
          TR_LOG("vgpu: BAR export registration failed (status=0x%08lx)", (unsigned long)st);
    }
 
-   D3DKMT_DESTROYALLOCATION d = { .hDevice = vgpu_kmt.device, .hResource = o.hResource };
-   vgpu_kmt.destroyAllocation(&d);
-   return ok;
+   D3DKMT_DESTROYALLOCATION d = { .hDevice = kmt->device, .hResource = o.hResource };
+   NTSTATUS closed = kmt->destroyAllocation(&d);
+   if (!NT_SUCCESS(closed)) {
+      TR_LOG("vgpu: release transient share failed 0x%08lx", closed);
+      if (vgpu_share_stale(closed))
+         return closed;
+   }
+   return ok ? STATUS_SUCCESS : (NT_SUCCESS(st) ? STATUS_UNSUCCESSFUL : st);
+}
+
+static bool
+vgpu_kmt_res_info(TRITON_KM *km, D3DKMT_HANDLE global, uint32_t *res_id, uint64_t *size,
+                  uint64_t *cookie, const VIOGPU_BLT_BAR_SOURCE_REQ *bar)
+{
+   for (unsigned attempt = 0; attempt < 2; ++attempt) {
+      struct vgpu_share_device *kmt = vgpu_share_get(km);
+      if (!kmt)
+         return false;
+      NTSTATUS status = vgpu_kmt_query(kmt, global, res_id, size, cookie, bar);
+      if (vgpu_share_stale(status))
+         vgpu_share_detach(km, kmt);
+      vgpu_share_put(kmt);
+      if (!vgpu_share_stale(status))
+         return NT_SUCCESS(status);
+   }
+   return false;
 }
 
 extern ULONGLONG vgpuMintAllocCookie(void);
 
 BOOL
-vgpuPrepareBarBltAlias(HANDLE share, UINT width, UINT height, UINT pitch, UINT offset,
+vgpuPrepareBarBltAlias(TRITON_KM *km, HANDLE share, UINT width, UINT height, UINT pitch, UINT offset,
                        VIOGPU_CREATE_ALLOCATION_ALIAS *alias)
 {
    const VIOGPU_BLT_BAR_SOURCE_REQ layout = {.Width = width, .Height = height, .Pitch = pitch, .Offset = offset};
    uint32_t id;
    uint64_t size, cookie;
-   if (!share || !vgpu_kmt_res_info((D3DKMT_HANDLE)(uintptr_t)share, &id, &size, &cookie, &layout))
+   if (!share || !vgpu_kmt_res_info(km, (D3DKMT_HANDLE)(uintptr_t)share, &id, &size, &cookie, &layout))
       return FALSE;
 
    *alias = (VIOGPU_CREATE_ALLOCATION_ALIAS) {
@@ -1764,7 +1926,7 @@ static HANDLE
 vgpu_vkd3d_resource_kmt(IUnknown *res)
 {
    static const GUID iid_d3d12_resource = { 0x696442be, 0xa72e, 0x4059, { 0xbc, 0x79, 0x5b, 0x5c, 0x98, 0x04, 0x0f, 0xad } };
-   HMODULE core = GetModuleHandleW(VGPU_VKD3D_CORE);
+   HMODULE core = vgpuVkd3dModule();
    PFN_VKD3D_RESOURCE_KMT_VGPU fn =
       core ? (PFN_VKD3D_RESOURCE_KMT_VGPU)(void *)GetProcAddress(core, "vkd3d_vgpu_resource_kmt") : NULL;
    IUnknown *d3d12 = NULL;
@@ -1776,7 +1938,7 @@ vgpu_vkd3d_resource_kmt(IUnknown *res)
 }
 
 bool
-tritonSharedBridgeExportBlob(void *pResourceWrapper, struct triton_shared_texture_desc *desc)
+tritonSharedBridgeExportBlob(TRITON_KM *km, void *pResourceWrapper, struct triton_shared_texture_desc *desc)
 {
    IUnknown *tex = pResourceWrapper;
    IDXGIResource *dxgi = NULL;
@@ -1800,7 +1962,7 @@ tritonSharedBridgeExportBlob(void *pResourceWrapper, struct triton_shared_textur
 
    uint32_t res_id = 0;
    uint64_t size = 0;
-   if (!vgpu_kmt_res_info((D3DKMT_HANDLE)(uintptr_t)share, &res_id, &size, &desc->backing_cookie, NULL))
+   if (!vgpu_kmt_res_info(km, (D3DKMT_HANDLE)(uintptr_t)share, &res_id, &size, &desc->backing_cookie, NULL))
       return false;
 
    desc->blob_id = res_id;
@@ -1811,7 +1973,7 @@ tritonSharedBridgeExportBlob(void *pResourceWrapper, struct triton_shared_textur
    desc->texture_layout = 0;
    uint64_t pitch = 0, offset = 0;
    if (d3d12) {
-      HMODULE core = GetModuleHandleW(VGPU_VKD3D_CORE);
+      HMODULE core = vgpuVkd3dModule();
       BOOL (WINAPI *get_layout)(IUnknown *, VkSubresourceLayout *) =
          core ? (void *)GetProcAddress(core, "vkd3d_vgpu_linear_texture_layout") : NULL;
       VkSubresourceLayout layout;
@@ -1855,10 +2017,10 @@ tritonSharedBridgeReleaseImportRes(void *pDeviceWrapper, uint32_t alloc, uint32_
 
 
 static NTSTATUS
-vgpu_create_import_alias(uint32_t res_id, const struct triton_shared_texture_desc *desc,
+vgpu_create_import_alias(struct vgpu_share_device *kmt, uint32_t res_id, const struct triton_shared_texture_desc *desc,
                          D3DKMT_HANDLE *resource, D3DKMT_HANDLE *share)
 {
-   if (!vgpu_kmt.createAllocation)
+   if (!kmt->createAllocation)
       return STATUS_NOT_SUPPORTED;
 
    VIOGPU_CREATE_RESOURCE_EXCHANGE resourceData = { 0 };
@@ -1878,14 +2040,14 @@ vgpu_create_import_alias(uint32_t res_id, const struct triton_shared_texture_des
       .PrivateDriverDataSize = sizeof(alias),
    };
    D3DKMT_CREATEALLOCATION create = {
-      .hDevice = vgpu_kmt.device,
+      .hDevice = kmt->device,
       .pPrivateDriverData = &resourceData,
       .PrivateDriverDataSize = sizeof(resourceData),
       .NumAllocations = 1,
       .pAllocationInfo = &info,
       .Flags = { .CreateResource = 1, .CreateShared = 1 },
    };
-   NTSTATUS status = vgpu_kmt.createAllocation(&create);
+   NTSTATUS status = kmt->createAllocation(&create);
    if (NT_SUCCESS(status)) {
       *resource = create.hResource;
       *share = create.hGlobalShare;
@@ -1893,28 +2055,68 @@ vgpu_create_import_alias(uint32_t res_id, const struct triton_shared_texture_des
    return status;
 }
 
+static NTSTATUS
+vgpu_open_alias(TRITON_KM *km, uint32_t res_id, const struct triton_shared_texture_desc *desc,
+                D3DKMT_HANDLE *resource, D3DKMT_HANDLE *share, struct vgpu_share_device **owner)
+{
+   NTSTATUS status = STATUS_DEVICE_REMOVED;
+   for (unsigned attempt = 0; attempt < 2; ++attempt) {
+      struct vgpu_share_device *kmt = vgpu_share_get(km);
+      if (!kmt)
+         return STATUS_DEVICE_REMOVED;
+      if (desc->modifier) {
+         /* A failed DXVK import can have a valid share. Refresh the
+          * helper before treating an invalid global handle as expired. */
+         D3DKMT_QUERYRESOURCEINFO query = {
+            .hDevice = kmt->device,
+            .hGlobalShare = (D3DKMT_HANDLE)desc->modifier,
+         };
+         status = kmt->queryResourceInfo(&query);
+         if (!attempt && vgpu_share_stale(status)) {
+            vgpu_share_detach(km, kmt);
+            vgpu_share_put(kmt);
+            continue;
+         }
+         if (status != STATUS_INVALID_HANDLE && status != STATUS_INVALID_PARAMETER) {
+            if (vgpu_share_stale(status))
+               vgpu_share_detach(km, kmt);
+            vgpu_share_put(kmt);
+            return NT_SUCCESS(status) ? STATUS_UNSUCCESSFUL : status;
+         }
+      }
+      status = vgpu_create_import_alias(kmt, res_id, desc, resource, share);
+      if (NT_SUCCESS(status)) {
+         *owner = kmt;
+         return status;
+      }
+      if (vgpu_share_stale(status))
+         vgpu_share_detach(km, kmt);
+      vgpu_share_put(kmt);
+      if (!vgpu_share_stale(status))
+         break;
+   }
+   return status;
+}
+
 HRESULT
-vgpuOpenSharedTexture12(ID3D12Device *device, const D3D12_RESOURCE_DESC *texture,
+vgpuOpenSharedTexture12(TRITON_KM *km, ID3D12Device *device, const D3D12_RESOURCE_DESC *texture,
                         const VIOGPU_RESOURCE_SHARED_TEXTURE_OPTIONS *options,
                         UINT res_id, UINT64 size, ID3D12Resource **out)
 {
-   HMODULE core = GetModuleHandleW(VGPU_VKD3D_CORE);
+   HMODULE core = vgpuVkd3dModule();
    HRESULT (WINAPI *import)(ID3D12Device *, const D3D12_RESOURCE_DESC *, HANDLE,
                             const VkSubresourceLayout *, const UINT64 *, ID3D12Resource **) =
       core ? (void *)GetProcAddress(core, "vkd3d_vgpu_open_linear_texture") : NULL;
    if (!import)
       return E_NOINTERFACE;
 
-   InitOnceExecuteOnce(&vgpu_kmt.once, vgpu_kmt_init, NULL, NULL);
-   if (!vgpu_kmt.device)
-      return E_NOINTERFACE;
-
+   struct vgpu_share_device *kmt = NULL;
    struct triton_shared_texture_desc desc = {
       .allocation_size = size,
       .backing_cookie = VioGpuSharedTexCookie(options->create_ctx_id, options->blob_id),
    };
    D3DKMT_HANDLE resource = 0, share = 0;
-   NTSTATUS status = vgpu_create_import_alias(res_id, &desc, &resource, &share);
+   NTSTATUS status = vgpu_open_alias(km, res_id, &desc, &resource, &share, &kmt);
    if (!NT_SUCCESS(status))
       return HRESULT_FROM_NT(status);
 
@@ -1926,7 +2128,7 @@ vgpuOpenSharedTexture12(ID3D12Device *device, const D3D12_RESOURCE_DESC *texture
       };
       const BOOL tiled = options->texture_layout == TRITON_TEXTURE_LAYOUT_NV14_COMPANION ||
                          options->texture_layout == TRITON_TEXTURE_LAYOUT_NV14;
-      vgpu_flip_layout_fn entry = tiled ? vgpu_flip_entry() : NULL;
+      vgpu_flip_layout_fn entry = tiled ? vgpu_flip_entry(km->VenusModule) : NULL;
       if (!tiled || entry) {
          if (entry)
             entry(options->width, options->height, plane.rowPitch, plane.offset);
@@ -1940,16 +2142,17 @@ vgpuOpenSharedTexture12(ID3D12Device *device, const D3D12_RESOURCE_DESC *texture
       }
    }
    if (resource) {
-      const D3DKMT_DESTROYALLOCATION destroy = { .hDevice = vgpu_kmt.device, .hResource = resource };
-      status = vgpu_kmt.destroyAllocation(&destroy);
+      const D3DKMT_DESTROYALLOCATION destroy = { .hDevice = kmt->device, .hResource = resource };
+      status = kmt->destroyAllocation(&destroy);
       if (!NT_SUCCESS(status))
          TR_LOG("12.shared: close temporary KMT alias failed status=0x%08lx", status);
    }
+   vgpu_share_put(kmt);
    return hr;
 }
 
 static HRESULT
-vgpu_open_dxvk_texture(vgpu_interop *interop, const D3D11_TEXTURE2D_DESC1 *texture_desc,
+vgpu_open_dxvk_texture(HMODULE icd, vgpu_interop *interop, const D3D11_TEXTURE2D_DESC1 *texture_desc,
                        const struct triton_shared_texture_desc *desc, HANDLE handle,
                        ID3D11Texture2D **texture)
 {
@@ -1960,7 +2163,7 @@ vgpu_open_dxvk_texture(vgpu_interop *interop, const D3D11_TEXTURE2D_DESC1 *textu
    const BOOL typeless = desc->format == DXGI_FORMAT_R8G8B8A8_TYPELESS ||
                          desc->format == DXGI_FORMAT_B8G8R8A8_TYPELESS ||
                          desc->format == DXGI_FORMAT_B8G8R8X8_TYPELESS;
-   vgpu_flip_layout_fn entry = typeless ? vgpu_typeless_entry() : vgpu_flip_entry();
+   vgpu_flip_layout_fn entry = typeless ? vgpu_typeless_entry(icd) : vgpu_flip_entry(icd);
    if (!entry || desc->plane_count != 1 || !desc->planes[0].pitch ||
        !desc->width || !desc->height)
       return E_INVALIDARG;
@@ -1981,44 +2184,34 @@ vgpu_open_dxvk_texture(vgpu_interop *interop, const D3D11_TEXTURE2D_DESC1 *textu
 }
 
 static HRESULT
-vgpu_recover_expired_share(vgpu_interop *interop, const D3D11_TEXTURE2D_DESC1 *texture_desc,
+vgpu_recover_expired_share(TRITON_KM *km, vgpu_interop *interop, const D3D11_TEXTURE2D_DESC1 *texture_desc,
                            uint32_t res_id, const struct triton_shared_texture_desc *desc,
                            HRESULT original_hr, ID3D11Texture2D **texture)
 {
-   InitOnceExecuteOnce(&vgpu_kmt.once, vgpu_kmt_init, NULL, NULL);
-   if (!vgpu_kmt.device)
-      return original_hr;
-
-   /* A Vulkan import can fail even when the KMT handle is live. Only an
-    * expired handle warrants publishing a replacement share. */
-   D3DKMT_QUERYRESOURCEINFO query = {
-      .hDevice = vgpu_kmt.device,
-      .hGlobalShare = (D3DKMT_HANDLE)desc->modifier,
-   };
-   NTSTATUS status = vgpu_kmt.queryResourceInfo(&query);
-   if (status != STATUS_INVALID_HANDLE && status != STATUS_INVALID_PARAMETER)
-      return original_hr;
-
+   struct vgpu_share_device *kmt = NULL;
    D3DKMT_HANDLE resource = 0, share = 0;
-   status = vgpu_create_import_alias(res_id, desc, &resource, &share);
+   NTSTATUS status = vgpu_open_alias(km, res_id, desc, &resource, &share, &kmt);
+   if (!NT_SUCCESS(status))
+      return original_hr;
    HRESULT hr = original_hr;
-   if (NT_SUCCESS(status) && resource && share) {
-      hr = vgpu_open_dxvk_texture(interop, texture_desc, desc, (HANDLE)(uintptr_t)share, texture);
+   if (resource && share) {
+      hr = vgpu_open_dxvk_texture(km->VenusModule, interop, texture_desc, desc, (HANDLE)(uintptr_t)share, texture);
    } else {
       TR_LOG("vgpu: expired share alias for res_id=%u failed 0x%08lx", res_id, (unsigned long)status);
    }
 
    if (resource) {
-      D3DKMT_DESTROYALLOCATION destroy = { .hDevice = vgpu_kmt.device, .hResource = resource };
-      status = vgpu_kmt.destroyAllocation(&destroy);
+      D3DKMT_DESTROYALLOCATION destroy = { .hDevice = kmt->device, .hResource = resource };
+      status = kmt->destroyAllocation(&destroy);
       if (!NT_SUCCESS(status))
          TR_LOG("vgpu: close share alias for res_id=%u failed 0x%08lx", res_id, (unsigned long)status);
    }
+   vgpu_share_put(kmt);
    return hr;
 }
 
 void *
-tritonSharedBridgeOpenRes(void *pDeviceWrapper, uint32_t res_id,
+tritonSharedBridgeOpenRes(TRITON_KM *km, void *pDeviceWrapper, uint32_t res_id,
                           const struct triton_shared_texture_desc *desc)
 {
    IUnknown *dev = pDeviceWrapper;
@@ -2049,9 +2242,9 @@ tritonSharedBridgeOpenRes(void *pDeviceWrapper, uint32_t res_id,
    d.TextureLayout = D3D11_TEXTURE_LAYOUT_UNDEFINED;
 
    ID3D11Texture2D *tex = NULL;
-   HRESULT hr = vgpu_open_dxvk_texture(interop, &d, desc, (HANDLE)(uintptr_t)desc->modifier, &tex);
+   HRESULT hr = vgpu_open_dxvk_texture(km->VenusModule, interop, &d, desc, (HANDLE)(uintptr_t)desc->modifier, &tex);
    if (FAILED(hr) && !tex && desc->backing_cookie)
-      hr = vgpu_recover_expired_share(interop, &d, res_id, desc, hr, &tex);
+      hr = vgpu_recover_expired_share(km, interop, &d, res_id, desc, hr, &tex);
    interop->lpVtbl->Release(interop);
    if (FAILED(hr) || !tex) {
       TR_LOG("vgpu: open res_id=%u share=0x%llx %ux%u fmt=%u failed 0x%08lx", res_id,
@@ -2352,9 +2545,10 @@ vgpu_fb_worker(void *arg)
       LeaveCriticalSection(&vgpu_fb.lock);
 
       /* wait for the readback: yield first, then sleep in 200 us steps; give up
-       * after 2 s (the frame is then copied as it is) */
+       * after 2 s without reading an unfinished or removed mapping */
       const ULONGLONG deadline = GetTickCount64() + 2000;
-      for (UINT spins = 0; ID3D11Fence_GetCompletedValue(vgpu_fb.fence) < job.value; spins++) {
+      UINT64 completed;
+      for (UINT spins = 0; (completed = ID3D11Fence_GetCompletedValue(vgpu_fb.fence)) < job.value; spins++) {
          if (GetTickCount64() > deadline) {
             static LONG n;
             if (InterlockedIncrement(&n) <= 3)
@@ -2368,6 +2562,10 @@ vgpu_fb_worker(void *arg)
             if (SetWaitableTimer(timer, &due, 0, NULL, NULL, FALSE))
                WaitForSingleObject(timer, INFINITE);
          }
+      }
+      if (completed == UINT64_MAX || completed < job.value) {
+         InterlockedExchange(&vgpu_fb.worker_need_full, 1);
+         goto finish_job;
       }
       LARGE_INTEGER ready, done;
       QueryPerformanceCounter(&ready);
@@ -2405,6 +2603,7 @@ vgpu_fb_worker(void *arg)
       vgpu_fb_async_stats((UINT64)(job.x1 - job.x0) * (UINT64)(job.y1 - job.y0),
                           (UINT64)vgpu_fb.width * vgpu_fb.height, &job.queued, &ready, &done);
 
+finish_job:
       EnterCriticalSection(&vgpu_fb.lock);
       vgpu_fb.busy[job.slot] = false;
       vgpu_fb.head = (vgpu_fb.head + 1) % VGPU_FB_RING;
@@ -2449,8 +2648,10 @@ vgpu_fb_reset(void)
 void
 vgpuFbDeviceDestroy(PTRITON_DEVICE pD)
 {
-   if (vgpu_fb.dev == pD)
+   if (vgpu_fb.dev == pD) {
       vgpu_fb_reset();
+      vgpu_fb.async_failed = false;
+   }
 }
 
 /* Ring textures (persistently mapped: the pointer of one blocking Map at
@@ -2487,7 +2688,7 @@ vgpu_fb_async_setup(PTRITON_DEVICE pD, const D3D11_TEXTURE2D_DESC *sd)
    }
    InitializeConditionVariable(&vgpu_fb.cv_job);
    InitializeConditionVariable(&vgpu_fb.cv_done);
-   vgpu_fb.km = pD->Km;
+   tritonKmInit(&vgpu_fb.km, pD->Km.hRTAdapter, pD->Km.hRTDevice, pD->Km.pCallbacks);
    vgpu_fb.thread = CreateThread(NULL, 0, vgpu_fb_worker, NULL, 0, NULL);
    if (!vgpu_fb.thread)
       goto fail;
@@ -2577,6 +2778,8 @@ vgpuFbPresent(PTRITON_DEVICE pD, PTRITON_RESOURCE src, const RECT *rects, UINT n
 
    if (vgpu_fb.dev != pD || vgpu_fb.width != d.Width || vgpu_fb.height != d.Height ||
        vgpu_fb.format != d.Format) {
+      if (vgpu_fb.dev != pD)
+         vgpu_fb.async_failed = false;
       vgpu_fb_reset();
       D3D11_TEXTURE2D_DESC sd = d;
       sd.MipLevels = 1;
@@ -3038,7 +3241,7 @@ vgpu_init_d3d11_bar_blt(PTRITON_DEVICE dev, vgpu_interop *interop, UINT width, U
                        UINT activeWidth, UINT activeHeight)
 {
    const HMODULE vulkan = GetModuleHandleW(L"vulkan-1.dll");
-   const HMODULE icd = vgpu_venus_module();
+   const HMODULE icd = dev->Km.VenusModule;
    vgpu_mark_bar_write mark_write = icd ? (void *)GetProcAddress(icd, "vgpuVenusMarkBarWrite") : NULL;
 #ifndef _WIN64
    if (icd && !mark_write)
@@ -3136,7 +3339,7 @@ vgpu_init_d3d11_bar_blt(PTRITON_DEVICE dev, vgpu_interop *interop, UINT width, U
    HANDLE shared;
    VIOGPU_CREATE_ALLOCATION_ALIAS alias;
    if (vkGetMemoryWin32HandleKHR(d, &handle, &shared) != VK_SUCCESS ||
-       !vgpuPrepareBarBltAlias(shared, width, height, width * 4, 0, &alias))
+       !vgpuPrepareBarBltAlias(&dev->Km, shared, width, height, width * 4, 0, &alias))
       goto fail;
 
    if (width != activeWidth || height != activeHeight)

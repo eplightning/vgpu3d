@@ -61,14 +61,12 @@ typedef struct virtio_gpu_vbuffer
     void *complete_ctx;
     LONGLONG *publish_qpc;
 
-    bool auto_release;
-    /* Interlocked once-guard for complete_cb: both the response DPC and
-     * VioGpuBuf::Close (teardown drain) can reach a vbuf that is still
-     * on m_InUseBufs (the DPC fires the callback before the owner frees
-     * the vbuf), and a double fire KeSetEvents a wait-context that the
-     * first fire may already have freed (bugcheck 0xA in
-     * VioGpuWaitCtxCompleteCB). */
+    struct viogpu_wait_ctx *wait_ctx;
+    // Teardown can encounter a completed request still owned by its caller.
     LONG complete_fired;
+#ifdef VIOGPU_PHASE_TIMING
+    ULONGLONG flushSubmitQpc;
+#endif
 } GPU_VBUFFER, *PGPU_VBUFFER;
 // #pragma pack()
 
@@ -76,23 +74,11 @@ typedef struct viogpu_wait_ctx
 {
     KEVENT event;
     volatile LONG refCount;
-    PGPU_VBUFFER vbuf;
-    // Set by the caller's TIMEOUT path before it drops its ref.  The
-    // completion callback reaching refCount 0 is ambiguous without it:
-    // on the success path the caller can decrement between the
-    // callback's KeSetEvent and its own decrement, and the callback
-    // must then NOT auto-release a vbuf the caller still owns.
     volatile LONG abandoned;
+    BOOLEAN cancelled;
 } VIOGPU_WAIT_CTX, *PVIOGPU_WAIT_CTX;
 
-class VioGpuQueue;
-
-PVIOGPU_WAIT_CTX VioGpuAllocWaitCtx();
-void VioGpuWaitCtxCompleteCB(void *ctx, void *data_buf, void *resp_buf);
-BOOLEAN VioGpuWaitCtxFinish(PVIOGPU_WAIT_CTX ctx,
-                            PGPU_VBUFFER vbuf,
-                            VioGpuQueue *queue,
-                            NTSTATUS waitStatus);
+BOOLEAN VioGpuCompleteBuffer(PGPU_VBUFFER buf, BOOLEAN cancelled = FALSE);
 
 #define MAX_INLINE_CMD_SIZE  96
 #define MAX_INLINE_RESP_SIZE 32
@@ -365,7 +351,7 @@ class CtrlQueue : public VioGpuQueue
     BOOLEAN ResourceUnmapBlobSync(UINT res_id, UINT ctx_id);
 
     BOOLEAN GetDisplayInfo(PGPU_VBUFFER buf, UINT id, PULONG xres, PULONG yres);
-    BOOLEAN AskDisplayInfo(PGPU_VBUFFER *buf);
+    BOOLEAN AskDisplayInfo(PGPU_VBUFFER *buf, BOOLEAN removing = FALSE);
     BOOLEAN AskEdidInfo(PGPU_VBUFFER *buf, UINT id);
     BOOLEAN GetEdidInfo(PGPU_VBUFFER buf, UINT id, PBYTE edid, PULONG size);
     BOOLEAN AskCapsetInfo(PGPU_VBUFFER *buf, ULONG idx);

@@ -455,6 +455,9 @@ VioGpuAdapter::VioGpuAdapter(_In_ DEVICE_OBJECT *pPhysicalDeviceObject)
         m_SyncQpcFrequency = frequency.QuadPart;
     }
     KeInitializeSpinLock(&m_SyncRingSampleLock);
+#ifdef VIOGPU_PHASE_TIMING
+    KeInitializeSpinLock(&m_PhaseLock);
+#endif
     KeInitializeSpinLock(&m_SyncBltSampleLock);
     ExInitializeFastMutex(&m_BltProvenanceLock);
     m_CursorShown = FALSE;
@@ -518,7 +521,7 @@ VioGpuAdapter::~VioGpuAdapter(void)
     // DPC already in flight has finished touching the adapter.
     KeCancelTimer(&m_GateExpiryTimer);
     KeFlushQueuedDpcs();
-    VioGpuAdapterClose();
+    VioGpuAdapterClose(TRUE);
     HWClose();
     ExDeleteNPagedLookasideList(&m_PresentFenceLookaside);
 
@@ -2210,6 +2213,30 @@ NTSTATUS VioGpuAdapter::Escape(_In_ CONST DXGKARG_ESCAPE *pEscape)
                 InterlockedIncrement64(&m_CpuRingWakes);
                 return STATUS_SUCCESS;
             }
+#ifdef VIOGPU_PHASE_TIMING
+        case VIOGPU_PHASE_SAMPLE:
+            {
+                if (pVioGpuEscape->DataLength < sizeof(VIOGPU_PHASE_SAMPLE_REQ))
+                    return STATUS_INVALID_BUFFER_SIZE;
+                ULONGLONG index = pVioGpuEscape->PhaseSample.Index;
+                VIOGPU_PHASE_SAMPLE_REQ result = {};
+                KIRQL irql;
+                KeAcquireSpinLock(&m_PhaseLock, &irql);
+                m_PhaseUntil = KeQueryInterruptTime() + 20000000;
+                // Index zero subscribes at the current tail. Each reader has its own cursor.
+                if (!index || index > m_PhaseTotal)
+                    result.Index = m_PhaseTotal + 1;
+                else
+                {
+                    if (m_PhaseTotal - index >= ARRAYSIZE(m_Phase))
+                        index = m_PhaseTotal - ARRAYSIZE(m_Phase) + 1;
+                    result = m_Phase[(index - 1) % ARRAYSIZE(m_Phase)];
+                }
+                KeReleaseSpinLock(&m_PhaseLock, irql);
+                pVioGpuEscape->PhaseSample = result;
+                return STATUS_SUCCESS;
+            }
+#endif
         case VIOGPU_VSYNC_SAMPLE:
             {
                 const UINT size = pVioGpuEscape->DataLength;
@@ -3232,6 +3259,20 @@ void VioGpuAdapter::MFenceDeferOrWrite(UINT node, UINT fenceId, volatile UINT64 
     }
 }
 
+#ifdef VIOGPU_PHASE_TIMING
+void VioGpuAdapter::RecordDisplayTiming(VIOGPU_PHASE_SAMPLE_REQ sample)
+{
+    if (KeQueryInterruptTime() >= m_PhaseUntil)
+        return;
+
+    KIRQL irql;
+    KeAcquireSpinLock(&m_PhaseLock, &irql);
+    sample.Index = ++m_PhaseTotal;
+    m_Phase[(sample.Index - 1) % ARRAYSIZE(m_Phase)] = sample;
+    KeReleaseSpinLock(&m_PhaseLock, irql);
+}
+
+#endif
 VOID VioGpuAdapter::DpcRoutine(VOID)
 {
     DbgPrint(TRACE_LEVEL_VERBOSE, ("---> %s\n", __FUNCTION__));
@@ -3259,18 +3300,24 @@ VOID VioGpuAdapter::DpcRoutine(VOID)
                     DbgPrint(TRACE_LEVEL_ERROR,
                              ("<--> %s pvbuf=%p has no resp_buf for cmd_type=0x%x\n",
                               __FUNCTION__, pvbuf, pcmd ? pcmd->type : 0));
-                    if (pvbuf->complete_cb != NULL &&
-                        InterlockedExchange(&pvbuf->complete_fired, 1) == 0)
-                    {
-                        pvbuf->complete_cb(pvbuf->complete_ctx, pvbuf->buf, NULL);
-                    }
-                    if (pvbuf->auto_release)
+                    if (VioGpuCompleteBuffer(pvbuf, TRUE))
                     {
                         ctrlQueue.ReleaseBuffer(pvbuf);
                     }
                     continue;
                 }
 
+#ifdef VIOGPU_PHASE_TIMING
+                if (pcmd->type == VIRTIO_GPU_CMD_RESOURCE_FLUSH && resp->type == VIRTIO_GPU_RESP_OK_NODATA)
+                {
+                    VIOGPU_PHASE_SAMPLE_REQ sample = {};
+                    sample.Kind = 2;
+                    sample.ResourceId = ((PGPU_RES_FLUSH)pcmd)->resource_id;
+                    sample.Qpc = KeQueryPerformanceCounter(NULL).QuadPart;
+                    sample.SubmitQpc = pvbuf->flushSubmitQpc;
+                    RecordDisplayTiming(sample);
+                }
+#endif
                 if (resp->type >= VIRTIO_GPU_RESP_ERR_UNSPEC)
                 {
                     if (pcmd->type == VIRTIO_GPU_CMD_RESOURCE_CREATE_BLOB)
@@ -3319,12 +3366,7 @@ VOID VioGpuAdapter::DpcRoutine(VOID)
                               resp->ctx_id,
                               pcmd->type));
                 }
-                if (pvbuf->complete_cb != NULL &&
-                    InterlockedExchange(&pvbuf->complete_fired, 1) == 0)
-                {
-                    pvbuf->complete_cb(pvbuf->complete_ctx, pvbuf->buf, pvbuf->resp_buf);
-                }
-                if (pvbuf->auto_release)
+                if (VioGpuCompleteBuffer(pvbuf))
                 {
                     ctrlQueue.ReleaseBuffer(pvbuf);
                 }
@@ -3754,7 +3796,7 @@ NTSTATUS VioGpuAdapter::VioGpuAdapterInit()
     return status;
 }
 
-void VioGpuAdapter::VioGpuAdapterClose()
+void VioGpuAdapter::VioGpuAdapterClose(BOOLEAN removing)
 {
     PAGED_CODE();
     InvalidateBarViews();
@@ -3770,7 +3812,7 @@ void VioGpuAdapter::VioGpuAdapterClose()
         // leaves the renderer unable to create contexts until QEMU restarts.
         {
             PGPU_VBUFFER drain = NULL;
-            if (ctrlQueue.AskDisplayInfo(&drain))
+            if (ctrlQueue.AskDisplayInfo(&drain, removing))
             {
                 ctrlQueue.ReleaseBuffer(drain);
             }

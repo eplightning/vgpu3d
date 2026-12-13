@@ -20,12 +20,27 @@
 #include "vgpu_blt_pixels.h"
 #include "vgpu_blt_convert.h"
 #include "vgpu_fence_relay.h"
+#include "vgpu_modules.h"
 
 #include "vgpu_blt_convert_d3d12.h"
 
 static const GUID vgpu_IID_ID3D12DXVKInteropDevice = {
    0x39da4e09, 0xbd1c, 0x4198, {0x9f, 0xae, 0x86, 0xbb, 0xe3, 0xbe, 0x41, 0xfd},
 };
+
+HMODULE
+vgpuDeviceModule12(ID3D12Device *device)
+{
+   vgpu_vk_interop *interop;
+   if (FAILED(ID3D12Device_QueryInterface(device, &vgpu_IID_ID3D12DXVKInteropDevice, (void **)&interop)))
+      return NULL;
+   VkInstance instance;
+   VkPhysicalDevice physical;
+   VkDevice vk_device;
+   HRESULT hr = interop->lpVtbl->GetVulkanHandles(interop, &instance, &physical, &vk_device);
+   interop->lpVtbl->Release(interop);
+   return SUCCEEDED(hr) ? vgpuDeviceModule(instance, vk_device) : NULL;
+}
 
 typedef LONG (WINAPI *vgpu_open_queue_fence)(VkQueue, HANDLE, uint32_t *);
 typedef LONG (WINAPI *vgpu_close_queue_fence)(VkQueue, uint32_t);
@@ -209,11 +224,7 @@ vgpuSchedulerRelayDestroy(struct vgpu_scheduler_wait *wait)
 static vgpu_cancel_fence_event
 vgpuDrainFenceCancelExport(void)
 {
-#ifdef _WIN64
-   HMODULE core = GetModuleHandleW(L"vkd3d_d3d12core.dll");
-#else
-   HMODULE core = GetModuleHandleW(L"vkd3d32_d3d12core.dll");
-#endif
+   HMODULE core = vgpuVkd3dModule();
    return core ? (void *)GetProcAddress(core, "vkd3d_vgpu_cancel_fence_event") : NULL;
 }
 
@@ -825,11 +836,7 @@ static BOOL
 vgpu_allocate_bar_blt(PTRITON12_DEVICE dev, struct vgpu_blt_frame *frame, UINT width, UINT height,
                       const D3D12_PLACED_SUBRESOURCE_FOOTPRINT *fp, VIOGPU_CREATE_ALLOCATION_ALIAS *createdAlias)
 {
-#ifdef _WIN64
-   HMODULE core = GetModuleHandleW(L"vkd3d_d3d12core.dll");
-#else
-   HMODULE core = GetModuleHandleW(L"vkd3d32_d3d12core.dll");
-#endif
+   HMODULE core = vgpuVkd3dModule();
    HRESULT (WINAPI *create)(ID3D12Device *, UINT64, ID3D12Resource **) =
       core ? (void *)GetProcAddress(core, "vkd3d_vgpu_create_blt_readback") : NULL;
    HANDLE (WINAPI *get_share)(ID3D12Resource *) =
@@ -853,7 +860,7 @@ vgpu_allocate_bar_blt(PTRITON12_DEVICE dev, struct vgpu_blt_frame *frame, UINT w
    if (trace)
       QueryPerformanceCounter(&exported);
    if (fp->Offset <= UINT_MAX &&
-       vgpuPrepareBarBltAlias(share, fp->Footprint.Width, fp->Footprint.Height,
+       vgpuPrepareBarBltAlias(&dev->Km, share, fp->Footprint.Width, fp->Footprint.Height,
                               fp->Footprint.RowPitch, (UINT)fp->Offset, &alias)) {
       if (width != fp->Footprint.Width || height != fp->Footprint.Height)
          vgpuResizeBarBltAlias(&alias, width, height);

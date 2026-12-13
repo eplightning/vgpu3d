@@ -76,6 +76,9 @@ class VioGpuAdapter final : public HandleBase<"VIOGADAP"_M, VioGpuAdapter>, IVio
   public:
     VioGpuCommander commander;
     VioGpuVidPN vidpn;
+#ifdef VIOGPU_PHASE_TIMING
+    void RecordDisplayTiming(VIOGPU_PHASE_SAMPLE_REQ sample);
+#endif
     VioGpuIdr resourceIdr;
     VioGpuIdr ctxIdr;
     CtrlQueue ctrlQueue;
@@ -172,6 +175,12 @@ class VioGpuAdapter final : public HandleBase<"VIOGADAP"_M, VioGpuAdapter>, IVio
     volatile LONG64 m_SyncBltTicks = 0;
     volatile LONG64 m_SyncSlowBltCount = 0;
     KSPIN_LOCK m_SyncRingSampleLock;
+#ifdef VIOGPU_PHASE_TIMING
+    KSPIN_LOCK m_PhaseLock;
+    volatile ULONGLONG m_PhaseUntil = 0;
+    ULONGLONG m_PhaseTotal = 0;
+    VIOGPU_PHASE_SAMPLE_REQ m_Phase[128] = {};
+#endif
     UINT m_SyncRingSampleNext = 0;
     VIOGPU_SYNC_RING_SAMPLE_REQ m_SyncRingSamples[VIOGPU_SYNC_RING_SAMPLE_COUNT] = {};
 
@@ -984,7 +993,7 @@ class VioGpuAdapter final : public HandleBase<"VIOGADAP"_M, VioGpuAdapter>, IVio
     // A deferred final release can run after the adapter has resumed.
     volatile LONG m_BarViewEpoch = 0;
     volatile LONG m_BarViewsBlocked = 0;
-    void VioGpuAdapterClose(void);
+    void VioGpuAdapterClose(BOOLEAN removing = FALSE);
     NTSTATUS VirtIoDeviceInit(void);
     BOOLEAN AckFeature(UINT64 Feature);
 

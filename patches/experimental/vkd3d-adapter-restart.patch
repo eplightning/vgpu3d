@@ -1,0 +1,146 @@
+diff --git a/include/vkd3d.h b/include/vkd3d.h
+--- a/include/vkd3d.h
++++ b/include/vkd3d.h
+@@ -103,6 +103,8 @@
+
+ HRESULT vkd3d_create_instance(const struct vkd3d_instance_create_info *create_info,
+         struct vkd3d_instance **instance);
++HRESULT vkd3d_create_instance_for_luid(const struct vkd3d_instance_create_info *create_info,
++        struct vkd3d_instance **instance, const LUID *luid);
+ ULONG vkd3d_instance_decref(struct vkd3d_instance *instance);
+ VkInstance vkd3d_instance_get_vk_instance(struct vkd3d_instance *instance);
+ ULONG vkd3d_instance_incref(struct vkd3d_instance *instance);
+diff --git a/libs/vkd3d/device.c b/libs/vkd3d/device.c
+--- a/libs/vkd3d/device.c
++++ b/libs/vkd3d/device.c
+@@ -808,17 +808,29 @@
+ }
+
+ static struct vkd3d_instance *instance_singleton;
++static LUID instance_singleton_luid;
+ static pthread_mutex_t instance_singleton_lock = PTHREAD_MUTEX_INITIALIZER;
+
+ HRESULT vkd3d_create_instance(const struct vkd3d_instance_create_info *create_info,
+         struct vkd3d_instance **instance)
+ {
++    return vkd3d_create_instance_for_luid(create_info, instance, NULL);
++}
++
++HRESULT vkd3d_create_instance_for_luid(const struct vkd3d_instance_create_info *create_info,
++        struct vkd3d_instance **instance, const LUID *luid)
++{
++    static const LUID no_luid = {0};
+     struct vkd3d_instance *object;
+     HRESULT hr = S_OK;
+
+-    /* As long as there are live ID3D12Devices, we should only have one VkInstance that all devices can share. */
++    if (!create_info || !instance)
++        return E_INVALIDARG;
++
++    /* A Venus instance retains the physical devices of its adapter generation.
++     * Replace only the weak cache entry. Live devices own their old instances. */
+     pthread_mutex_lock(&instance_singleton_lock);
+-    if (instance_singleton)
++    if (instance_singleton && (!luid || !memcmp(luid, &instance_singleton_luid, sizeof(*luid))))
+     {
+         vkd3d_instance_incref(*instance = instance_singleton);
+         TRACE("Handling out global instance singleton.\n");
+@@ -829,12 +841,6 @@
+
+     vkd3d_init_profiling();
+
+-    if (!create_info || !instance)
+-    {
+-        hr = E_INVALIDARG;
+-        goto out_unlock;
+-    }
+-
+     if (!(object = vkd3d_malloc(sizeof(*object))))
+     {
+         hr = E_OUTOFMEMORY;
+@@ -850,6 +856,10 @@
+     TRACE("Created instance %p.\n", object);
+
+     *instance = object;
++    if (instance_singleton)
++        INFO("Replaced Vulkan instance for adapter LUID %08x:%08x.\n",
++                (unsigned int)luid->HighPart, (unsigned int)luid->LowPart);
++    instance_singleton_luid = luid ? *luid : no_luid;
+     instance_singleton = object;
+
+ out_unlock:
+@@ -894,9 +904,9 @@
+
+     if (!refcount)
+     {
+-        assert(instance_singleton == instance);
++        if (instance_singleton == instance)
++            instance_singleton = NULL;
+         vkd3d_destroy_instance(instance);
+-        instance_singleton = NULL;
+     }
+
+     pthread_mutex_unlock(&instance_singleton_lock);
+diff --git a/libs/d3d12core/main.c b/libs/d3d12core/main.c
+--- a/libs/d3d12core/main.c
++++ b/libs/d3d12core/main.c
+@@ -536,6 +536,14 @@
+         }
+     }
+
++    /* A device from the previous PnP generation can have identical PCI IDs. */
++    if (!vk_physical_device && (adapter_desc->AdapterLuid.LowPart || adapter_desc->AdapterLuid.HighPart))
++    {
++        WARN("No Vulkan device matches the requested adapter LUID %08x:%08x.\n",
++                (unsigned int)adapter_desc->AdapterLuid.HighPart, (unsigned int)adapter_desc->AdapterLuid.LowPart);
++        goto done;
++    }
++
+     if (!vk_physical_device)
+     {
+         TRACE("Matching adapters by PCI IDs.\n");
+@@ -566,7 +574,7 @@
+ }
+ #endif
+
+-static HRESULT vkd3d_create_instance_global(struct vkd3d_instance **out_instance)
++static HRESULT vkd3d_create_instance_global(struct vkd3d_instance **out_instance, const LUID *luid)
+ {
+     struct vkd3d_instance_create_info instance_create_info;
+     HRESULT hr = S_OK;
+@@ -627,7 +635,7 @@
+     }
+ #endif
+
+-    if (FAILED(hr = vkd3d_create_instance(&instance_create_info, out_instance)))
++    if (FAILED(hr = vkd3d_create_instance_for_luid(&instance_create_info, out_instance, luid)))
+         WARN("Failed to create vkd3d instance, hr %#x.\n", (int)hr);
+
+ #ifdef _WIN32
+@@ -687,8 +695,13 @@
+         FIXME("Ignoring adapter.\n");
+ #endif
+
+-    if (FAILED(hr = vkd3d_create_instance_global(&instance)))
++#ifdef _WIN32
++    if (FAILED(hr = vkd3d_create_instance_global(&instance, &adapter_desc.AdapterLuid)))
++        goto out_release_adapter;
++#else
++    if (FAILED(hr = vkd3d_create_instance_global(&instance, NULL)))
+         return hr;
++#endif
+
+     memset(&device_create_info, 0, sizeof(device_create_info));
+     device_create_info.minimum_feature_level = minimum_feature_level;
+@@ -704,5 +717,11 @@
+
+ #ifdef _WIN32
+     device_create_info.vk_physical_device = d3d12_find_physical_device(instance, vulkan_vkGetInstanceProcAddr, &adapter_desc);
++    if (!device_create_info.vk_physical_device)
++    {
++        vkd3d_instance_decref(instance);
++        hr = DXGI_ERROR_NOT_FOUND;
++        goto out_release_adapter;
++    }
+     device_create_info.parent = (IUnknown *)dxgi_adapter;
+     memcpy(&device_create_info.adapter_luid, &adapter_desc.AdapterLuid, VK_LUID_SIZE);

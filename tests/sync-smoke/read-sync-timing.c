@@ -187,6 +187,40 @@ static int read_cdd_routes(PFND3DKMT_ESCAPE escape, D3DKMT_HANDLE adapter)
     return 0;
 }
 
+static int read_phase_samples(PFND3DKMT_ESCAPE escape, D3DKMT_HANDLE adapter, unsigned seconds)
+{
+    VIOGPU_ESCAPE data = { .Type = VIOGPU_PHASE_SAMPLE, .DataLength = sizeof(data.PhaseSample) };
+    D3DKMT_ESCAPE call = {
+        .hAdapter = adapter, .Type = D3DKMT_ESCAPE_DRIVERPRIVATE,
+        .pPrivateDriverData = &data, .PrivateDriverDataSize = sizeof(data),
+    };
+    ULONGLONG end = GetTickCount64() + seconds * 1000ull;
+    ULONGLONG index = 0;
+    unsigned ticks = 0;
+    puts("index,kind,qpc,submit_qpc,sequence,period_100ns,missed_deadlines,resource_id");
+    while (GetTickCount64() < end) {
+        VIOGPU_PHASE_SAMPLE_REQ *sample = &data.PhaseSample;
+        sample->Index = index;
+        const NTSTATUS status = escape(&call);
+        if (status < 0 || !sample->Index || sample->Index < index) {
+            fprintf(stderr, "Phase sample unavailable 0x%08lx\n", (unsigned long)status);
+            return 1;
+        }
+        if (index && sample->Index != index)
+            fprintf(stderr, "Lost %llu timing records\n", sample->Index - index);
+        index = sample->Index;
+        if (!sample->Kind) {
+            Sleep(60);
+            continue;
+        }
+        ticks += sample->Kind == 1;
+        printf("%llu,%lu,%llu,%llu,%llu,%llu,%llu,%lu\n", index++, sample->Kind,
+               sample->Qpc, sample->SubmitQpc, sample->Sequence, sample->Period100ns,
+               sample->MissedDeadlines, sample->ResourceId);
+    }
+    return ticks ? 0 : 1;
+}
+
 static int read_vsync_samples(PFND3DKMT_ESCAPE escape, HMODULE gdi, D3DKMT_HANDLE adapter, unsigned seconds)
 {
     PFND3DKMT_WAITFORVERTICALBLANKEVENT wait_vblank =
@@ -238,7 +272,8 @@ int main(int argc, char **argv)
     const int provenance = argc == 2 && strcmp(argv[1], "--blt-provenance") == 0;
     const int cdd_routes = argc == 2 && strcmp(argv[1], "--cdd-routes") == 0;
     unsigned vsync_seconds = 0;
-    if (argc == 3 && strcmp(argv[1], "--vsync-samples") == 0) {
+    const int phase = argc == 3 && !strcmp(argv[1], "--phase-samples");
+    if (phase || (argc == 3 && !strcmp(argv[1], "--vsync-samples"))) {
         char *end;
         const unsigned long seconds = strtoul(argv[2], &end, 10);
         if (*end || seconds == 0 || seconds > 120)
@@ -275,7 +310,9 @@ int main(int argc, char **argv)
             .PrivateDriverDataSize = sizeof(info),
         };
         if (result && query(&request) == 0 && info.IamVioGPU == VIOGPU_IAM) {
-            if (vsync_seconds) {
+            if (phase) {
+                result = read_phase_samples(escape, request.hAdapter, vsync_seconds);
+            } else if (vsync_seconds) {
                 result = read_vsync_samples(escape, gdi, request.hAdapter, vsync_seconds);
             } else if (samples) {
                 result = read_ring_samples(escape, request.hAdapter);

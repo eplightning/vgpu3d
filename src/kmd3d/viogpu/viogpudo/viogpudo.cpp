@@ -3637,11 +3637,7 @@ VOID VioGpuAdapter::DpcRoutine(_In_ PDXGKRNL_INTERFACE pDxgkInterface)
                     DbgPrint(TRACE_LEVEL_ERROR,
                              ("<--> %s pvbuf=%p has no resp_buf for cmd_type=0x%x\n",
                               __FUNCTION__, pvbuf, pcmd ? pcmd->type : 0));
-                    if (pvbuf->complete_cb != NULL)
-                    {
-                        pvbuf->complete_cb(pvbuf->complete_ctx, pvbuf->buf, NULL);
-                    }
-                    if (pvbuf->auto_release)
+                    if (VioGpuCompleteBuffer(pvbuf, TRUE))
                     {
                         m_CtrlQueue.ReleaseBuffer(pvbuf);
                     }
@@ -3663,11 +3659,7 @@ VOID VioGpuAdapter::DpcRoutine(_In_ PDXGKRNL_INTERFACE pDxgkInterface)
                               resp->ctx_id,
                               pcmd->type));
                 }
-                if (pvbuf->complete_cb != NULL)
-                {
-                    pvbuf->complete_cb(pvbuf->complete_ctx, pvbuf->buf, pvbuf->resp_buf);
-                }
-                if (pvbuf->auto_release)
+                if (VioGpuCompleteBuffer(pvbuf))
                 {
                     m_CtrlQueue.ReleaseBuffer(pvbuf);
                 }

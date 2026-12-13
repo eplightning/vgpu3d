@@ -3,7 +3,7 @@
 #include "virtio-gpu/virgl_hw.h"
 #include "virtio-gpu/wddm_hw.h"
 
-BOOL vgpuPrepareBarBltAlias(HANDLE share, UINT width, UINT height, UINT pitch, UINT offset,
+BOOL vgpuPrepareBarBltAlias(TRITON_KM *km, HANDLE share, UINT width, UINT height, UINT pitch, UINT offset,
                              VIOGPU_CREATE_ALLOCATION_ALIAS *alias);
 void vgpuResizeBarBltAlias(VIOGPU_CREATE_ALLOCATION_ALIAS *alias, UINT width, UINT height);
 

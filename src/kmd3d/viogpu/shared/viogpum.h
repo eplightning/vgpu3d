@@ -176,6 +176,7 @@ typedef struct _VIOGPU_ADAPTERINFO
 #define VIOGPU_BLT_STAGING_IMMEDIATE 0x413
 #define VIOGPU_CDD_ROUTE             0x414
 #define VIOGPU_VSYNC_SAMPLE          0x415
+#define VIOGPU_PHASE_SAMPLE          0x416
 
 // vgpu: VIOGPU_FB_PRESENT copies a finished frame (B8G8R8A8/X8, CPU memory of
 // the calling process) into the KMD's 2D framebuffer resource and scans that
@@ -421,6 +422,18 @@ typedef struct _VIOGPU_VENUS_RING_WAKE_REQ
     ULONGLONG RingId;
     ULONG Sequence;
 } VIOGPU_VENUS_RING_WAKE_REQ;
+
+typedef struct _VIOGPU_PHASE_SAMPLE_REQ
+{
+    ULONGLONG Index;
+    ULONGLONG Qpc;
+    ULONGLONG SubmitQpc;
+    ULONGLONG Sequence;
+    ULONGLONG Period100ns;
+    ULONGLONG MissedDeadlines;
+    ULONG Kind;
+    ULONG ResourceId;
+} VIOGPU_PHASE_SAMPLE_REQ;
 
 typedef struct _VIOGPU_VSYNC_SAMPLE_REQ
 {
@@ -700,6 +713,7 @@ typedef struct _VIOGPU_ESCAPE
         VIOGPU_VENUS_RING_WAKE_REQ VenusRingWake;
         VIOGPU_SYNC_TIMING_REQ SyncTiming;
         VIOGPU_VSYNC_SAMPLE_REQ VsyncSample;
+        VIOGPU_PHASE_SAMPLE_REQ PhaseSample;
         VIOGPU_SYNC_RING_SAMPLE_REQ SyncRingSample;
         VIOGPU_SYNC_BLT_SAMPLE_REQ SyncBltSample;
 

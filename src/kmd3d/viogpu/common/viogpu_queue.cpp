@@ -44,91 +44,70 @@ static BOOLEAN BuildSGElement(VirtIOBufferDescriptor *sg, PVOID buf, ULONG size)
     return FALSE;
 }
 
-//
-// Heap-allocated wait context used by synchronous Ask* helpers. A stack
-// KEVENT lets the DPC dereference a returned-stack address after the
-// caller times out; reference-count the wait context instead so the
-// caller and queue each hold a ref. The callback that fires from the
-// response DPC signals the event and drops the queue's ref; if the
-// caller has already released (timeout path), the same callback flips
-// auto_release on the vbuf so the DPC frees it on the way out.
-//
-PVIOGPU_WAIT_CTX VioGpuAllocWaitCtx()
+static PVIOGPU_WAIT_CTX VioGpuAllocWaitCtx(PGPU_VBUFFER buf)
 {
     PVIOGPU_WAIT_CTX ctx = new (NonPagedPoolNx) VIOGPU_WAIT_CTX();
-    if (!ctx)
+    if (ctx)
     {
-        return NULL;
+        KeInitializeEvent(&ctx->event, NotificationEvent, FALSE);
+        ctx->refCount = 2; // waiter and queue
+        buf->wait_ctx = ctx;
     }
-    KeInitializeEvent(&ctx->event, NotificationEvent, FALSE);
-    ctx->refCount = 1;
-    ctx->vbuf = NULL;
-    ctx->abandoned = 0;
     return ctx;
 }
 
-void VioGpuWaitCtxCompleteCB(void *p, void *, void *)
+// TRUE transfers release responsibility to the completion path. Once the
+// event is signalled the waiter can immediately recycle the buffer, so only
+// the separately referenced wait context may be accessed after KeSetEvent.
+BOOLEAN VioGpuCompleteBuffer(PGPU_VBUFFER buf, BOOLEAN cancelled)
 {
-    PVIOGPU_WAIT_CTX ctx = (PVIOGPU_WAIT_CTX)p;
-    KeSetEvent(&ctx->event, IO_NO_INCREMENT, FALSE);
-    LONG remaining = InterlockedDecrement(&ctx->refCount);
-    ASSERT(remaining >= 0);
-    if (remaining == 0)
+    if (!buf->wait_ctx && !buf->complete_cb)
+        return TRUE;
+    if (InterlockedExchange(&buf->complete_fired, 1))
     {
-        // Reaching zero here happens two ways, and they need opposite
-        // vbuf treatment.  TIMEOUT: the caller abandoned the wait (it
-        // set ctx->abandoned before dropping its ref), nobody will
-        // release the vbuf -- flip auto_release so the DPC frees it on
-        // the way out.  SUCCESS: the caller woke on the KeSetEvent
-        // above and decremented before we did; it still OWNS the vbuf,
-        // is reading the response, and will ReleaseBuffer it itself.
-        // Flipping auto_release then made the DPC free/recycle the vbuf
-        // under the caller, and the caller's own later ReleaseBuffer
-        // released a vbuf that meanwhile belonged to a DIFFERENT
-        // in-flight command -- eating that command's completion (the
-        // commander wedges on its running slot and dxgkrnl TDRs).
-        if (ctx->abandoned && ctx->vbuf)
-        {
-            ctx->vbuf->auto_release = true;
-        }
-        delete ctx;
+        return FALSE;
     }
-}
-
-BOOLEAN VioGpuWaitCtxFinish(PVIOGPU_WAIT_CTX ctx,
-                            PGPU_VBUFFER vbuf,
-                            VioGpuQueue *queue,
-                            NTSTATUS waitStatus)
-{
-    if (waitStatus != STATUS_TIMEOUT)
+    PVIOGPU_WAIT_CTX ctx = buf->wait_ctx;
+    if (!ctx)
     {
-        // Success path: queue already decremented in the callback.
-        LONG remaining = InterlockedDecrement(&ctx->refCount);
-        ASSERT(remaining >= 0);
-        if (remaining == 0)
-        {
-            delete ctx;
-        }
+        buf->complete_cb(buf->complete_ctx, buf->buf, buf->resp_buf);
         return TRUE;
     }
 
-    // Publish the abandonment BEFORE dropping the ref: the callback
-    // observing refCount 0 must be able to trust the flag.
-    InterlockedExchange(&ctx->abandoned, 1);
-    LONG remaining = InterlockedDecrement(&ctx->refCount);
-    ASSERT(remaining >= 0);
-    if (remaining == 0)
+    ctx->cancelled = cancelled;
+    KeSetEvent(&ctx->event, IO_NO_INCREMENT, FALSE);
+    if (InterlockedDecrement(&ctx->refCount) == 0)
     {
-        // Race: queue side completed after KeWait returned TIMEOUT but
-        // before we got here. The DPC has already processed the vbuf
-        // with auto_release == false, so free it ourselves.
-        if (queue && vbuf)
+        cancelled = cancelled || ctx->abandoned;
+        delete ctx;
+    }
+    return cancelled;
+}
+
+static BOOLEAN VioGpuWaitCtxFinish(PVIOGPU_WAIT_CTX ctx, PGPU_VBUFFER buf,
+                                   VioGpuQueue *queue, NTSTATUS status)
+{
+    // A timeout can race the signal. Whichever side drops the last
+    // reference releases an abandoned response, unless cancellation
+    // already assigned it to the queue.
+    BOOLEAN ready = FALSE;
+    if (status == STATUS_SUCCESS)
+    {
+        ready = !ctx->cancelled;
+    }
+    else
+    {
+        InterlockedExchange(&ctx->abandoned, 1);
+    }
+    if (InterlockedDecrement(&ctx->refCount) == 0)
+    {
+        if (ctx->abandoned && !ctx->cancelled)
         {
-            queue->ReleaseBuffer(vbuf);
+            queue->ReleaseBuffer(buf);
         }
         delete ctx;
     }
-    return FALSE;
+    return ready;
 }
 
 VioGpuQueue::VioGpuQueue()
@@ -230,6 +209,23 @@ UINT VioGpuQueue::QueryAllocation()
 }
 PAGED_CODE_SEG_END
 
+// PnP can disconnect the interrupt before RemoveDevice. Reap the used ring
+// ourselves, including responses ahead of the drain command. DequeueBuffer
+// serializes with any final DPC and resubmits commands parked for space.
+static BOOLEAN PollRemovalResponse(CtrlQueue *queue)
+{
+    KIRQL irql;
+    KeRaiseIrql(DISPATCH_LEVEL, &irql);
+    UINT len;
+    PGPU_VBUFFER buf = queue->DequeueBuffer(&len);
+    if (buf && VioGpuCompleteBuffer(buf))
+    {
+        queue->ReleaseBuffer(buf);
+    }
+    KeLowerIrql(irql);
+    return buf != NULL;
+}
+
 PAGED_CODE_SEG_BEGIN
 
 BOOLEAN CtrlQueue::GetDisplayInfo(PGPU_VBUFFER buf, UINT id, PULONG xres, PULONG yres)
@@ -267,7 +263,7 @@ BOOLEAN CtrlQueue::GetDisplayInfo(PGPU_VBUFFER buf, UINT id, PULONG xres, PULONG
     return TRUE;
 }
 
-BOOLEAN CtrlQueue::AskDisplayInfo(PGPU_VBUFFER *buf)
+BOOLEAN CtrlQueue::AskDisplayInfo(PGPU_VBUFFER *buf, BOOLEAN removing)
 {
     PAGED_CODE();
 
@@ -301,23 +297,42 @@ BOOLEAN CtrlQueue::AskDisplayInfo(PGPU_VBUFFER *buf)
 
     cmd->type = VIRTIO_GPU_CMD_GET_DISPLAY_INFO;
 
-    PVIOGPU_WAIT_CTX waitCtx = VioGpuAllocWaitCtx();
+    PVIOGPU_WAIT_CTX waitCtx = VioGpuAllocWaitCtx(vbuf);
     if (!waitCtx)
     {
         ReleaseBuffer(vbuf);
         return FALSE;
     }
-    waitCtx->vbuf = vbuf;
-    InterlockedIncrement(&waitCtx->refCount);
-    vbuf->complete_cb = VioGpuWaitCtxCompleteCB;
-    vbuf->complete_ctx = waitCtx;
-    vbuf->auto_release = false;
 
     LARGE_INTEGER timeout = {0};
     timeout.QuadPart = Int32x32To64(10000, -10000);
 
+    resp_buf->hdr.type = 0;
     QueueBuffer(vbuf);
-    status = KeWaitForSingleObject(&waitCtx->event, Executive, KernelMode, FALSE, &timeout);
+    if (removing)
+    {
+        const ULONGLONG deadline = KeQueryInterruptTime() + (ULONGLONG)(-timeout.QuadPart);
+        timeout.QuadPart = -10000; // 1 ms
+        status = STATUS_TIMEOUT;
+        while (KeQueryInterruptTime() < deadline)
+        {
+            if (KeReadStateEvent(&waitCtx->event))
+            {
+                status = STATUS_SUCCESS;
+                break;
+            }
+            if (!PollRemovalResponse(this))
+            {
+                status = KeWaitForSingleObject(&waitCtx->event, Executive, KernelMode, FALSE, &timeout);
+                if (status != STATUS_TIMEOUT)
+                    break;
+            }
+        }
+    }
+    else
+    {
+        status = KeWaitForSingleObject(&waitCtx->event, Executive, KernelMode, FALSE, &timeout);
+    }
 
     if (status == STATUS_TIMEOUT)
     {
@@ -326,7 +341,15 @@ BOOLEAN CtrlQueue::AskDisplayInfo(PGPU_VBUFFER *buf)
         return FALSE;
     }
 
-    VioGpuWaitCtxFinish(waitCtx, vbuf, this, status);
+    if (!VioGpuWaitCtxFinish(waitCtx, vbuf, this, status))
+    {
+        return FALSE;
+    }
+    if (removing && resp_buf->hdr.type != VIRTIO_GPU_RESP_OK_DISPLAY_INFO)
+    {
+        ReleaseBuffer(vbuf);
+        return FALSE;
+    }
     *buf = vbuf;
 
     DbgPrint(TRACE_LEVEL_VERBOSE, ("<--- %s\n", __FUNCTION__));
@@ -368,17 +391,12 @@ BOOLEAN CtrlQueue::AskEdidInfo(PGPU_VBUFFER *buf, UINT id)
     cmd->hdr.type = VIRTIO_GPU_CMD_GET_EDID;
     cmd->scanout = id;
 
-    PVIOGPU_WAIT_CTX waitCtx = VioGpuAllocWaitCtx();
+    PVIOGPU_WAIT_CTX waitCtx = VioGpuAllocWaitCtx(vbuf);
     if (!waitCtx)
     {
         ReleaseBuffer(vbuf);
         return FALSE;
     }
-    waitCtx->vbuf = vbuf;
-    InterlockedIncrement(&waitCtx->refCount);
-    vbuf->complete_cb = VioGpuWaitCtxCompleteCB;
-    vbuf->complete_ctx = waitCtx;
-    vbuf->auto_release = false;
 
     LARGE_INTEGER timeout = {0};
     timeout.QuadPart = Int32x32To64(10000, -10000);
@@ -394,7 +412,10 @@ BOOLEAN CtrlQueue::AskEdidInfo(PGPU_VBUFFER *buf, UINT id)
         return FALSE;
     }
 
-    VioGpuWaitCtxFinish(waitCtx, vbuf, this, status);
+    if (!VioGpuWaitCtxFinish(waitCtx, vbuf, this, status))
+    {
+        return FALSE;
+    }
     *buf = vbuf;
 
     DbgPrint(TRACE_LEVEL_VERBOSE, ("<--- %s\n", __FUNCTION__));
@@ -488,17 +509,12 @@ BOOLEAN CtrlQueue::AskCapsetInfo(PGPU_VBUFFER *buf, ULONG idx)
     cmd->capset_index = idx;
     cmd->padding = 0;
 
-    PVIOGPU_WAIT_CTX waitCtx = VioGpuAllocWaitCtx();
+    PVIOGPU_WAIT_CTX waitCtx = VioGpuAllocWaitCtx(vbuf);
     if (!waitCtx)
     {
         ReleaseBuffer(vbuf);
         return FALSE;
     }
-    waitCtx->vbuf = vbuf;
-    InterlockedIncrement(&waitCtx->refCount);
-    vbuf->complete_cb = VioGpuWaitCtxCompleteCB;
-    vbuf->complete_ctx = waitCtx;
-    vbuf->auto_release = false;
 
     LARGE_INTEGER timeout = {0};
     timeout.QuadPart = Int32x32To64(10000, -10000);
@@ -518,7 +534,10 @@ BOOLEAN CtrlQueue::AskCapsetInfo(PGPU_VBUFFER *buf, ULONG idx)
         return FALSE;
     }
 
-    VioGpuWaitCtxFinish(waitCtx, vbuf, this, status);
+    if (!VioGpuWaitCtxFinish(waitCtx, vbuf, this, status))
+    {
+        return FALSE;
+    }
     *buf = vbuf;
 
     DbgPrint(TRACE_LEVEL_VERBOSE, ("<--- %s\n", __FUNCTION__));
@@ -562,32 +581,17 @@ BOOLEAN CtrlQueue::AskCapset(PGPU_VBUFFER *buf, ULONG capset_id, ULONG capset_si
     cmd->capset_id = capset_id;
     cmd->capset_version = capset_version;
 
-    PVIOGPU_WAIT_CTX waitCtx = VioGpuAllocWaitCtx();
+    PVIOGPU_WAIT_CTX waitCtx = VioGpuAllocWaitCtx(vbuf);
     if (!waitCtx)
     {
         ReleaseBuffer(vbuf);
         return FALSE;
     }
-    waitCtx->vbuf = vbuf;
-    InterlockedIncrement(&waitCtx->refCount);
-    vbuf->complete_cb = VioGpuWaitCtxCompleteCB;
-    vbuf->complete_ctx = waitCtx;
-    vbuf->auto_release = false;
 
     LARGE_INTEGER timeout = {0};
     timeout.QuadPart = Int32x32To64(10000, -10000);
 
-    if (QueueBuffer(vbuf) == (UINT)-1)
-    {
-        // Submission failed: QueueBuffer already fired complete_cb (satisfying
-        // the wait) and left this non-auto_release vbuf to us. Drop our wait-ctx
-        // ref, free the vbuf, and report failure instead of returning an
-        // unfilled response (*buf stays NULL).
-        DbgPrint(TRACE_LEVEL_ERROR, ("---> %s submit failed capset_id=%lu\n", __FUNCTION__, capset_id));
-        VioGpuWaitCtxFinish(waitCtx, vbuf, this, STATUS_SUCCESS);
-        ReleaseBuffer(vbuf);
-        return FALSE;
-    }
+    QueueBuffer(vbuf);
 
     status = KeWaitForSingleObject(&waitCtx->event, Executive, KernelMode, FALSE, &timeout);
 
@@ -598,7 +602,10 @@ BOOLEAN CtrlQueue::AskCapset(PGPU_VBUFFER *buf, ULONG capset_id, ULONG capset_si
         return FALSE;
     }
 
-    VioGpuWaitCtxFinish(waitCtx, vbuf, this, status);
+    if (!VioGpuWaitCtxFinish(waitCtx, vbuf, this, status))
+    {
+        return FALSE;
+    }
     *buf = vbuf;
 
     DbgPrint(TRACE_LEVEL_VERBOSE, ("<--- %s\n", __FUNCTION__));
@@ -696,17 +703,12 @@ bool CtrlQueue::CreateResourceBlob(UINT res_id, UINT ctx_id, VIOGPU_RESOURCE_BLO
 
     NTSTATUS status;
 
-    PVIOGPU_WAIT_CTX waitCtx = VioGpuAllocWaitCtx();
+    PVIOGPU_WAIT_CTX waitCtx = VioGpuAllocWaitCtx(vbuf);
     if (!waitCtx)
     {
         ReleaseBuffer(vbuf);
         return FALSE;
     }
-    waitCtx->vbuf = vbuf;
-    InterlockedIncrement(&waitCtx->refCount);
-    vbuf->complete_cb = VioGpuWaitCtxCompleteCB;
-    vbuf->complete_ctx = waitCtx;
-    vbuf->auto_release = false;
 
     LARGE_INTEGER timeout = {0};
     timeout.QuadPart = Int32x32To64(10000, -10000);
@@ -722,7 +724,10 @@ bool CtrlQueue::CreateResourceBlob(UINT res_id, UINT ctx_id, VIOGPU_RESOURCE_BLO
         return FALSE;
     }
 
-    VioGpuWaitCtxFinish(waitCtx, vbuf, this, status);
+    if (!VioGpuWaitCtxFinish(waitCtx, vbuf, this, status))
+    {
+        return FALSE;
+    }
 
     PGPU_CTRL_HDR resp = (PGPU_CTRL_HDR)vbuf->resp_buf;
 
@@ -813,6 +818,9 @@ void CtrlQueue::ResFlush(UINT res_id, UINT width, UINT height, UINT x, UINT y, B
     cmd->r.y = y;
     vbuf->complete_cb = complete_cb;
     vbuf->complete_ctx = complete_ctx;
+#ifdef VIOGPU_PHASE_TIMING
+    vbuf->flushSubmitQpc = KeQueryPerformanceCounter(NULL).QuadPart;
+#endif
 
     QueueBuffer(vbuf, kick);
 
@@ -1091,25 +1099,14 @@ BOOLEAN CtrlQueue::ResourceMapBlobSync(UINT res_id, UINT ctx_id, ULONGLONG offse
     cmd->resource_id = res_id;
     cmd->offset = offset;
 
-    PVIOGPU_WAIT_CTX waitCtx = VioGpuAllocWaitCtx();
+    PVIOGPU_WAIT_CTX waitCtx = VioGpuAllocWaitCtx(vbuf);
     if (!waitCtx)
     {
         ReleaseBuffer(vbuf);
         return FALSE;
     }
-    waitCtx->vbuf = vbuf;
-    InterlockedIncrement(&waitCtx->refCount);
-    vbuf->complete_cb = VioGpuWaitCtxCompleteCB;
-    vbuf->complete_ctx = waitCtx;
-    vbuf->auto_release = false;
 
-    if (QueueBuffer(vbuf) == (UINT)-1)
-    {
-        // Never reached the host; the callback already fired.
-        VioGpuWaitCtxFinish(waitCtx, vbuf, this, STATUS_UNSUCCESSFUL);
-        ReleaseBuffer(vbuf);
-        return FALSE;
-    }
+    QueueBuffer(vbuf);
 
     LARGE_INTEGER timeout = {0};
     timeout.QuadPart = Int32x32To64(10000, -10000); // 10 s
@@ -1120,7 +1117,10 @@ BOOLEAN CtrlQueue::ResourceMapBlobSync(UINT res_id, UINT ctx_id, ULONGLONG offse
         VioGpuWaitCtxFinish(waitCtx, vbuf, this, status);
         return FALSE;
     }
-    VioGpuWaitCtxFinish(waitCtx, vbuf, this, status);
+    if (!VioGpuWaitCtxFinish(waitCtx, vbuf, this, status))
+    {
+        return FALSE;
+    }
 
     // A host that answered but refused the map (bad offset, out of memory)
     // left the window unbacked; success here is what lets the caller latch
@@ -1196,25 +1196,14 @@ BOOLEAN CtrlQueue::ResourceUnmapBlobSync(UINT res_id, UINT ctx_id)
     cmd->hdr.ctx_id = ctx_id;
     cmd->resource_id = res_id;
 
-    PVIOGPU_WAIT_CTX waitCtx = VioGpuAllocWaitCtx();
+    PVIOGPU_WAIT_CTX waitCtx = VioGpuAllocWaitCtx(vbuf);
     if (!waitCtx)
     {
         ReleaseBuffer(vbuf);
         return FALSE;
     }
-    waitCtx->vbuf = vbuf;
-    InterlockedIncrement(&waitCtx->refCount);
-    vbuf->complete_cb = VioGpuWaitCtxCompleteCB;
-    vbuf->complete_ctx = waitCtx;
-    vbuf->auto_release = false;
 
-    if (QueueBuffer(vbuf) == (UINT)-1)
-    {
-        // Never reached the host; the callback already fired.
-        VioGpuWaitCtxFinish(waitCtx, vbuf, this, STATUS_UNSUCCESSFUL);
-        ReleaseBuffer(vbuf);
-        return FALSE;
-    }
+    QueueBuffer(vbuf);
 
     LARGE_INTEGER timeout = {0};
     timeout.QuadPart = Int32x32To64(10000, -10000); // 10 s
@@ -1225,7 +1214,10 @@ BOOLEAN CtrlQueue::ResourceUnmapBlobSync(UINT res_id, UINT ctx_id)
         VioGpuWaitCtxFinish(waitCtx, vbuf, this, status);
         return FALSE;
     }
-    VioGpuWaitCtxFinish(waitCtx, vbuf, this, status);
+    if (!VioGpuWaitCtxFinish(waitCtx, vbuf, this, status))
+    {
+        return FALSE;
+    }
     ReleaseBuffer(vbuf);
 
     DbgPrint(TRACE_LEVEL_VERBOSE, ("<--- %s\n", __FUNCTION__));
@@ -1476,11 +1468,7 @@ UINT CtrlQueue::QueueBuffer(PGPU_VBUFFER buf, BOOLEAN kick)
         // vbuf (mirroring the AddBuf-failure arm) so the owning command
         // advances and dxgkrnl sees the fence retire instead of timing the
         // engine out (VidSchWaitForCompletionEvent TDR).
-        if (buf->complete_cb && InterlockedExchange(&buf->complete_fired, 1) == 0)
-        {
-            buf->complete_cb(buf->complete_ctx, buf->buf, buf->resp_buf);
-        }
-        if (buf->auto_release)
+        if (VioGpuCompleteBuffer(buf, TRUE))
         {
             ReleaseBuffer(buf);
         }
@@ -1552,22 +1540,10 @@ UINT CtrlQueue::QueueBuffer(PGPU_VBUFFER buf, BOOLEAN kick)
 
     if (rc < 0)
     {
-        // Submission failed (queue closed, or the command can never fit).
-        // The vbuf is sitting on m_InUseBufs from AllocCmd but will never be
-        // dequeued, so fire the callback to unblock any waiter -- exactly the
-        // completion path's contract. Release the vbuf here only when it is
-        // auto_release, mirroring DpcRoutine: a synchronous caller
-        // (auto_release == false) owns the vbuf and frees it once the callback
-        // unblocks its wait, so releasing it here too would double-free it.
         DbgPrint(TRACE_LEVEL_ERROR,
                  ("<--> %s AddBuf failed rc=%d; firing complete_cb\n",
                   __FUNCTION__, rc));
-        if (buf->complete_cb &&
-            InterlockedExchange(&buf->complete_fired, 1) == 0)
-        {
-            buf->complete_cb(buf->complete_ctx, buf->buf, buf->resp_buf);
-        }
-        if (buf->auto_release)
+        if (VioGpuCompleteBuffer(buf, TRUE))
         {
             ReleaseBuffer(buf);
         }
@@ -1660,11 +1636,7 @@ void CtrlQueue::Close(void)
     {
         PGPU_VBUFFER buf = CONTAINING_RECORD(RemoveHeadList(&parked), GPU_VBUFFER, pending_entry);
 
-        if (buf->complete_cb && InterlockedExchange(&buf->complete_fired, 1) == 0)
-        {
-            buf->complete_cb(buf->complete_ctx, buf->buf, buf->resp_buf);
-        }
-        if (buf->auto_release)
+        if (VioGpuCompleteBuffer(buf, TRUE))
         {
             ReleaseBuffer(buf);
         }
@@ -1737,11 +1709,7 @@ void VioGpuBuf::Close(void)
         PLIST_ENTRY entry = RemoveHeadList(&drained);
         PGPU_VBUFFER pvbuf = CONTAINING_RECORD(entry, GPU_VBUFFER, list_entry);
 
-        if (pvbuf->complete_cb &&
-            InterlockedExchange(&pvbuf->complete_fired, 1) == 0)
-        {
-            pvbuf->complete_cb(pvbuf->complete_ctx, pvbuf->buf, pvbuf->resp_buf);
-        }
+        VioGpuCompleteBuffer(pvbuf, TRUE);
 
         if (pvbuf->resp_buf && pvbuf->resp_size > MAX_INLINE_RESP_SIZE)
         {
@@ -1879,7 +1847,6 @@ PGPU_VBUFFER VioGpuBuf::GetBuf(_In_ int size, _In_ int resp_size, _In_opt_ void 
 
     pbuf->buf = (char *)((ULONG_PTR)pbuf + sizeof(*pbuf));
     pbuf->size = size;
-    pbuf->auto_release = true;
 
     pbuf->resp_size = resp_size;
     if (resp_size <= MAX_INLINE_RESP_SIZE)
@@ -1943,7 +1910,7 @@ void VioGpuBuf::FreeBuf(_In_ PGPU_VBUFFER pbuf)
         // vbuf. The membership check above makes this a safe no-op -- the vbuf
         // and its resp_buf/data_buf are NOT double-deleted and the free list is
         // not corrupted. A fatal ASSERT here would fire from the completion DPC
-        // (the auto_release arm) and halt the DPC thread, so no further DMA
+        // and halt the DPC thread, so no further DMA
         // completions reach dxgkrnl -- the GPU scheduler then times the engine
         // out (dxgmms1!VidSchWaitForCompletionEvent) with an idle engine
         // (submitted==completed) and TDRs / hangs the guest. Return without the

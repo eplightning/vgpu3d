@@ -539,14 +539,17 @@ index af2b7b27..065b3ff4 100644
    d3d11_ld_args      += [ '-Wl,--version-script', join_paths(meson.current_source_dir(), 'd3d11.sym') ]
    d3d11_link_depends += files('d3d11.sym')
 diff --git a/src/dxgi/dxgi.def b/src/dxgi/dxgi.def
-index c5509571..63bb4ed9 100644
 --- a/src/dxgi/dxgi.def
 +++ b/src/dxgi/dxgi.def
-@@ -1,4 +1,3 @@
+@@ -1,7 +1,7 @@
 -LIBRARY DXGI.DLL
  EXPORTS  
      CreateDXGIFactory @9
      CreateDXGIFactory1 @10
+     CreateDXGIFactory2 @11
+     DXGIDeclareAdapterRemovalSupport @16
+     DXGIGetDebugInterface1 @17
++    vgpuCreateDXGIFactoryForLuid
 diff --git a/src/dxgi/dxgi_format.cpp b/src/dxgi/dxgi_format.cpp
 index 527c1d7..534b054 100644
 --- a/src/dxgi/dxgi_format.cpp
@@ -890,25 +893,31 @@ index 5158cd7e..ec26710d 100644
    
  }
 diff --git a/src/util/util_singleton.h b/src/util/util_singleton.h
-index ee5fe56d..b16f7ecd 100644
 --- a/src/util/util_singleton.h
 +++ b/src/util/util_singleton.h
-@@ -20,9 +20,14 @@ public:
+@@ -18,11 +18,21 @@
+
+   template<typename... Args>
    Rc<T> acquire(Args... constantArgs) {
++    return acquireMatching([](const T&) { return true; }, constantArgs...);
++  }
++
++  template<typename Predicate, typename... Args>
++  Rc<T> acquireMatching(Predicate matches, Args... constantArgs) {
      std::lock_guard lock(m_mutex);
- 
+
 -    if (!(m_useCount++))
 +    // vgpu: count the use only once the object exists.  If the constructor
 +    // throws (e.g. the Vulkan instance cannot be created), the exception
 +    // reaches the caller and the next acquire() retries, instead of every
 +    // later caller getting a null object (DXGI factory null dereference).
-+    if (!m_useCount)
++    if (!m_useCount || !matches(*m_object))
        m_object = new T(constantArgs...);
- 
+
 +    m_useCount++;
      return m_object;
    }
- 
+
 diff --git a/src/d3d11/d3d11_context_imm.h b/src/d3d11/d3d11_context_imm.h
 --- a/src/d3d11/d3d11_context_imm.h
 +++ b/src/d3d11/d3d11_context_imm.h
@@ -976,3 +985,45 @@ diff --git a/src/util/sync/sync_signal.h b/src/util/sync/sync_signal.h
  
    };
    
+diff --git a/src/dxgi/dxgi_factory.cpp b/src/dxgi/dxgi_factory.cpp
+--- a/src/dxgi/dxgi_factory.cpp
++++ b/src/dxgi/dxgi_factory.cpp
+@@ -79,8 +79,11 @@
+   }
+
+
+-  DxgiFactory::DxgiFactory(UINT Flags)
+-  : m_instance        (g_dxvkInstance.acquire(0)),
++  DxgiFactory::DxgiFactory(UINT Flags, const LUID* luid)
++  : m_instance        (g_dxvkInstance.acquireMatching([luid](const DxvkInstance& instance) {
++      // A surviving factory may still own the previous adapter generation.
++      return !luid || instance.findAdapterByLuid(luid) != nullptr;
++    }, 0)),
+     m_interop         (this),
+     m_options         (g_dxgiOptions.acquire(m_instance->config())),
+     m_monitorInfo     (this, *m_options),
+diff --git a/src/dxgi/dxgi_factory.h b/src/dxgi/dxgi_factory.h
+--- a/src/dxgi/dxgi_factory.h
++++ b/src/dxgi/dxgi_factory.h
+@@ -60,2 +60,2 @@
+-    DxgiFactory(UINT Flags);
++    DxgiFactory(UINT Flags, const LUID* luid = nullptr);
+     ~DxgiFactory();
+diff --git a/src/dxgi/dxgi_main.cpp b/src/dxgi/dxgi_main.cpp
+--- a/src/dxgi/dxgi_main.cpp
++++ b/src/dxgi/dxgi_main.cpp
+@@ -8,4 +8,4 @@
+-  HRESULT createDxgiFactory(UINT Flags, REFIID riid, void **ppFactory) {
++  HRESULT createDxgiFactory(UINT Flags, REFIID riid, void **ppFactory, const LUID* luid = nullptr) {
+     try {
+-      Com<DxgiFactory> factory = new DxgiFactory(Flags);
++      Com<DxgiFactory> factory = new DxgiFactory(Flags, luid);
+       HRESULT hr = factory->QueryInterface(riid, ppFactory);
+@@ -24,2 +24,7 @@
+ extern "C" {
++  DLLEXPORT HRESULT __stdcall vgpuCreateDXGIFactoryForLuid(const LUID* luid, REFIID riid, void **ppFactory) {
++    return dxvk::createDxgiFactory(0, riid, ppFactory, luid);
++  }
++
++
+   DLLEXPORT HRESULT __stdcall CreateDXGIFactory2(UINT Flags, REFIID riid, void **ppFactory) {

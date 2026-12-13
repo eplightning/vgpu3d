@@ -2877,7 +2877,18 @@ void VioGpuVidPN::Flip(ULONGLONG callback100ns, ULONGLONG missedDeadlines)
         m_scanLineCallback100ns = callback100ns;
         ++m_scanLineSequence;
         m_scanLineMissedDeadlines += missedDeadlines;
+#ifdef VIOGPU_PHASE_TIMING
+        VIOGPU_PHASE_SAMPLE_REQ sample = {};
+        sample.Kind = 1;
+        sample.Qpc = qpc;
+        sample.Sequence = m_scanLineSequence;
+        sample.Period100ns = m_scanLinePeriod100ns;
+        sample.MissedDeadlines = m_scanLineMissedDeadlines;
+#endif
         ReleaseSourceLock(vsyncIrql);
+#ifdef VIOGPU_PHASE_TIMING
+        m_pAdapter->RecordDisplayTiming(sample);
+#endif
     }
 
     m_pAdapter->NotifyInterrupt(&interrupt, true);
