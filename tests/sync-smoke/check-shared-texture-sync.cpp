@@ -81,6 +81,9 @@ enum FenceControl : unsigned {
     KeyedDrawWrite = 8,
     KeyedDispatchWrite = 16,
     LegacyShare = 32,
+    TypelessViews = 64,
+    MixedViews = 128,
+    BgraViews = 256,
 };
 
 static void trace_stage(const char *stage);
@@ -179,6 +182,29 @@ static bool paint_dispatch(Graphics &g, bool red)
 
 static bool paint(Graphics &g, bool red, unsigned control)
 {
+    if (control & MixedViews)
+        return red ? paint_draw(g, true) : paint_dispatch(g, false);
+    if (control & TypelessViews) {
+        D3D11_RENDER_TARGET_VIEW_DESC rt = {};
+        rt.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        rt.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+        D3D11_UNORDERED_ACCESS_VIEW_DESC uav = {};
+        uav.Format = DXGI_FORMAT_R8G8B8A8_UINT;
+        uav.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
+        ComPtr<ID3D11RenderTargetView> target;
+        ComPtr<ID3D11UnorderedAccessView> storage;
+        if (!status("Create UNORM RTV", g.device->CreateRenderTargetView(g.texture.Get(), &rt, &target)) ||
+            !status("Create UINT UAV", g.device->CreateUnorderedAccessView(g.texture.Get(), &uav, &storage)))
+            return false;
+        if (red) {
+            const float color[] = {1, 0, 0, 1};
+            g.context->ClearRenderTargetView(target.Get(), color);
+        } else {
+            const UINT color[] = {0, 0, 255, 255};
+            g.context->ClearUnorderedAccessViewUint(storage.Get(), color);
+        }
+        return true;
+    }
     if (control & KeyedDrawWrite)
         return paint_draw(g, red);
     if (control & KeyedDispatchWrite)
@@ -218,7 +244,7 @@ static bool verify(Graphics &g, bool red)
     D3D11_MAPPED_SUBRESOURCE mapped;
     if (!status("Map readback", g.context->Map(readback.Get(), 0, D3D11_MAP_READ, 0, &mapped)))
         return false;
-    const bool rgba = desc.Format == DXGI_FORMAT_R8G8B8A8_UNORM;
+    const bool rgba = desc.Format == DXGI_FORMAT_R8G8B8A8_UNORM || desc.Format == DXGI_FORMAT_R8G8B8A8_TYPELESS;
     const UINT32 expected = (red != rgba) ? 0xffff0000u : 0xff0000ffu;
     bool valid = true;
     for (UINT y = 0; y < side && valid; ++y) {
@@ -382,7 +408,7 @@ static bool wait_peer(HANDLE event, HANDLE process)
 }
 
 static bool produce(bool keyed, bool drain_keyed, bool fenced, const wchar_t *dll, const wchar_t *peer,
-                    const wchar_t *peer_dll, unsigned fence_control)
+                    const wchar_t *peer_dll, unsigned fence_control, bool &skipped)
 {
     Graphics g;
     SharedFence sync;
@@ -391,8 +417,21 @@ static bool produce(bool keyed, bool drain_keyed, bool fenced, const wchar_t *dl
     D3D11_TEXTURE2D_DESC desc = {};
     desc.Width = desc.Height = side;
     desc.MipLevels = desc.ArraySize = desc.SampleDesc.Count = 1;
-    const bool dispatch = fence_control & KeyedDispatchWrite;
+    const bool dispatch = fence_control & (KeyedDispatchWrite | MixedViews | TypelessViews);
     desc.Format = dispatch ? DXGI_FORMAT_R8G8B8A8_UNORM : DXGI_FORMAT_B8G8R8A8_UNORM;
+    if (fence_control & BgraViews) {
+        desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        UINT support = 0;
+        if (!status("Check BGRA8 support", g.device->CheckFormatSupport(desc.Format, &support)))
+            return false;
+        if (!(support & D3D11_FORMAT_SUPPORT_TYPED_UNORDERED_ACCESS_VIEW)) {
+            skipped = true;
+            puts("SKIP: BGRA8 typed UAV unavailable");
+            return false;
+        }
+    }
+    if (fence_control & TypelessViews)
+        desc.Format = DXGI_FORMAT_R8G8B8A8_TYPELESS;
     desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
     if (dispatch)
         desc.BindFlags |= D3D11_BIND_UNORDERED_ACCESS;
@@ -442,7 +481,8 @@ static bool produce(bool keyed, bool drain_keyed, bool fenced, const wchar_t *dl
         static_cast<unsigned long long>(reinterpret_cast<UINT_PTR>(shared_fence.value)), fence_control);
     if (length < 0 || size_t(length) >= ARRAYSIZE(command))
         return false;
-    STARTUPINFOW startup = {sizeof(startup)};
+    STARTUPINFOW startup = {};
+    startup.cb = sizeof(startup);
     PROCESS_INFORMATION child = {};
     if (!CreateProcessW(peer, command, nullptr, nullptr, TRUE, 0, nullptr, nullptr, &startup, &child))
         return status("Start consumer", HRESULT_FROM_WIN32(GetLastError()));
@@ -644,7 +684,10 @@ int wmain(int argc, wchar_t **argv)
     const bool keyed_copy = !wcscmp(argv[1], L"keyed-copy");
     const bool keyed_draw = !wcscmp(argv[1], L"keyed-draw");
     const bool keyed_dispatch = !wcscmp(argv[1], L"keyed-dispatch");
-    const bool keyed = keyed_copy || keyed_draw || keyed_dispatch || drain_keyed || !wcscmp(argv[1], L"keyed");
+    const bool typeless = !wcscmp(argv[1], L"keyed-typeless");
+    const bool bgra = !wcscmp(argv[1], L"keyed-bgra");
+    const bool mixed = bgra || !wcscmp(argv[1], L"keyed-mixed");
+    const bool keyed = typeless || mixed || keyed_copy || keyed_draw || keyed_dispatch || drain_keyed || !wcscmp(argv[1], L"keyed");
     const bool cpu_wait = !wcscmp(argv[1], L"fence-cpu-wait") || !wcscmp(argv[1], L"fence-drain-cpu-wait");
     const bool drain_producer = !wcscmp(argv[1], L"fence-drain") || !wcscmp(argv[1], L"fence-drain-cpu-wait");
     const bool fenced = cpu_wait || drain_producer || !wcscmp(argv[1], L"fence");
@@ -652,12 +695,18 @@ int wmain(int argc, wchar_t **argv)
     const unsigned fence_control = (legacy ? unsigned(LegacyShare) : 0) |
                                    (cpu_wait ? unsigned(FenceCpuWait) : 0) |
                                    (drain_producer ? unsigned(FenceDrainProducer) : 0) |
+                                   (typeless ? unsigned(TypelessViews) : 0) |
+                                   (bgra ? unsigned(BgraViews) : 0) |
+                                   (mixed ? unsigned(MixedViews) : 0) |
                                    (keyed_copy ? unsigned(KeyedCopyWrite) : 0) |
                                    (keyed_draw ? unsigned(KeyedDrawWrite) : 0) |
                                    (keyed_dispatch ? unsigned(KeyedDispatchWrite) : 0);
     if (!keyed && !fenced && !legacy && wcscmp(argv[1], L"control"))
         return 2;
-    const bool pass = produce(keyed, drain_keyed, fenced, argv[2], argv[3], argv[4], fence_control);
+    bool skipped = false;
+    const bool pass = produce(keyed, drain_keyed, fenced, argv[2], argv[3], argv[4], fence_control, skipped);
+    if (skipped)
+        return 77;
     const char *result_name = keyed ? "KeyedMutexRoundTrip" : fenced ? "SharedFenceRoundTrip" : "SharedTextureControl";
     printf("%s: %s\n", result_name, pass ? "PASS" : "FAIL");
     return pass ? 0 : 1;

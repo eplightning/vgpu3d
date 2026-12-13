@@ -424,6 +424,8 @@ vgpu_shared_order_error(PTRITON_DEVICE pD, const char *stage, HRESULT hr)
 {
    if (!pD->sharedOrderFailed)
       fprintf(stderr, "Triton shared order: %s failed hr=0x%08lx\n", stage, hr);
+   if (!pD->sharedOrderFailed && vgpuPresentTraceEnabled())
+      vgpuPresentTrace(L"Shared order failed stage=%hs hr=0x%08lx", stage, hr);
    pD->sharedOrderFailed = TRUE;
    tritonSetError(pD, D3DDDIERR_DEVICEREMOVED);
    return FALSE;
@@ -500,6 +502,134 @@ vgpu_shared_order_export(HMODULE module, const char *name, const char *x86_name)
    return proc ? proc : GetProcAddress(module, x86_name);
 }
 
+static HMODULE
+vgpu_queue_icd(VkInstance instance, VkDevice device)
+{
+   HMODULE loader = GetModuleHandleW(L"vulkan-1.dll"), icd;
+   PFN_vkGetInstanceProcAddr gipa = loader ? (void *)GetProcAddress(loader, "vkGetInstanceProcAddr") : NULL;
+   PFN_vkGetDeviceProcAddr gdpa = gipa ? (void *)gipa(instance, "vkGetDeviceProcAddr") : NULL;
+   PFN_vkVoidFunction submit = gdpa ? gdpa(device, "vkQueueSubmit") : NULL;
+   if (!submit || !GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                     GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                     (LPCWSTR)submit, &icd))
+      return NULL;
+   return icd;
+}
+
+static HMODULE
+vgpu_venus_module(void)
+{
+#ifdef _WIN64
+   return GetModuleHandleW(L"vulkan_virtio.dll");
+#else
+   return GetModuleHandleW(L"vulkan_virtio32.dll");
+#endif
+}
+
+/* A Vulkan layer may own vkQueueSubmit and wrap the queue handle. In that
+ * case query the underlying driver through the loader with the public
+ * physical device, never pass the wrapped queue to the private ICD ABI. */
+static uint32_t
+vgpu_layered_driver(VkInstance instance, VkPhysicalDevice physical)
+{
+   HMODULE loader = GetModuleHandleW(L"vulkan-1.dll");
+   PFN_vkGetInstanceProcAddr gipa = loader ? (void *)GetProcAddress(loader, "vkGetInstanceProcAddr") : NULL;
+   PFN_vkGetPhysicalDeviceProperties2 get_props =
+      gipa ? (void *)gipa(instance, "vkGetPhysicalDeviceProperties2") : NULL;
+   if (!get_props)
+      return 0;
+
+   VkPhysicalDeviceDriverProperties driver = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES };
+   VkPhysicalDeviceLayeredApiVulkanPropertiesKHR vk = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LAYERED_API_VULKAN_PROPERTIES_KHR,
+      .properties = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &driver },
+   };
+   VkPhysicalDeviceLayeredApiPropertiesKHR layer = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LAYERED_API_PROPERTIES_KHR, .pNext = &vk,
+   };
+   VkPhysicalDeviceLayeredApiPropertiesListKHR list = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LAYERED_API_PROPERTIES_LIST_KHR,
+      .layeredApiCount = 1, .pLayeredApis = &layer,
+   };
+   VkPhysicalDeviceProperties2 props = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &list,
+   };
+   get_props(physical, &props);
+   return list.layeredApiCount && layer.layeredAPI == VK_PHYSICAL_DEVICE_LAYERED_API_VULKAN_KHR
+      ? driver.driverID : 0;
+}
+
+typedef BOOL (WINAPI *vgpu_flip_layout_fn)(UINT, UINT, UINT64, UINT64);
+
+static vgpu_flip_layout_fn
+vgpu_flip_entry(void)
+{
+   HMODULE icd = vgpu_venus_module();
+   return icd ? (void *)vgpu_shared_order_export(icd, "vgpuVenusFlip14", "vgpuVenusFlip14@24") : NULL;
+}
+
+static vgpu_flip_layout_fn
+vgpu_typeless_entry(void)
+{
+   HMODULE icd = vgpu_venus_module();
+   return icd ? (void *)vgpu_shared_order_export(icd, "vgpuVenusFlip14Typeless",
+                                                 "vgpuVenusFlip14Typeless@24") : NULL;
+}
+
+BOOL
+vgpuTypelessLayout(UINT width, UINT height)
+{
+   vgpu_flip_layout_fn entry = vgpu_typeless_entry();
+   return entry && entry(width, height, 0, 0);
+}
+
+BOOL
+vgpuSharedLayout12(UINT width, UINT height)
+{
+   vgpu_flip_layout_fn entry = vgpu_flip_entry();
+   return entry && entry(width, height, 0, 0);
+}
+
+BOOL
+vgpuFlipLayout(UINT width, UINT height, UINT64 pitch, UINT64 offset)
+{
+   vgpu_flip_layout_fn entry = vgpu_flip_entry();
+   BOOL used = entry && entry(width, height, pitch, offset);
+   if (!width && vgpuPresentTraceEnabled())
+      vgpuPresentTrace(L"Flip11 create nv14=%d", used);
+   return used;
+}
+
+BOOL
+vgpuNeedsPrivateFlipTargets(PTRITON_DEVICE pD)
+{
+   vgpu_interop *interop;
+   if (FAILED(ID3D11Device1_QueryInterface(pD->pDev1, &vgpu_IID_IDXGIVkInteropDevice1, (void **)&interop)))
+      return FALSE;
+
+   VkInstance instance;
+   VkPhysicalDevice physical;
+   VkDevice device;
+   VkQueue queue;
+   uint32_t family;
+   interop->lpVtbl->GetVulkanHandles(interop, &instance, &physical, &device);
+   interop->lpVtbl->GetSubmissionQueue(interop, &queue, &family);
+   interop->lpVtbl->Release(interop);
+
+   HMODULE icd = vgpu_venus_module();
+   uint32_t (WINAPI *info)(VkQueue, BOOL *) = icd ?
+      (void *)vgpu_shared_order_export(icd, "vgpuVenusQueryRenderer", "vgpuVenusQueryRenderer@8") : NULL;
+   BOOL upload = FALSE;
+   BOOL direct = queue && icd && icd == vgpu_queue_icd(instance, device);
+   uint32_t driver = info ? info(direct ? queue : VK_NULL_HANDLE, &upload) : 0;
+   if (info && !driver)
+      driver = vgpu_layered_driver(instance, physical);
+   if (vgpuPresentTraceEnabled())
+      vgpuPresentTrace(L"Flip11 device driverID=%u wsiUpload=%d directICD=%d info=%d",
+                       driver, upload, direct, !!info);
+   return driver == VK_DRIVER_ID_NVIDIA_PROPRIETARY && !upload;
+}
+
 static BOOL
 vgpu_shared_order_init(PTRITON_DEVICE pD)
 {
@@ -527,13 +657,8 @@ vgpu_shared_order_init(PTRITON_DEVICE pD)
    if (!order->queue)
       goto fail;
 
-   HMODULE loader = GetModuleHandleW(L"vulkan-1.dll"), icd;
-   PFN_vkGetInstanceProcAddr gipa = loader ? (void *)GetProcAddress(loader, "vkGetInstanceProcAddr") : NULL;
-   PFN_vkGetDeviceProcAddr gdpa = gipa ? (void *)gipa(instance, "vkGetDeviceProcAddr") : NULL;
-   PFN_vkVoidFunction submit = gdpa ? gdpa(device, "vkQueueSubmit") : NULL;
-   if (!submit || !GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
-                                     GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                                     (LPCWSTR)submit, &icd))
+   HMODULE icd = vgpu_queue_icd(instance, device);
+   if (!icd)
       goto fail;
 
    LONG (WINAPI *open)(VkQueue, HANDLE, uint32_t *) =
@@ -779,7 +904,7 @@ struct vgpu_explicit_fence_relay {
 };
 
 static void
-vgpu_explicit_relay_publish(struct vgpu_explicit_fence_relay *relay)
+vgpu_explicit_relay_publish(struct vgpu_explicit_fence_relay *relay, BOOL terminal)
 {
    PTRITON_DEVICE pD = relay->device;
    if (relay->published >= relay->submitted)
@@ -788,7 +913,7 @@ vgpu_explicit_relay_publish(struct vgpu_explicit_fence_relay *relay)
    const HRESULT removed = ID3D11Device1_GetDeviceRemovedReason(pD->pDev1);
    /* Once the inner device is lost, release private waits so teardown can
     * proceed. Keep the failure status for the next DDI on this device. */
-   const UINT64 value = FAILED(removed) ? relay->submitted :
+   const UINT64 value = terminal || FAILED(removed) ? relay->submitted :
                         min(relay->completed(pD->pCtx1), relay->submitted);
    if (FAILED(removed))
       relay->status = removed;
@@ -796,6 +921,8 @@ vgpu_explicit_relay_publish(struct vgpu_explicit_fence_relay *relay)
       return;
 
    const HRESULT hr = vgpuFenceSignalerPublish(&relay->signaler, value);
+   if ((terminal || FAILED(removed)) && vgpuPresentTraceEnabled())
+      vgpuPresentTrace(L"Relay terminal target=%llu removed=0x%08lx signal=0x%08lx", value, removed, hr);
    if (SUCCEEDED(hr)) {
       if (!relay->published && SUCCEEDED(removed))
          fputs("Triton explicit fence: inner completion published from private device\n", stderr);
@@ -807,16 +934,28 @@ vgpu_explicit_relay_publish(struct vgpu_explicit_fence_relay *relay)
    }
 }
 
+static void
+vgpu_explicit_relay_arm(struct vgpu_explicit_fence_relay *relay)
+{
+   /* Removal need not generate another DXVK completion event. Only arm
+    * this backstop while a WDDM wait is outstanding. */
+   const LARGE_INTEGER due = { .QuadPart = -250 * 10000LL };
+   FILETIME timeout = { due.LowPart, (DWORD)due.HighPart };
+   SetThreadpoolWait(relay->completion_wait, relay->completion_event, &timeout);
+}
+
 static VOID CALLBACK
 vgpu_explicit_relay_complete(PTP_CALLBACK_INSTANCE instance, PVOID data,
                              PTP_WAIT wait, TP_WAIT_RESULT result)
 {
    struct vgpu_explicit_fence_relay *relay = data;
    AcquireSRWLockExclusive(&relay->lock);
-   if (result == WAIT_OBJECT_0 && !relay->stopping) {
-      vgpu_explicit_relay_publish(relay);
+   if (!relay->stopping && (result == WAIT_OBJECT_0 || result == WAIT_TIMEOUT)) {
+      if (result == WAIT_TIMEOUT && vgpuPresentTraceEnabled())
+         vgpuPresentTrace(L"Relay recheck submitted=%llu published=%llu", relay->submitted, relay->published);
+      vgpu_explicit_relay_publish(relay, FALSE);
       if (relay->published < relay->submitted)
-         SetThreadpoolWait(relay->completion_wait, relay->completion_event, NULL);
+         vgpu_explicit_relay_arm(relay);
    }
    ReleaseSRWLockExclusive(&relay->lock);
 }
@@ -825,11 +964,34 @@ void
 vgpuExplicitFencePrepareDestroy(PTRITON_DEVICE pD)
 {
    struct vgpu_explicit_fence_relay *relay = pD->explicitOutgoing;
-   if (relay) {
-      AcquireSRWLockExclusive(&relay->lock);
-      vgpu_explicit_relay_publish(relay);
-      ReleaseSRWLockExclusive(&relay->lock);
+   if (!relay)
+      return;
+
+   /* No new submissions after the present drain. Take over the event before
+    * destroying hKMContext, which itself may wait for the last serial. */
+   AcquireSRWLockExclusive(&relay->lock);
+   relay->stopping = TRUE;
+   SetThreadpoolWait(relay->completion_wait, NULL, NULL);
+   ReleaseSRWLockExclusive(&relay->lock);
+   WaitForThreadpoolWaitCallbacks(relay->completion_wait, TRUE);
+
+   const ULONGLONG deadline = GetTickCount64() + TRITON_PRESENT_DRAIN_MS;
+   const UINT64 initial = relay->published;
+   while (relay->published < relay->submitted) {
+      vgpu_explicit_relay_publish(relay, FALSE);
+      if (relay->published == relay->submitted)
+         break;
+      if (FAILED(relay->status) || GetTickCount64() >= deadline ||
+          WaitForSingleObject(relay->completion_event, 50) == WAIT_FAILED) {
+         /* This private fence has no further users. Release precisely the
+          * highest armed wait, never a speculative value during normal use. */
+         vgpu_explicit_relay_publish(relay, TRUE);
+         break;
+      }
    }
+   if (vgpuPresentTraceEnabled())
+      vgpuPresentTrace(L"Relay drain initial=%llu submitted=%llu published=%llu status=0x%08lx",
+                       initial, relay->submitted, relay->published, relay->status);
 }
 
 static void
@@ -838,14 +1000,8 @@ vgpu_explicit_relay_destroy(struct vgpu_explicit_fence_relay *relay)
    if (!relay)
       return;
    PTRITON_DEVICE pD = relay->device;
-   if (relay->completion_wait) {
-      AcquireSRWLockExclusive(&relay->lock);
-      relay->stopping = TRUE;
-      SetThreadpoolWait(relay->completion_wait, NULL, NULL);
-      ReleaseSRWLockExclusive(&relay->lock);
-      WaitForThreadpoolWaitCallbacks(relay->completion_wait, TRUE);
+   if (relay->completion_wait)
       CloseThreadpoolWait(relay->completion_wait);
-   }
    if (relay->event_registered)
       relay->set_event(pD->pCtx1, NULL);
    if (relay->completion_event)
@@ -983,26 +1139,36 @@ vgpu_explicit_fence_import(PTRITON_DEVICE pD, ID3D11Fence *fence, HANDLE shared)
    interop->lpVtbl->GetSubmissionQueue(interop, &queue, &family);
    interop->lpVtbl->Release(interop);
 
-   HMODULE loader = GetModuleHandleW(L"vulkan-1.dll"), icd;
-   PFN_vkGetInstanceProcAddr gipa = loader ? (void *)GetProcAddress(loader, "vkGetInstanceProcAddr") : NULL;
-   PFN_vkGetDeviceProcAddr gdpa = gipa ? (void *)gipa(instance, "vkGetDeviceProcAddr") : NULL;
-   PFN_vkVoidFunction submit = gdpa ? gdpa(device, "vkQueueSubmit") : NULL;
-   if (!queue || !submit || !GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
-                                               GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                                               (LPCWSTR)submit, &icd))
-      return E_NOINTERFACE;
-
+   HMODULE icd = vgpu_venus_module();
    HMODULE dxvk = GetModuleHandleW(VGPU_DXVK_D3D11);
-   if (!dxvk)
+   if (!queue || !icd || !dxvk)
       return E_NOINTERFACE;
    VkSemaphore (WINAPI *get_semaphore)(ID3D11Fence *) =
       (void *)vgpu_shared_order_export(dxvk, "vgpuDxvkFenceSemaphore", "vgpuDxvkFenceSemaphore@4");
-   VkResult (WINAPI *import_wait)(VkQueue, VkSemaphore, HANDLE) =
-      (void *)vgpu_shared_order_export(icd, "vgpuVenusImportQueueWait", "vgpuVenusImportQueueWait@16");
-   if (!get_semaphore || !import_wait)
+   if (!get_semaphore)
       return E_NOINTERFACE;
 
-   const VkResult result = import_wait(queue, get_semaphore(fence), shared);
+   const BOOL direct = icd == vgpu_queue_icd(instance, device);
+   VkResult result;
+   if (direct) {
+      VkResult (WINAPI *import_wait)(VkQueue, VkSemaphore, HANDLE) =
+         (void *)vgpu_shared_order_export(icd, "vgpuVenusImportQueueWait", "vgpuVenusImportQueueWait@16");
+      if (!import_wait)
+         return E_NOINTERFACE;
+      result = import_wait(queue, get_semaphore(fence), shared);
+   } else {
+      HMODULE loader = GetModuleHandleW(L"vulkan-1.dll");
+      PFN_vkGetDeviceProcAddr gdpa = loader ? (void *)GetProcAddress(loader, "vkGetDeviceProcAddr") : NULL;
+      PFN_vkImportSemaphoreWin32HandleKHR dispatch =
+         gdpa ? (void *)gdpa(device, "vkImportSemaphoreWin32HandleKHR") : NULL;
+      VkResult (WINAPI *import_wait)(PFN_vkImportSemaphoreWin32HandleKHR, VkDevice, VkSemaphore, HANDLE) =
+         (void *)vgpu_shared_order_export(icd, "vgpuVenusImportLayeredWait", "vgpuVenusImportLayeredWait@20");
+      if (!dispatch || !import_wait)
+         return E_NOINTERFACE;
+      result = import_wait(dispatch, device, get_semaphore(fence), shared);
+   }
+   if (vgpuPresentTraceEnabled())
+      vgpuPresentTrace(L"Flip11 incoming fence directICD=%d result=%d", direct, result);
    if (result == VK_SUCCESS) {
       fputs("Triton explicit fence: private Venus import initialized\n", stderr);
       return S_OK;
@@ -1297,10 +1463,11 @@ vgpuExplicitFenceFlush(PTRITON_DEVICE pD)
       return vgpu_shared_order_error(pD, "queue explicit outer wait", hr);
 
    AcquireSRWLockExclusive(&relay->lock);
-   const BOOL was_idle = relay->submitted == relay->published;
+   const UINT64 published = relay->published;
+   const BOOL was_idle = relay->submitted == published;
    relay->submitted = value;
    if (FAILED(relay->status))
-      vgpu_explicit_relay_publish(relay);
+      vgpu_explicit_relay_publish(relay, FALSE);
    if (was_idle && relay->published < relay->submitted) {
       /* Late registration can miss a submission that had already completed. */
       const UINT64 completed = relay->completed(pD->pCtx1);
@@ -1313,9 +1480,11 @@ vgpuExplicitFenceFlush(PTRITON_DEVICE pD)
             fprintf(stderr, "Triton explicit fence: completion already ready submitted=%llu completed=%llu\n",
                     (unsigned long long)value, (unsigned long long)completed);
       }
-      SetThreadpoolWait(relay->completion_wait, relay->completion_event, NULL);
+      vgpu_explicit_relay_arm(relay);
    }
    ReleaseSRWLockExclusive(&relay->lock);
+   if (vgpuPresentTraceEnabled())
+      vgpuPresentTrace(L"Relay queued context=%p submitted=%llu published=%llu", pD->hKMContext, value, published);
    if (!pD->explicitFenceFlushLogged) {
       pD->explicitFenceFlushLogged = TRUE;
       fputs("Triton explicit fence: flush relay queued\n", stderr);
@@ -1339,11 +1508,10 @@ struct vgpu_interop_surface {
    const struct vgpu_interop_surface_vtbl *lpVtbl;
 };
 
-/* Row pitch / offset of a shared texture's memory.  Shareable images are
- * LINEAR DRM-modifier images on the host (Venus vgpu patch), so plane 0 is
- * what QEMU scans out (SET_SCANOUT_BLOB needs the real stride). */
+/* Both scanout and explicit modifier imports require the actual plane
+ * stride, including any padding the host added. */
 static bool
-vgpu_linear_layout(IUnknown *tex, uint64_t *pitch, uint64_t *offset)
+vgpu_plane_layout(IUnknown *tex, uint64_t *pitch, uint64_t *offset)
 {
    vgpu_interop_surface *surf = NULL;
    if (FAILED(tex->lpVtbl->QueryInterface(tex, &vgpu_IID_IDXGIVkInteropSurface, (void **)&surf)))
@@ -1652,7 +1820,7 @@ tritonSharedBridgeExportBlob(void *pResourceWrapper, struct triton_shared_textur
          offset = layout.offset;
       }
    } else {
-      vgpu_linear_layout(tex, &pitch, &offset);
+      vgpu_plane_layout(tex, &pitch, &offset);
    }
    if (pitch)
       desc->texture_layout = TRITON_TEXTURE_LAYOUT_DRM_LINEAR;
@@ -1756,13 +1924,58 @@ vgpuOpenSharedTexture12(ID3D12Device *device, const D3D12_RESOURCE_DESC *texture
          .offset = options->planes[0].offset,
          .rowPitch = options->planes[0].pitch,
       };
-      hr = import(device, texture, (HANDLE)(uintptr_t)share, &plane, &size, out);
+      const BOOL tiled = options->texture_layout == TRITON_TEXTURE_LAYOUT_NV14_COMPANION ||
+                         options->texture_layout == TRITON_TEXTURE_LAYOUT_NV14;
+      vgpu_flip_layout_fn entry = tiled ? vgpu_flip_entry() : NULL;
+      if (!tiled || entry) {
+         if (entry)
+            entry(options->width, options->height, plane.rowPitch, plane.offset);
+         hr = import(device, texture, (HANDLE)(uintptr_t)share, &plane, &size, out);
+         if (entry && !entry(0, 0, 0, 0) && SUCCEEDED(hr)) {
+            if (*out)
+               ID3D12Resource_Release(*out);
+            *out = NULL;
+            hr = E_FAIL;
+         }
+      }
    }
    if (resource) {
       const D3DKMT_DESTROYALLOCATION destroy = { .hDevice = vgpu_kmt.device, .hResource = resource };
       status = vgpu_kmt.destroyAllocation(&destroy);
       if (!NT_SUCCESS(status))
          TR_LOG("12.shared: close temporary KMT alias failed status=0x%08lx", status);
+   }
+   return hr;
+}
+
+static HRESULT
+vgpu_open_dxvk_texture(vgpu_interop *interop, const D3D11_TEXTURE2D_DESC1 *texture_desc,
+                       const struct triton_shared_texture_desc *desc, HANDLE handle,
+                       ID3D11Texture2D **texture)
+{
+   if (desc->texture_layout != TRITON_TEXTURE_LAYOUT_NV14 &&
+       desc->texture_layout != TRITON_TEXTURE_LAYOUT_NV14_COMPANION)
+      return interop->lpVtbl->CreateTexture2DFromSharedHandle(interop, texture_desc, handle, texture);
+
+   const BOOL typeless = desc->format == DXGI_FORMAT_R8G8B8A8_TYPELESS ||
+                         desc->format == DXGI_FORMAT_B8G8R8A8_TYPELESS ||
+                         desc->format == DXGI_FORMAT_B8G8R8X8_TYPELESS;
+   vgpu_flip_layout_fn entry = typeless ? vgpu_typeless_entry() : vgpu_flip_entry();
+   if (!entry || desc->plane_count != 1 || !desc->planes[0].pitch ||
+       !desc->width || !desc->height)
+      return E_INVALIDARG;
+
+   entry(desc->width, desc->height, desc->planes[0].pitch, desc->planes[0].offset);
+   HRESULT hr = interop->lpVtbl->CreateTexture2DFromSharedHandle(interop, texture_desc, handle, texture);
+   BOOL used = entry(0, 0, 0, 0);
+   if (vgpuPresentTraceEnabled())
+      vgpuPresentTrace(L"Flip11 import nv14=%d %ux%u pitch=%llu hr=0x%08lx",
+                       used, desc->width, desc->height, desc->planes[0].pitch, hr);
+   if (!used && SUCCEEDED(hr)) {
+      if (*texture)
+         ID3D11Texture2D_Release(*texture);
+      *texture = NULL;
+      return E_FAIL;
    }
    return hr;
 }
@@ -1790,8 +2003,7 @@ vgpu_recover_expired_share(vgpu_interop *interop, const D3D11_TEXTURE2D_DESC1 *t
    status = vgpu_create_import_alias(res_id, desc, &resource, &share);
    HRESULT hr = original_hr;
    if (NT_SUCCESS(status) && resource && share) {
-      hr = interop->lpVtbl->CreateTexture2DFromSharedHandle(
-         interop, texture_desc, (HANDLE)(uintptr_t)share, texture);
+      hr = vgpu_open_dxvk_texture(interop, texture_desc, desc, (HANDLE)(uintptr_t)share, texture);
    } else {
       TR_LOG("vgpu: expired share alias for res_id=%u failed 0x%08lx", res_id, (unsigned long)status);
    }
@@ -1837,8 +2049,7 @@ tritonSharedBridgeOpenRes(void *pDeviceWrapper, uint32_t res_id,
    d.TextureLayout = D3D11_TEXTURE_LAYOUT_UNDEFINED;
 
    ID3D11Texture2D *tex = NULL;
-   HRESULT hr = interop->lpVtbl->CreateTexture2DFromSharedHandle(
-      interop, &d, (HANDLE)(uintptr_t)desc->modifier, &tex);
+   HRESULT hr = vgpu_open_dxvk_texture(interop, &d, desc, (HANDLE)(uintptr_t)desc->modifier, &tex);
    if (FAILED(hr) && !tex && desc->backing_cookie)
       hr = vgpu_recover_expired_share(interop, &d, res_id, desc, hr, &tex);
    interop->lpVtbl->Release(interop);
@@ -2569,10 +2780,12 @@ vgpuPresentStats(UINT flags, PTRITON_RESOURCE src, BOOL readback, BOOL relay,
                  const LARGE_INTEGER *t0, const LARGE_INTEGER *t1)
 {
    const BOOL windowed = !src->IsPresentable;
-   if (windowed && vgpuPresentTraceEnabled())
-      vgpuPresentTrace(L"Blt11 prepare flags=0x%x ticks=%lld route=%ls size=%ux%u fmt=%u",
+   if (vgpuPresentTraceEnabled())
+      vgpuPresentTrace(L"%ls prepare flags=0x%x ticks=%lld route=%ls size=%ux%u fmt=%u companion=%u shared=%u misc=0x%x",
+                       windowed ? L"Blt11" : L"Scanout11",
                        flags, t1->QuadPart - t0->QuadPart, readback ? L"readback" : relay ? L"relay" : L"direct",
-                       src->Width, src->Height, src->Format);
+                       src->Width, src->Height, src->Format,
+                       src->pPresentCompanion && (windowed || vgpuBlobScanout()), src->IsShared, src->MiscFlags);
    static LARGE_INTEGER freq, last;
    static double gate, gap;
    static UINT n, blt, flip, other;
@@ -2825,11 +3038,7 @@ vgpu_init_d3d11_bar_blt(PTRITON_DEVICE dev, vgpu_interop *interop, UINT width, U
                        UINT activeWidth, UINT activeHeight)
 {
    const HMODULE vulkan = GetModuleHandleW(L"vulkan-1.dll");
-#ifdef _WIN64
-   const HMODULE icd = GetModuleHandleW(L"vulkan_virtio.dll");
-#else
-   const HMODULE icd = GetModuleHandleW(L"vulkan_virtio32.dll");
-#endif
+   const HMODULE icd = vgpu_venus_module();
    vgpu_mark_bar_write mark_write = icd ? (void *)GetProcAddress(icd, "vgpuVenusMarkBarWrite") : NULL;
 #ifndef _WIN64
    if (icd && !mark_write)

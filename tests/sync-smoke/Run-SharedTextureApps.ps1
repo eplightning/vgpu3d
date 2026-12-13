@@ -1,7 +1,8 @@
-param([switch]$Producer11Only, [switch]$LateShare, [switch]$DefaultLateShare)
+param([switch]$Producer11Only, [switch]$LateShare, [switch]$DefaultLateShare, [string]$ExpectedVersion, [string]$ResultsRoot)
 
 $ErrorActionPreference = 'Stop'
 $version = if ($DefaultLateShare) { '1.0.26335.2505' } elseif ($LateShare) { '1.0.26335.2500' } elseif ($Producer11Only) { '1.0.26335.2499' } else { '1.0.26335.2496' }
+if ($ExpectedVersion) { $version = $ExpectedVersion }
 $adapter = Get-CimInstance Win32_VideoController | Where-Object {
     $_.PNPDeviceID -like 'PCI\VEN_1AF4&DEV_1050*' -and $_.DriverVersion -eq $version -and
     $_.ConfigManagerErrorCode -eq 0
@@ -9,6 +10,7 @@ $adapter = Get-CimInstance Win32_VideoController | Where-Object {
 if (!$adapter) { throw "Expected a healthy VirtIO GPU adapter on $version." }
 
 $desktop = [Environment]::GetFolderPath('Desktop')
+if ($ResultsRoot) { $desktop = $ResultsRoot }
 $folder = Join-Path $desktop ('vgpu-wpf-present-{0:yyyyMMdd-HHmmss-fff}' -f (Get-Date))
 $null = New-Item -ItemType Directory -Path $folder
 $summary = Join-Path $folder 'summary.txt'
@@ -63,12 +65,16 @@ foreach ($arch in 'x64','x86') {
             $aliased = $err -match 'Triton D3D12 shared open: aliased resource \d+x\d+ fmt=\d+ pitch=\d+'
             if ($Producer11Only) { $passed = $passed -and $aliased }
             $promoted = $err -match 'Triton D3D12 companion open: promoted'
+            $nv14 = $err -match 'Triton D3D12 companion open: promoted [^\r\n]*nv14=1'
             $pixels = $passed
             if (($LateShare -or $DefaultLateShare) -and $source -ne 'plain-stock') { $passed = $passed -and $promoted }
             if ($source -eq 'shared-off') { $passed = !$promoted -and $err -match 'Triton D3D12 shared open: unsupported metadata' }
-            Report "$arch $source WPF pixels=$pixels casePass=$passed D3D12AliasLogged=$aliased CompanionPromoted=$promoted exit=$($proc.ExitCode)"
+            if ($ExpectedVersion -in '1.0.26335.2542','1.0.26335.2543' -and $source -in 'private','shared','d3d11') {
+                $passed = $passed -and $nv14
+            }
+            Report "$arch $source WPF nv14=$nv14 pixels=$pixels casePass=$passed D3D12AliasLogged=$aliased CompanionPromoted=$promoted exit=$($proc.ExitCode)"
             Get-Content -LiteralPath $stdout | ForEach-Object { Report $_ }
-            Get-Content -LiteralPath $stderr | Select-String 'Triton shared present:|Triton D3D12 (shared|companion) open:' |
+            Get-Content -LiteralPath $stderr | Select-String 'Triton shared present:|Triton D3D12 (shared|companion) (open:|create |import )' |
                 ForEach-Object { Report $_.Line }
             $overall = $overall -and $passed
         } finally {

@@ -70,10 +70,10 @@ public static extern uint GetWindowThreadProcessId(System.IntPtr window, out uin
 }
 
 $adapter = Get-CimInstance Win32_VideoController | Where-Object {
-    $_.PNPDeviceID -like 'PCI\VEN_1AF4&DEV_1050*' -and $_.DriverVersion -in '1.0.26335.2501','1.0.26335.2502','1.0.26335.2503','1.0.26335.2504','1.0.26335.2505','1.0.26335.2506','1.0.26335.2507','1.0.26335.2508','1.0.26335.2509','1.0.26335.2511','1.0.26335.2512','1.0.26335.2513','1.0.26335.2514','1.0.26335.2515','1.0.26335.2516','1.0.26335.2517','1.0.26335.2518','1.0.26335.2519','1.0.26335.2520','1.0.26335.2521','1.0.26335.2522','1.0.26335.2526','1.0.26335.2527','1.0.26335.2528' -and
+    $_.PNPDeviceID -like 'PCI\VEN_1AF4&DEV_1050*' -and $_.DriverVersion -in '1.0.26335.2501','1.0.26335.2502','1.0.26335.2503','1.0.26335.2504','1.0.26335.2505','1.0.26335.2506','1.0.26335.2507','1.0.26335.2508','1.0.26335.2509','1.0.26335.2511','1.0.26335.2512','1.0.26335.2513','1.0.26335.2514','1.0.26335.2515','1.0.26335.2516','1.0.26335.2517','1.0.26335.2518','1.0.26335.2519','1.0.26335.2520','1.0.26335.2521','1.0.26335.2522','1.0.26335.2526','1.0.26335.2527','1.0.26335.2528','1.0.26335.2529','1.0.26335.2530','1.0.26335.2531','1.0.26335.2532','1.0.26335.2533','1.0.26335.2534','1.0.26335.2535','1.0.26335.2536','1.0.26335.2537','1.0.26335.2538','1.0.26335.2540','1.0.26335.2541' -and
     $_.ConfigManagerErrorCode -eq 0
 } | Select-Object -First 1
-if (!$adapter) { throw 'Expected a healthy VirtIO GPU adapter on a .2501 through .2522, .2526 through .2528 diagnostic build.' }
+if (!$adapter) { throw 'Expected a healthy VirtIO GPU adapter on a .2501 through .2522, .2526 through .2538 or .2540 through .2541 diagnostic build.' }
 
 $prefix = if ($FlipCheck) { 'vgpu-flip' } else { 'vgpu-unreal-freeze' }
 $folder = Join-Path $desktop ('{0}-{1:yyyyMMdd-HHmmss-fff}' -f $prefix,(Get-Date))
@@ -91,7 +91,8 @@ $providers = Join-Path $folder 'providers.txt'
 $lines = @("$provider 0x0 0x4")
 if ($PresentRoute) { $lines += '{44174f85-a3cd-4358-983a-93988331fb78} 0x0 0x4' }
 $lines | Set-Content -LiteralPath $providers -Encoding ASCII
-$start = & logman.exe start $session -pf $providers -bs 32 -nb 4 16 -ft 1 -f bincirc -max 64 -o $etl -ets
+$traceMB = if ($FlipCheck -and $Seconds -gt 100) { 192 } else { 64 }
+$start = & logman.exe start $session -pf $providers -bs 32 -nb 4 16 -ft 1 -f bincirc -max $traceMB -o $etl -ets
 $code = $LASTEXITCODE
 $start | Out-File -LiteralPath $nativeLog
 if ($code -ne 0) { throw "Logman could not start the trace. See $nativeLog." }
@@ -166,7 +167,7 @@ try {
         foreach ($proc in $processes) {
             $modules = try {
                 ($proc.Modules | ForEach-Object ModuleName | Where-Object {
-                    $_ -match '^(d3d|dxgi|vulkan|vgpu|vkd3d|dxvk)'
+                    $_ -match '^(d3d|dxgi|vulkan|vgpu|vkd3d|dxvk|SteamOverlayVulkanLayer|VkLayer)'
                 } | Sort-Object -Unique) -join ','
             } catch { '<module list unavailable>' }
             if ($seen[$proc.Id] -ne $modules) {

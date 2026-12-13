@@ -1,4 +1,4 @@
-param([switch]$Producer11Only, [string]$ExpectedVersion)
+param([switch]$Producer11Only, [string]$ExpectedVersion, [string]$ResultsRoot)
 
 $ErrorActionPreference = 'Stop'
 $version = if ($Producer11Only) { '1.0.26335.2499' } else { '1.0.26335.2495' }
@@ -10,6 +10,7 @@ $adapter = Get-CimInstance Win32_VideoController | Where-Object {
 if (!$adapter) { throw "Expected a healthy VirtIO GPU adapter on $version." }
 
 $desktop = [Environment]::GetFolderPath('Desktop')
+if ($ResultsRoot) { $desktop = $ResultsRoot }
 $folder = Join-Path $desktop ('vgpu-shared-texture-matrix-{0:yyyyMMdd-HHmmss-fff}' -f (Get-Date))
 $null = New-Item -ItemType Directory -Path $folder
 $summary = Join-Path $folder 'summary.txt'
@@ -45,8 +46,33 @@ function Test-Shared([string]$Name, [string]$Image, [string]$ArgLine, [string]$P
         $err = [string](Get-Content -LiteralPath $stderr -Raw)
         $usedAlias = $err -match 'Triton D3D12 shared open: aliased resource \d+x\d+ fmt=\d+ pitch=\d+'
         $passed = $exitCode -eq 0 -and $out -match $PassPattern -and (!$RequireAlias -or $usedAlias)
-        Report "$Name pass=$passed exit=$exitCode usedAlias=$usedAlias"
-        Get-Content -LiteralPath $stdout,$stderr | Select-String 'FAIL|PASS|shared open|shared create|MapHeap|0x[8c][0-9a-f]{7}' |
+        # The D3D9 device also creates a 32x32 BGRX swapchain. Match the
+        # RGBA test texture separately even when both appear in one log.
+        $route = 'unobserved'
+        if ($Image -like '*Check-D3D9On12Shared.exe') {
+            $extent = '32x32'
+            $format = '28'
+        } elseif ($Image -like '*Check-D3D12TextureOpen.exe') {
+            $extent = '37x37'
+            $format = ($ArgLine -split '\s+')[3]
+        } else {
+            $extent = $null
+            $route = 'control'
+        }
+        if ($extent) {
+            $create = "Triton D3D1[12] shared create $extent fmt=$format nv14="
+            $import = "Triton D3D12 shared import $extent layout="
+            $tiled = $err -match "${create}1 hr=0x00000000|${import}0x56474e14 pitch=\d+ hr=0x00000000"
+            $linear = $err -match "${create}0 hr=0x00000000|${import}0x56474c31 pitch=\d+ hr=0x00000000"
+            if ($tiled -and $linear) { $route = 'conflict'; $passed = $false }
+            elseif ($tiled) { $route = 'nv14' }
+            elseif ($linear) { $route = 'linear' }
+        }
+        if ($ExpectedVersion -eq '1.0.26335.2543' -and $extent -and $route -ne 'nv14') {
+            $script:unconfirmed += 1
+        }
+        Report "$Name route=$route pass=$passed exit=$exitCode usedAlias=$usedAlias"
+        Get-Content -LiteralPath $stdout,$stderr | Select-String 'FAIL|PASS|shared open|shared create|shared import|MapHeap|0x[8c][0-9a-f]{7}' |
             ForEach-Object { Report $_.Line }
         return $passed
     } finally {
@@ -54,6 +80,7 @@ function Test-Shared([string]$Name, [string]$Image, [string]$ArgLine, [string]$P
     }
 }
 
+$unconfirmed = 0
 $overall = $true
 try {
     foreach ($arch in 'x86','x64') {
@@ -128,6 +155,7 @@ try {
     Report "Stopped: $_"
     $overall = $false
 }
+if ($ExpectedVersion -eq '1.0.26335.2543') { Report "NV14MissingOrUnobserved=$unconfirmed" }
 Report "OverallPass=$overall"
 Write-Host "Copy the entire $folder folder to /shared."
 if (!$overall) { exit 1 }
